@@ -23,23 +23,49 @@ enum SwipeFeedback {
 final class CoverCache {
     static let shared = CoverCache()
     private let store = NSCache<NSString, UIImage>()
+    private var farTask: Task<Void, Never>?
+
     private init() {
         store.totalCostLimit = 160 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
-        URLCache.shared.diskCapacity = 300 * 1024 * 1024
+        URLCache.shared.diskCapacity = 600 * 1024 * 1024
     }
     func cached(_ key: String) -> UIImage? { store.object(forKey: key as NSString) }
     func load(_ key: String) async -> UIImage? {
         if let img = cached(key) { return img }
         guard let url = URL(string: key) else { return nil }
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
+        let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
               let img = UIImage(data: data) else { return nil }
         store.setObject(img, forKey: key as NSString, cost: data.count)
         return img
     }
+    /// 近处:直接解码进内存缓存
     func warm(_ keys: [String]) {
         for k in keys where cached(k) == nil {
             Task { _ = await load(k) }
+        }
+    }
+    /// 远处:只把数据拉进磁盘缓存(不解码、不占内存),限流 4 路并发。
+    /// keys 需按优先级(离当前位置由近到远)排序;新的调用会取消上一次未完成的预取。
+    @MainActor
+    func warmFar(_ keys: [String]) {
+        farTask?.cancel()
+        farTask = Task.detached(priority: .utility) {
+            var index = 0
+            while index < keys.count, !Task.isCancelled {
+                let batch = keys[index..<min(index + 4, keys.count)]
+                index += 4
+                await withTaskGroup(of: Void.self) { group in
+                    for k in batch {
+                        group.addTask {
+                            guard let url = URL(string: k) else { return }
+                            let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+                            _ = try? await URLSession.shared.data(for: req)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -276,16 +302,28 @@ struct AlbumCarouselView: View {
         prefetch(around: idx)
     }
 
+    /// 分层预取:
+    /// - 近处 ±5:解码进内存,滑到即显示
+    /// - 远处 ±150:后台限流拉进磁盘缓存,按离中心由近到远排序
+    /// - 播放地址:中心 ±4 张专辑,每张前 2 首
     private func prefetch(around i: Int) {
         guard albums.indices.contains(i) else { return }
         let lo = max(0, i - 5)
         let hi = min(albums.count - 1, i + 5)
         CoverCache.shared.warm((lo...hi).map { albums[$0].coverUrl })
-        var ids: [Int] = []
-        for idx in [i - 1, i, i + 1] where albums.indices.contains(idx) {
-            ids.append(contentsOf: store.songsForAlbum(id: albums[idx].id)
-                .prefix(3).map(\.id))
+
+        var far: [String] = []
+        for d in 6...150 {
+            if i + d < albums.count { far.append(albums[i + d].coverUrl) }
+            if i - d >= 0 { far.append(albums[i - d].coverUrl) }
         }
-        Task { await AudioPlayer.shared.warmAddress(ids) }
+        if !far.isEmpty { CoverCache.shared.warmFar(far) }
+
+        var ids: [Int] = []
+        for idx in (i - 4)...(i + 4) where albums.indices.contains(idx) {
+            ids.append(contentsOf: store.songsForAlbum(id: albums[idx].id)
+                .prefix(2).map(\.id))
+        }
+        AudioPlayer.shared.warmAddress(ids)
     }
 }
