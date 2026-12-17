@@ -21,12 +21,18 @@ final class AudioPlayer: ObservableObject {
     private var nowPlayingKey = ""
     private var coverCache: [String: UIImage] = [:]
 
+    // 拖动进度期间,以目标位置为准,避免读到 seek 尚未完成时的旧进度而被拉回
+    private var isSeeking = false
+    private var seekTarget: Double = 0
+    private var seekGeneration = 0
+
     var onTrackEnded: (() -> Void)?
     var onNextCommand: (() -> Void)?
     var onPreviousCommand: (() -> Void)?
 
     /// 当前播放进度(秒)
     var currentSeconds: Double {
+        if isSeeking { return seekTarget }
         let s = player.currentTime().seconds
         return s.isFinite ? s : 0
     }
@@ -84,8 +90,22 @@ final class AudioPlayer: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        let target = max(0, seconds)
+        seekGeneration += 1
+        let gen = seekGeneration
+        isSeeking = true
+        seekTarget = target
+        // 先把目标位置写入锁屏,进度条不会跳回旧位置
         refreshNowPlayingState()
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.seekGeneration == gen else { return }
+                // 只有最后一次 seek 完成后才恢复读取真实进度
+                self.isSeeking = false
+                self.refreshNowPlayingState()
+            }
+        }
     }
 
     /// 设置锁屏显示的歌曲信息(含封面)
@@ -239,6 +259,9 @@ final class AudioPlayer: ObservableObject {
 
     func play(url: URL) {
         activateSession()
+        // 新歌开始,丢弃上一首未完成的拖动状态
+        seekGeneration += 1
+        isSeeking = false
         let asset = assets[url] ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
@@ -276,6 +299,8 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        seekGeneration += 1
+        isSeeking = false
         nowPlayingKey = ""
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
