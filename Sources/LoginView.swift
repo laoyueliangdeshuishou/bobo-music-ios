@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import CoreImage.CIFilterBuiltins
 
 struct LoginView: View {
@@ -11,11 +12,11 @@ struct LoginView: View {
             Color(red: 0.08, green: 0.06, blue: 0.1).ignoresSafeArea()
             VStack(spacing: 20) {
                 HStack {
-                    Text("扫码登录网易云音乐")
+                    Text(store.isLoggedIn ? "账号信息" : "扫码登录网易云音乐")
                         .font(.headline)
                         .foregroundColor(.white)
                     Spacer()
-                    Button("取消") { dismiss() }
+                    Button(store.isLoggedIn ? "完成" : "取消") { dismiss() }
                         .foregroundColor(.white.opacity(0.6))
                 }
                 .padding(.horizontal, 20)
@@ -23,46 +24,99 @@ struct LoginView: View {
 
                 Spacer()
 
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16).fill(Color.white)
-                    if let img = model.qr {
-                        Image(uiImage: img)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(16)
-                    } else {
-                        ProgressView()
-                    }
-                }
-                .frame(width: 240, height: 240)
-
-                Text(model.status)
-                    .font(.subheadline)
-                    .foregroundColor(model.failed ? .red : .white.opacity(0.7))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-
-                if model.failed {
-                    Button("刷新二维码") { model.start(onSuccess: success) }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 10)
-                        .background(Color.white.opacity(0.15), in: Capsule())
-                        .foregroundColor(.white)
+                if store.isLoggedIn {
+                    accountView
+                } else {
+                    qrView
                 }
 
                 Spacer()
             }
         }
-        .onAppear { model.start(onSuccess: success) }
+        .onAppear { if !store.isLoggedIn { model.start(onSuccess: success) } }
         .onDisappear { model.stop() }
+    }
+
+    private var accountView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.system(size: 72))
+                .foregroundColor(.white.opacity(0.9))
+            Text(store.username.isEmpty ? "用户" : store.username)
+                .font(.title2)
+                .fontWeight(.semibold)
+                .foregroundColor(.white)
+            if store.uid > 0 {
+                Text("UID: \(store.uid)")
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.6))
+            }
+            Text("已登录网易云音乐")
+                .font(.footnote)
+                .foregroundColor(.white.opacity(0.5))
+            Button("退出登录") { logout() }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 10)
+                .background(Color.red.opacity(0.3), in: Capsule())
+                .foregroundColor(.white)
+                .padding(.top, 8)
+        }
+    }
+
+    private var qrView: some View {
+        VStack(spacing: 20) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16).fill(Color.white)
+                if let img = model.qr {
+                    Image(uiImage: img)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(16)
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(width: 240, height: 240)
+
+            Text(model.status)
+                .font(.subheadline)
+                .foregroundColor(model.failed ? .red : .white.opacity(0.7))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+
+            if model.failed {
+                Button("刷新二维码") { model.start(onSuccess: success) }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 10)
+                    .background(Color.white.opacity(0.15), in: Capsule())
+                    .foregroundColor(.white)
+            }
+        }
     }
 
     private func success(_ uid: Int, _ name: String) {
         store.isLoggedIn = true
         store.uid = uid
         store.username = name
-        dismiss()
+        // 留在页面上显示账号信息,由用户点"完成"关闭
+    }
+
+    private func logout() {
+        let storage = HTTPCookieStorage.shared
+        for c in storage.cookies ?? [] where c.domain.contains("163.com") {
+            storage.deleteCookie(c)
+        }
+        let d = UserDefaults.standard
+        d.removeObject(forKey: "netease_uid")
+        d.removeObject(forKey: "netease_name")
+        d.removeObject(forKey: "netease_session_cookies")
+        store.isLoggedIn = false
+        store.uid = 0
+        store.username = ""
+        store.albums = []
+        store.songs = []
+        model.start(onSuccess: success)
     }
 }
 
