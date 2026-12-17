@@ -6,13 +6,13 @@ import AudioToolbox
 
 @MainActor
 enum SwipeFeedback {
-    private static let generator = UISelectionFeedbackGenerator()
+    private static let generator = UIImpactFeedbackGenerator(style: .medium)
 
     static func prepare() { generator.prepare() }
 
-    /// 每滑过一张封面:轻触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)
+    /// 每滑过一张封面:中等强度触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)
     static func tick() {
-        generator.selectionChanged()
+        generator.impactOccurred(intensity: 1.0)
         generator.prepare()
         AudioServicesPlaySystemSound(1104)
     }
