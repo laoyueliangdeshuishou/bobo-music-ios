@@ -197,7 +197,11 @@ struct AlbumCarouselView: View {
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
         if af >= 0.5 { animateTo(i) }
-        if let song = store.songs.first(where: { $0.albumId == albums[i].id }) {
+        guard let song = store.songs.first(where: { $0.albumId == albums[i].id }) else { return }
+        // 点击的是正在播放的专辑封面:暂停/继续;否则播放该专辑
+        if af < 0.5, store.currentSong?.albumId == albums[i].id {
+            AudioPlayer.shared.toggle()
+        } else {
             store.play(song)
         }
     }
