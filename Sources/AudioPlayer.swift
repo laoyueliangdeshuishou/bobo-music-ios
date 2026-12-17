@@ -18,9 +18,18 @@ final class AudioPlayer: ObservableObject {
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
+    private var nowPlayingKey = ""
+    private var coverCache: [String: UIImage] = [:]
 
     var onTrackEnded: (() -> Void)?
     var onNextCommand: (() -> Void)?
+    var onPreviousCommand: (() -> Void)?
+
+    /// 当前播放进度(秒)
+    var currentSeconds: Double {
+        let s = player.currentTime().seconds
+        return s.isFinite ? s : 0
+    }
 
     private init() {
         player.automaticallyWaitsToMinimizeStalling = false
@@ -43,7 +52,8 @@ final class AudioPlayer: ObservableObject {
         c.pauseCommand.isEnabled = true
         c.togglePlayPauseCommand.isEnabled = true
         c.nextTrackCommand.isEnabled = true
-        c.previousTrackCommand.isEnabled = false
+        c.previousTrackCommand.isEnabled = true
+        c.changePlaybackPositionCommand.isEnabled = true
 
         c.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.resume() }
@@ -61,10 +71,27 @@ final class AudioPlayer: ObservableObject {
             Task { @MainActor in self?.onNextCommand?() }
             return .success
         }
+        c.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onPreviousCommand?() }
+            return .success
+        }
+        c.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let t = e.positionTime
+            Task { @MainActor in self?.seek(to: t) }
+            return .success
+        }
     }
 
-    /// 设置锁屏显示的歌曲信息
-    func setNowPlaying(title: String, artist: String, album: String) {
+    func seek(to seconds: Double) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+        refreshNowPlayingState()
+    }
+
+    /// 设置锁屏显示的歌曲信息(含封面)
+    func setNowPlaying(title: String, artist: String, album: String, coverUrl: String) {
+        nowPlayingKey = "\(title)|\(artist)|\(coverUrl)"
+        let key = nowPlayingKey
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
@@ -73,15 +100,48 @@ final class AudioPlayer: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: 1.0
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+        if let img = coverCache[coverUrl] {
+            info[MPMediaItemPropertyArtwork] = Self.artwork(img)
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+
+        guard coverCache[coverUrl] == nil, let url = URL(string: coverUrl) else { return }
+        Task {
+            guard let (data, _) = try? await URLSession.shared.data(from: url),
+                  let img = UIImage(data: data) else { return }
+            self.coverCache[coverUrl] = img
+            if self.coverCache.count > 30 { self.coverCache = [coverUrl: img] }
+            // 歌已经切走就不再写入
+            guard self.nowPlayingKey == key else { return }
+            var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            cur[MPMediaItemPropertyArtwork] = Self.artwork(img)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = cur
+        }
+    }
+
+    private static func artwork(_ img: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: img.size) { _ in img }
     }
 
     private func refreshNowPlayingState() {
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentSeconds
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+    }
+
+    /// 读取总时长并写入锁屏
+    private func publishDuration(asset: AVAsset, item: AVPlayerItem) {
+        Task {
+            guard let d = try? await asset.load(.duration) else { return }
+            let s = d.seconds
+            guard s.isFinite, s > 0, self.player.currentItem === item else { return }
+            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            info[MPMediaItemPropertyPlaybackDuration] = s
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
     }
 
     // MARK: - 切歌期间的后台任务(防止锁屏时歌曲播完后 App 被挂起)
@@ -189,6 +249,7 @@ final class AudioPlayer: ObservableObject {
         player.play()
         isPlaying = true
         refreshNowPlayingState()
+        publishDuration(asset: asset, item: item)
         // 新歌已开始播放,音频后台模式接管,释放临时后台任务
         endTransition()
     }
@@ -215,6 +276,7 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        nowPlayingKey = ""
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         endTransition()
