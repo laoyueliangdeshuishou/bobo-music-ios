@@ -85,7 +85,8 @@ struct AlbumCarouselView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .contentShape(Rectangle())
-                .gesture(dragGesture)
+                // simultaneousGesture 让子视图的 tap 和父层的 drag 并存，不互相抢夺
+                .simultaneousGesture(dragGesture)
             }
             .clipped()
             .onAppear { syncPos() }
@@ -163,14 +164,25 @@ struct AlbumCarouselView: View {
         .zIndex(Double(100) - af * 10)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture {
-            // 无论点哪张：先居中，同时播放该专辑第一首
-            if !isNear { animateTo(i) }
-            let songs = store.songsForAlbum(id: albums[i].id)
-            if let song = songs.first {
-                store.play(song)
-            } else {
-                store.errorText = "\(albums[i].name) 暂无可播曲目"
-            }
+            handleTap(i: i)
+        }
+    }
+
+    // MARK: 点击处理
+
+    private func handleTap(i: Int) {
+        let frac = CGFloat(i) - pos
+        let af   = abs(Double(frac))
+        if af >= 0.5 { animateTo(i) }
+
+        let albumId = albums[i].id
+        let matched = store.songs.filter { $0.albumId == albumId }
+
+        // 调试：点击后底部显示命中情况，确认 tap 已触发
+        store.errorText = "点击: \(albums[i].name.prefix(8)) | 总歌曲:\(store.songs.count) | 匹配:\(matched.count)"
+
+        if let song = matched.first {
+            store.play(song)
         }
     }
 
@@ -183,8 +195,8 @@ struct AlbumCarouselView: View {
                     isDragging   = true
                     dragStartPos = pos
                 }
-                let raw    = dragStartPos - v.translation.width / ptPerUnit
-                let newPos = max(0, min(CGFloat(albums.count - 1), raw))
+                let raw       = dragStartPos - v.translation.width / ptPerUnit
+                let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
                 let newCenter = Int(newPos.rounded())
                 if newCenter != center {
                     center = newCenter
