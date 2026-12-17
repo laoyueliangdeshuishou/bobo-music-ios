@@ -7,8 +7,9 @@ final class AudioPlayer: ObservableObject {
 
     @Published private(set) var isPlaying = false
 
-    private var player: AVPlayer?
+    private let player = AVPlayer()
     private var endToken: NSObjectProtocol?
+    private var interruptionToken: NSObjectProtocol?
     private var urls: [Int: URL] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<URL?, Never>] = [:]
@@ -18,7 +19,38 @@ final class AudioPlayer: ObservableObject {
     var onTrackEnded: (() -> Void)?
 
     private init() {
+        player.automaticallyWaitsToMinimizeStalling = false
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        observeInterruptions()
+    }
+
+    private func activateSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+    }
+
+    private func observeInterruptions() {
+        interruptionToken = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume)
+            Task { @MainActor in
+                guard let self else { return }
+                if type == .began {
+                    self.isPlaying = false
+                } else if shouldResume, self.player.currentItem != nil {
+                    self.activateSession()
+                    self.player.play()
+                    self.isPlaying = true
+                }
+            }
+        }
     }
 
     // MARK: - 播放地址缓存（同一首歌一小时内直接命中，不再等网络）
@@ -75,24 +107,26 @@ final class AudioPlayer: ObservableObject {
     // MARK: - 播放控制
 
     func play(url: URL) {
+        activateSession()
         let asset = assets[url] ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
-        let target = AVPlayer(playerItem: item)
-        target.automaticallyWaitsToMinimizeStalling = false
-        player = target
-        attachEndObserver(to: target.currentItem)
-        target.play()
+        // 复用同一个播放器,只替换当前条目,保持音频输出不中断
+        player.replaceCurrentItem(with: item)
+        attachEndObserver(to: item)
+        player.volume = 1.0
+        player.play()
         isPlaying = true
     }
 
     func pause() {
-        player?.pause()
+        player.pause()
         isPlaying = false
     }
 
     func resume() {
-        player?.play()
+        activateSession()
+        player.play()
         isPlaying = true
     }
 
@@ -101,8 +135,8 @@ final class AudioPlayer: ObservableObject {
     }
 
     func stop() {
-        player?.pause()
-        player = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
     }
