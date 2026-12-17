@@ -54,12 +54,15 @@ struct Cover: View {
 
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
+    /// 每次变化都表示“定位到当前播放专辑”
+    var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
 
     @State private var pos:          CGFloat = 0
     @State private var center:       Int     = 0
     @State private var isDragging:   Bool    = false
     @State private var dragStartPos: CGFloat = 0
+    @State private var bounce:       Bool    = false
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
@@ -95,6 +98,7 @@ struct AlbumCarouselView: View {
                       idx != center else { return }
                 animateTo(idx)
             }
+            .onChange(of: locateTick) { _ in locateCurrent() }
         }
     }
 
@@ -117,6 +121,7 @@ struct AlbumCarouselView: View {
         let scale    = CGFloat(max(0.76, 1.0 - af * 0.1))
         let dim      = CGFloat(min(0.6, af * 0.3))
         let isNear   = af < 0.5
+        let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
 
         ZStack(alignment: .top) {
             // 主封面
@@ -158,7 +163,7 @@ struct AlbumCarouselView: View {
                           axis: (x: 0, y: 1, z: 0),
                           anchor: UnitPoint(x: 0.5, y: pivotY),
                           perspective: 0.001)
-        .scaleEffect(scale)
+        .scaleEffect(scale * pop)
         // contentShape 和 onTapGesture 必须在 position 之前，保证坐标系正确
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
@@ -216,6 +221,19 @@ struct AlbumCarouselView: View {
             center = idx
         }
         prefetch(around: idx)
+    }
+
+    /// 定位到当前播放歌曲所在专辑:平滑滑动,到位后轻微弹一下
+    private func locateCurrent() {
+        guard let cur = store.currentSong,
+              let idx = albums.firstIndex(where: { $0.id == cur.albumId }) else { return }
+        animateTo(idx)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.5)) { bounce = true }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { bounce = false }
+        }
     }
 
     private func syncPos() {
