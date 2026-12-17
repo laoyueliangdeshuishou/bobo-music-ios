@@ -5,45 +5,55 @@ struct ContentView: View {
     @State private var showLogin = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("BOBO MUSIC")
-                    .font(.system(size: 18, weight: .heavy, design: .rounded))
-                    .foregroundColor(.white)
-                Spacer()
-                Button {
-                    showLogin = true
-                } label: {
-                    Image(systemName: store.isLoggedIn ? "person.crop.circle.fill" : "person.crop.circle")
-                        .font(.system(size: 22))
-                        .foregroundColor(.white)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 8)
+        ZStack {
+            Color.black.ignoresSafeArea()
 
             if store.isLoggedIn {
+                // 封面墙铺满全屏（安全区内）
                 AlbumCarouselView()
-                    .padding(.vertical, 12)
-                NowPlayingBar()
-            } else {
-                Spacer()
-                VStack(spacing: 12) {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 48))
-                        .foregroundColor(.white.opacity(0.3))
-                    Text("登录网易云音乐，开始听歌")
-                        .foregroundColor(.white.opacity(0.5))
-                    Button("登录") { showLogin = true }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.white.opacity(0.2))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // 右上角账户按钮（半透明叠加）
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button { showLogin = true } label: {
+                            Image(systemName: "person.crop.circle")
+                                .font(.system(size: 22))
+                                .foregroundColor(.white.opacity(0.55))
+                        }
+                        .padding(.trailing, 24)
+                    }
+                    .padding(.top, 8)
+                    Spacer()
                 }
-                Spacer()
+
+                // 底部悬浮播放胶囊
+                VStack {
+                    Spacer()
+                    NowPlayingBar()
+                        .padding(.bottom, 20)
+                }
+
+            } else {
+                // 未登录提示
+                VStack(spacing: 20) {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 60))
+                        .foregroundColor(.white.opacity(0.2))
+                    Text("BOBO MUSIC")
+                        .font(.system(size: 24, weight: .heavy, design: .rounded))
+                        .foregroundColor(.white.opacity(0.5))
+                    Button("登录网易云") { showLogin = true }
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 14)
+                        .background(Color.white)
+                        .clipShape(Capsule())
+                }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(red: 0.08, green: 0.06, blue: 0.1).ignoresSafeArea())
         .sheet(isPresented: $showLogin) {
             LoginView()
                 .environmentObject(store)
@@ -61,7 +71,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 播放状态栏
+// MARK: - 悬浮播放胶囊（对齐效果图）
 
 struct NowPlayingBar: View {
     @EnvironmentObject var store: AppStore
@@ -70,44 +80,43 @@ struct NowPlayingBar: View {
     var body: some View {
         if let song = store.currentSong {
             HStack(spacing: 12) {
+                // 专辑缩略图
                 CoverImage(url: song.albumCoverUrl)
                     .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(song.name)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text(song.artist)
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.6))
-                        .lineLimit(1)
-                }
-                Spacer()
+                // 歌名 · 艺人
+                Text("\(song.name) · \(song.artist)")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                Button { store.previous() } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 20))
-                        .foregroundColor(.white)
-                }
+                Spacer(minLength: 4)
 
+                // 暂停 / 播放
                 Button { player.toggle() } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 24))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
                 }
 
+                // 下一首
                 Button { store.next() } label: {
                     Image(systemName: "forward.fill")
-                        .font(.system(size: 20))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(.white)
+                        .frame(width: 32, height: 32)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
             .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                Capsule()
+                    .fill(Color(white: 0.14))
+            )
+            .padding(.horizontal, 24)
         }
     }
 }

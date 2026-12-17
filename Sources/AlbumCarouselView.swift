@@ -28,8 +28,9 @@ struct CoverImage: View {
             if let img = image {
                 Image(uiImage: img).resizable().scaledToFill()
             } else {
-                Rectangle().fill(Color.white.opacity(0.08))
-                    .overlay(ProgressView().tint(.white))
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .overlay(ProgressView().tint(.white.opacity(0.4)))
             }
         }
         .task(id: url) { await load() }
@@ -45,112 +46,81 @@ struct CoverImage: View {
     }
 }
 
-// MARK: - 专辑卡片
-
-struct AlbumCard: View {
-    let album: AlbumGroup
-    let isCenter: Bool
-
-    private let W: CGFloat = 160
-    private let H: CGFloat = 220
-    private let spineW: CGFloat = 28
-
-    var body: some View {
-        if isCenter {
-            frontFace
-        } else {
-            spineFace
-        }
-    }
-
-    // 正面（居中专辑）
-    private var frontFace: some View {
-        ZStack(alignment: .bottom) {
-            CoverImage(url: album.coverUrl)
-                .frame(width: W, height: W)
-                .clipped()
-            // 底部信息条
-            VStack(spacing: 2) {
-                Text(album.albumName)
-                    .font(.system(size: 11, weight: .semibold))
-                    .lineLimit(1)
-                Text(album.artistName)
-                    .font(.system(size: 10))
-                    .opacity(0.7)
-                    .lineLimit(1)
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(width: W)
-            .background(.ultraThinMaterial.opacity(0.85))
-        }
-        .frame(width: W, height: W)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .shadow(color: .black.opacity(0.5), radius: 12, y: 6)
-    }
-
-    // 书脊面（非居中专辑）
-    private var spineFace: some View {
-        ZStack {
-            CoverImage(url: album.coverUrl)
-                .frame(width: spineW, height: H)
-                .clipped()
-            // 半透明遮罩
-            LinearGradient(
-                colors: [.black.opacity(0.35), .clear, .black.opacity(0.2)],
-                startPoint: .leading, endPoint: .trailing
-            )
-            // 竖排文字
-            VStack(spacing: 0) {
-                Spacer()
-                Text(album.albumName)
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundColor(.white.opacity(0.9))
-                    .lineLimit(1)
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: H - 20)
-                    .fixedSize()
-                Spacer()
-            }
-        }
-        .frame(width: spineW, height: H)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-        .shadow(color: .black.opacity(0.4), radius: 4, x: 2)
-    }
-}
-
-// MARK: - 轮播主视图
+// MARK: - 3D Coverflow 轮播
 
 struct AlbumCarouselView: View {
     @EnvironmentObject var store: AppStore
+    @GestureState private var dragOffset: CGFloat = 0
+
+    private let cardW: CGFloat = 260
+    private let cardH: CGFloat = 400
+    // 相邻卡片中心间距（小于卡宽产生叠压扇形感）
+    private let xStep: CGFloat = 92
+    // 每步 Y 轴旋转角度
+    private let anglePerStep: Double = 50
 
     var body: some View {
-        GeometryReader { geo in
-            let albums = store.albums
-            let idx    = store.currentAlbumIndex
+        let idx    = store.currentAlbumIndex
+        let albums = store.albums
 
-            HStack(alignment: .center, spacing: 0) {
-                ForEach(Array(albums.enumerated()), id: \.element.id) { i, album in
-                    AlbumCard(album: album, isCenter: i == idx)
-                        .onTapGesture {
-                            if i == idx {
-                                // 再次点击居中专辑 → 播放
-                                store.playCurrentAlbum()
-                            } else {
-                                // 点击书脊 → 切换居中
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                                    store.currentAlbumIndex = i
-                                }
-                                store.preloadCurrentAlbum()
-                            }
+        ZStack {
+            ForEach(Array(albums.enumerated()), id: \.element.id) { i, album in
+                // rawOffset: 连续值，0 = 居中，+n = 右侧第 n 张，-n = 左侧第 n 张
+                // dragOffset > 0 (向右滑) → 所有卡片向右移，左侧卡片趋近中心
+                let raw    = CGFloat(i - idx) + dragOffset / xStep
+                let absRaw = abs(raw)
+
+                CoverImage(url: album.coverUrl)
+                    .frame(width: cardW, height: cardH)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    // 越远越小
+                    .scaleEffect(max(0.60, 1.0 - absRaw * 0.06))
+                    // 3D Y 轴旋转：右侧卡正转，左侧卡反转
+                    .rotation3DEffect(
+                        .degrees(raw * anglePerStep),
+                        axis: (x: 0, y: 1, z: 0),
+                        perspective: 0.38
+                    )
+                    // 水平平移（旋转后 SwiftUI 坐标系中的偏移）
+                    .offset(x: raw * xStep)
+                    // 越远越透明
+                    .opacity(absRaw < 4.5 ? max(0, 1.0 - absRaw * 0.28) : 0)
+                    // 中心卡在最上层，使用整数位置决定 z 层避免拖动时闪烁
+                    .zIndex(Double(-abs(i - idx)))
+                    // 超出 3.5 格的卡片不响应点击
+                    .allowsHitTesting(absRaw < 3.5)
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.80)) {
+                            store.currentAlbumIndex = i
                         }
-                        .animation(.spring(response: 0.35, dampingFraction: 0.75), value: idx)
-                }
+                        // 单击即播，index 在 withAnimation 中已同步更新
+                        store.playCurrentAlbum()
+                    }
             }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
         }
-        .frame(height: 240)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .updating($dragOffset) { v, state, _ in
+                    state = v.translation.width
+                }
+                .onEnded { v in
+                    let predicted = v.predictedEndTranslation.width
+                    let next: Int
+                    if predicted < -60, idx < albums.count - 1 {
+                        next = idx + 1
+                    } else if predicted > 60, idx > 0 {
+                        next = idx - 1
+                    } else {
+                        next = idx
+                    }
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.80)) {
+                        store.currentAlbumIndex = next
+                    }
+                    if next != idx { store.preloadCurrentAlbum() }
+                }
+        )
         .onAppear { store.preloadCurrentAlbum() }
         .onChange(of: store.currentAlbumIndex) { _ in
             store.preloadCurrentAlbum()
