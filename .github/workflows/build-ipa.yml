@@ -1,12 +1,7 @@
 name: build-ipa
 on:
   push:
-    branches:
-      - main
-      - 'feat/**'
-      - 'feature/**'
-      - 'fix/**'
-      - 'experiment/**'
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -19,9 +14,6 @@ env:
 
 jobs:
   build:
-    # Same-repository PRs are already built by the branch push event.
-    # Keep pull_request builds for fork contributions.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-15
     timeout-minutes: 45
 
