@@ -29,9 +29,12 @@ final class AppStore: ObservableObject {
     @Published var errorText = ""
 
     init() {
-        // 锁屏/控制中心的“下一首”
+        // 锁屏/控制中心的“下一首”“上一首”
         AudioPlayer.shared.onNextCommand = { [weak self] in
             self?.playNext()
+        }
+        AudioPlayer.shared.onPreviousCommand = { [weak self] in
+            self?.playPrevious()
         }
     }
 
@@ -74,7 +77,8 @@ final class AppStore: ObservableObject {
 
     func play(_ song: NeteaseSong) {
         currentSong = song
-        AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist, album: song.albumName)
+        AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
+                                         album: song.albumName, coverUrl: song.albumCoverUrl)
         Task { @MainActor in
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
                 errorText = "暂时无法播放这首歌"
@@ -94,6 +98,18 @@ final class AppStore: ObservableObject {
             return
         }
         play(songs[i + 1])
+    }
+
+    // 上一首:已播放超过 3 秒,或已经是第一首时,回到本曲开头
+    func playPrevious() {
+        guard let cur = currentSong,
+              let i = songs.firstIndex(where: { $0.id == cur.id }) else { return }
+        if AudioPlayer.shared.currentSeconds > 3 || i == 0 {
+            AudioPlayer.shared.seek(to: 0)
+            AudioPlayer.shared.resume()
+            return
+        }
+        play(songs[i - 1])
     }
 
     func nextSongAfter(_ song: NeteaseSong) -> NeteaseSong? {
