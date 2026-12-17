@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import UIKit
 
 @MainActor
 final class AudioPlayer: ObservableObject {
@@ -15,6 +16,7 @@ final class AudioPlayer: ObservableObject {
     private var inflight: [Int: Task<URL?, Never>] = [:]
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
     var onTrackEnded: (() -> Void)?
 
@@ -28,6 +30,21 @@ final class AudioPlayer: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+    }
+
+    // MARK: - 切歌期间的后台任务(防止锁屏时歌曲播完后 App 被挂起)
+
+    private func beginTransition() {
+        guard bgTask == .invalid else { return }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "next-track") { [weak self] in
+            Task { @MainActor in self?.endTransition() }
+        }
+    }
+
+    private func endTransition() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
     }
 
     private func observeInterruptions() {
@@ -117,6 +134,8 @@ final class AudioPlayer: ObservableObject {
         player.volume = 1.0
         player.play()
         isPlaying = true
+        // 新歌已开始播放,音频后台模式接管,释放临时后台任务
+        endTransition()
     }
 
     func pause() {
@@ -139,6 +158,7 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        endTransition()
     }
 
     // MARK: - 自动连播
@@ -151,8 +171,11 @@ final class AudioPlayer: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.isPlaying = false
-                self?.onTrackEnded?()
+                guard let self else { return }
+                // 先申请后台时间,再去取下一首的地址并起播
+                self.beginTransition()
+                self.isPlaying = false
+                self.onTrackEnded?()
             }
         }
     }
