@@ -66,11 +66,26 @@ struct WebLoginView: UIViewRepresentable {
         webView.isOpaque           = false
         context.coordinator.webView = webView
 
-        if let url = URL(string: "https://music.163.com/#/login") {
-            var req = URLRequest(url: url)
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                         forHTTPHeaderField: "User-Agent")
-            webView.load(req)
+        // 先清除残留的 163.com cookie(包括旧的 MUSIC_U),避免一打开就被误判为已登录
+        let store = webView.configuration.websiteDataStore
+        store.httpCookieStore.getAllCookies { cookies in
+            let group = DispatchGroup()
+            for c in cookies where c.domain.contains("163.com") {
+                group.enter()
+                store.httpCookieStore.delete(c) { group.leave() }
+            }
+            group.notify(queue: .main) {
+                if let url = URL(string: "https://music.163.com/#/login") {
+                    var req = URLRequest(url: url)
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                                 forHTTPHeaderField: "User-Agent")
+                    webView.load(req)
+                }
+            }
+        }
+        // 同时清除 URLSession 共享存储中的旧登录 cookie
+        for c in HTTPCookieStorage.shared.cookies ?? [] where c.name == "MUSIC_U" {
+            HTTPCookieStorage.shared.deleteCookie(c)
         }
         return webView
     }
@@ -84,12 +99,15 @@ struct WebLoginView: UIViewRepresentable {
         weak var webView: WKWebView?
         private var timer: Timer?
         private var didLogin = false
+        private var checking = false
 
         init(onLoggedIn: @escaping (Int, String) -> Void,
              onError:    @escaping (String) -> Void) {
             self.onLoggedIn = onLoggedIn
             self.onError    = onError
         }
+
+        deinit { timer?.invalidate() }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             startPolling(webView)
@@ -104,26 +122,30 @@ struct WebLoginView: UIViewRepresentable {
         }
 
         private func checkLogin(_ webView: WKWebView) {
-            guard !didLogin else { return }
+            guard !didLogin, !checking else { return }
+            checking = true
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                guard let self, !self.didLogin else { return }
-                guard let musicU = cookies.first(where: { $0.name == "MUSIC_U" }) else { return }
-                self.didLogin = true
-                self.timer?.invalidate()
+                guard let self else { return }
+                guard !self.didLogin,
+                      cookies.contains(where: { $0.name == "MUSIC_U" && !$0.value.isEmpty }) else {
+                    self.checking = false
+                    return
+                }
 
                 // 同步所有 163.com cookie 到 URLSession
                 for c in cookies where c.domain.contains("163.com") {
                     HTTPCookieStorage.shared.setCookie(c)
                 }
 
-                // 用 MUSIC_U 换取 uid/name
+                // 用 MUSIC_U 换取 uid/name;只有拿到有效 uid 才算登录成功
                 Task {
-                    do {
-                        let (uid, name) = try await NeteaseAPI.shared.fetchCurrentUser()
-                        await MainActor.run { self.onLoggedIn(uid, name) }
-                    } catch {
-                        let _ = musicU.value
-                        await MainActor.run { self.onLoggedIn(0, "用户") }
+                    let result = try? await NeteaseAPI.shared.fetchCurrentUser()
+                    await MainActor.run {
+                        self.checking = false
+                        guard let (uid, name) = result, uid > 0 else { return } // 无效则继续轮询
+                        self.didLogin = true
+                        self.timer?.invalidate()
+                        self.onLoggedIn(uid, name)
                     }
                 }
             }
