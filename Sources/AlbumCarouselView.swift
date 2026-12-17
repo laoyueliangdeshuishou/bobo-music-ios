@@ -1,5 +1,22 @@
 import SwiftUI
 import UIKit
+import AudioToolbox
+
+// MARK: - 滑动触感与音效
+
+@MainActor
+enum SwipeFeedback {
+    private static let generator = UISelectionFeedbackGenerator()
+
+    static func prepare() { generator.prepare() }
+
+    /// 每滑过一张封面:轻触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)
+    static func tick() {
+        generator.selectionChanged()
+        generator.prepare()
+        AudioServicesPlaySystemSound(1104)
+    }
+}
 
 // MARK: - 封面缓存
 
@@ -91,7 +108,10 @@ struct AlbumCarouselView: View {
                 .gesture(dragGesture)   // 改为 .gesture，让子视图 onTapGesture 优先
             }
             .clipped()
-            .onAppear { syncPos() }
+            .onAppear {
+                syncPos()
+                SwipeFeedback.prepare()
+            }
             .onChange(of: store.currentSong?.albumId) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }),
@@ -190,12 +210,14 @@ struct AlbumCarouselView: View {
                 if !isDragging {
                     isDragging   = true
                     dragStartPos = pos
+                    SwipeFeedback.prepare()
                 }
                 let raw       = dragStartPos - v.translation.width / ptPerUnit
                 let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
                 let newCenter = Int(newPos.rounded())
                 if newCenter != center {
                     center = newCenter
+                    SwipeFeedback.tick()   // 每滑过一张:触感 + 音效
                     prefetch(around: center)
                 }
                 pos = newPos
@@ -205,6 +227,7 @@ struct AlbumCarouselView: View {
                 let velocity = -v.velocity.width / (ptPerUnit * 2.5)
                 let raw      = pos + velocity
                 let snapped  = min(max(Int(raw.rounded()), 0), albums.count - 1)
+                if snapped != center { SwipeFeedback.tick() }
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
                     pos    = CGFloat(snapped)
                     center = snapped
