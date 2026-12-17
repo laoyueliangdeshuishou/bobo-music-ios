@@ -92,6 +92,8 @@ struct ContentView: View {
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
         if store.isLoggedIn {
+            // 先用本地缓存立刻显示,不用等网络
+            if store.uid > 0 { store.restoreCache(uid: store.uid) }
             refreshAvatar()
             loadLiked()
         }
@@ -115,20 +117,16 @@ struct ContentView: View {
             do {
                 let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
                 guard store.uid == uid, store.isLoggedIn else { return }
-                // 每首歌一张封面:id 使用歌曲 id,不再按专辑去重
-                var seen = Set<Int>()
-                var list: [NeteaseAlbum] = []
-                for s in songs where seen.insert(s.id).inserted {
-                    list.append(NeteaseAlbum(id: s.id, name: s.name,
-                                            coverUrl: s.albumCoverUrl, artist: s.artist))
-                }
+                store.saveCache(uid: uid, songs: songs)
                 // 没有变化时不替换,避免转盘无谓刷新
                 if store.songs.map(\.id) != songs.map(\.id) {
-                    store.songs = songs
-                    store.albums = list
+                    store.apply(songs: songs)
                 }
             } catch {
-                store.errorText = "加载失败:\(error.localizedDescription)"
+                // 已有缓存内容时,后台刷新失败不打扰用户
+                if store.albums.isEmpty {
+                    store.errorText = "加载失败:\(error.localizedDescription)"
+                }
             }
         }
     }

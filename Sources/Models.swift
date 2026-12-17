@@ -1,13 +1,13 @@
 import Foundation
 
-struct NeteaseAlbum: Identifiable, Hashable {
+struct NeteaseAlbum: Identifiable, Hashable, Codable {
     let id: Int
     let name: String
     let coverUrl: String
     let artist: String
 }
 
-struct NeteaseSong: Identifiable, Hashable {
+struct NeteaseSong: Identifiable, Hashable, Codable {
     let id: Int
     let name: String
     let artist: String
@@ -27,6 +27,39 @@ final class AppStore: ObservableObject {
     @Published var currentSong: NeteaseSong? = nil
     @Published var isLoading = false
     @Published var errorText = ""
+
+    // MARK: - 本地缓存(先显示缓存,再后台刷新)
+
+    private static func cacheURL(uid: Int) -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("liked_songs_\(uid).json")
+    }
+
+    /// 把歌曲列表应用到界面(每首歌一张封面)
+    func apply(songs list: [NeteaseSong]) {
+        var seen = Set<Int>()
+        var result: [NeteaseAlbum] = []
+        for s in list where seen.insert(s.id).inserted {
+            result.append(NeteaseAlbum(id: s.id, name: s.name,
+                                       coverUrl: s.albumCoverUrl, artist: s.artist))
+        }
+        songs = list
+        albums = result
+    }
+
+    /// 读取本地缓存,成功则立即显示
+    func restoreCache(uid: Int) {
+        guard albums.isEmpty,
+              let data = try? Data(contentsOf: Self.cacheURL(uid: uid)),
+              let list = try? JSONDecoder().decode([NeteaseSong].self, from: data),
+              !list.isEmpty else { return }
+        apply(songs: list)
+    }
+
+    func saveCache(uid: Int, songs list: [NeteaseSong]) {
+        guard let data = try? JSONEncoder().encode(list) else { return }
+        try? data.write(to: Self.cacheURL(uid: uid), options: .atomic)
+    }
 
     func songsForAlbum(id: Int) -> [NeteaseSong] {
         songs.filter { $0.albumId == id }
