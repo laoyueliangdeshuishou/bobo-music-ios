@@ -28,6 +28,13 @@ final class AppStore: ObservableObject {
     @Published var isLoading = false
     @Published var errorText = ""
 
+    init() {
+        // 锁屏/控制中心的“下一首”
+        AudioPlayer.shared.onNextCommand = { [weak self] in
+            self?.playNext()
+        }
+    }
+
     // MARK: - 本地缓存(先显示缓存,再后台刷新)
 
     private static func cacheURL(uid: Int) -> URL {
@@ -67,6 +74,7 @@ final class AppStore: ObservableObject {
 
     func play(_ song: NeteaseSong) {
         currentSong = song
+        AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist, album: song.albumName)
         Task { @MainActor in
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
                 errorText = "暂时无法播放这首歌"
