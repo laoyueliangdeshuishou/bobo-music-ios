@@ -46,7 +46,7 @@ struct NowPlayingBar: View {
             Button { onLocate() } label: { Cover(key: song.albumCoverUrl).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous)) }.buttonStyle(.plain)
             VStack(spacing: 1) {
                 Text(song.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.tail).foregroundColor(.white).frame(maxWidth: .infinity, alignment: .center)
-                Slider(value: Binding(get: { min(max(player.currentTime, 0), total) }, set: { player.seek(to: $0) }), in: 0...total).tint(.white).controlSize(.small).frame(maxWidth: 150, height: 12).disabled(player.duration <= 0)
+                Slider(value: Binding(get: { min(max(player.currentTime, 0), total) }, set: { player.seek(to: $0) }), in: 0...total).tint(.white).controlSize(.small).frame(maxWidth: 150).disabled(player.duration <= 0)
                 HStack(spacing: 24) { Button { store.playPrevious() } label: { Image(systemName: "backward.fill") }; Button { player.toggle() } label: { Image(systemName: player.isPlaying ? "pause.fill" : "play.fill") }; Button { store.playNext() } label: { Image(systemName: "forward.fill") } }.font(.system(size: 20, weight: .semibold)).foregroundColor(.white).frame(maxWidth: .infinity, alignment: .center)
             }
         }
