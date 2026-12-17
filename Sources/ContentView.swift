@@ -32,7 +32,21 @@ struct ContentView: View {
 
 struct GlassBarBackground: View {
     var radius: CGFloat = 18
-    var body: some View { let shape = RoundedRectangle(cornerRadius: radius, style: .continuous); Color.clear.background(.ultraThinMaterial, in: shape).overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5)) }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        Group {
+            if #available(iOS 26.0, *) {
+                shape.fill(.clear)
+                    .glassEffect(.regular, in: shape)
+                    .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+            } else {
+                Color.clear
+                    .background(.ultraThinMaterial, in: shape)
+                    .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+            }
+        }
+    }
 }
 
 struct NowPlayingBar: View {
@@ -40,16 +54,112 @@ struct NowPlayingBar: View {
     var onLocate: () -> Void = {}
     @EnvironmentObject var store: AppStore
     @ObservedObject var player = AudioPlayer.shared
+    @State private var isEditingProgress = false
+    @State private var previewTime: Double = 0
+
     private var total: Double { max(player.duration, 0.01) }
+    private var displayedProgress: Double {
+        isEditingProgress ? previewTime : min(max(player.currentTime, 0), total)
+    }
+
     var body: some View {
-        HStack(spacing: 7) {
-            Button { onLocate() } label: { Cover(key: song.albumCoverUrl).frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous)) }.buttonStyle(.plain)
-            VStack(spacing: 1) {
-                Text(song.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.tail).foregroundColor(.white).frame(maxWidth: .infinity, alignment: .center)
-                Slider(value: Binding(get: { min(max(player.currentTime, 0), total) }, set: { player.seek(to: $0) }), in: 0...total).tint(.white).controlSize(.small).frame(maxWidth: 150).disabled(player.duration <= 0)
-                HStack(spacing: 24) { Button { store.playPrevious() } label: { Image(systemName: "backward.fill") }; Button { player.toggle() } label: { Image(systemName: player.isPlaying ? "pause.fill" : "play.fill") }; Button { store.playNext() } label: { Image(systemName: "forward.fill") } }.font(.system(size: 20, weight: .semibold)).foregroundColor(.white).frame(maxWidth: .infinity, alignment: .center)
+        HStack(spacing: 9) {
+            Button { onLocate() } label: {
+                Cover(key: song.albumCoverUrl)
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("定位到当前歌曲")
+
+            VStack(spacing: 3) {
+                VStack(spacing: 1) {
+                    Text(song.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    Text(song.artist)
+                        .font(.system(size: 10, weight: .regular))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .foregroundColor(.white.opacity(0.68))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { displayedProgress },
+                        set: { previewTime = $0 }
+                    ),
+                    in: 0...total,
+                    onEditingChanged: { editing in
+                        if editing {
+                            previewTime = min(max(player.currentTime, 0), total)
+                            isEditingProgress = true
+                        } else {
+                            let target = min(max(previewTime, 0), total)
+                            isEditingProgress = false
+                            player.seek(to: target)
+                        }
+                    }
+                )
+                .tint(.white)
+                .controlSize(.small)
+                .frame(maxWidth: 164)
+                .disabled(player.duration <= 0)
+                .accessibilityLabel("播放进度")
+
+                HStack {
+                    Text(Self.timeString(displayedProgress))
+                    Spacer(minLength: 8)
+                    Text(Self.timeString(player.duration))
+                }
+                .font(.system(size: 9, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundColor(.white.opacity(0.62))
+                .frame(maxWidth: 164)
+
+                HStack(spacing: 25) {
+                    Button { store.playPrevious() } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                    }
+                    .accessibilityLabel("上一首")
+
+                    Button { player.toggle() } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 21, weight: .bold))
+                            .frame(width: 32, height: 28)
+                    }
+                    .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                    Button { store.playNext() } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                    }
+                    .accessibilityLabel("下一首")
+                }
+                .foregroundColor(.white)
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
         }
-        .padding(.horizontal, 7).padding(.vertical, 4).frame(maxWidth: 300).background { GlassBarBackground() }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 320)
+        .background { GlassBarBackground() }
+        .onChange(of: song.id) { _ in
+            isEditingProgress = false
+            previewTime = 0
+        }
+    }
+
+    private static func timeString(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
+        let value = Int(seconds)
+        return String(format: "%d:%02d", value / 60, value % 60)
     }
 }
