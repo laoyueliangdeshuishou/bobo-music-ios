@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import MediaPlayer
 import UIKit
 
 @MainActor
@@ -19,17 +20,68 @@ final class AudioPlayer: ObservableObject {
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
 
     var onTrackEnded: (() -> Void)?
+    var onNextCommand: (() -> Void)?
 
     private init() {
         player.automaticallyWaitsToMinimizeStalling = false
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         observeInterruptions()
+        setupRemoteCommands()
     }
 
     private func activateSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+    }
+
+    // MARK: - 锁屏 / 控制中心
+
+    private func setupRemoteCommands() {
+        let c = MPRemoteCommandCenter.shared()
+        c.playCommand.isEnabled = true
+        c.pauseCommand.isEnabled = true
+        c.togglePlayPauseCommand.isEnabled = true
+        c.nextTrackCommand.isEnabled = true
+        c.previousTrackCommand.isEnabled = false
+
+        c.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.resume() }
+            return .success
+        }
+        c.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.toggle() }
+            return .success
+        }
+        c.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onNextCommand?() }
+            return .success
+        }
+    }
+
+    /// 设置锁屏显示的歌曲信息
+    func setNowPlaying(title: String, artist: String, album: String) {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: artist,
+            MPMediaItemPropertyAlbumTitle: album,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0,
+            MPNowPlayingInfoPropertyPlaybackRate: 1.0
+        ]
+        info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func refreshNowPlayingState() {
+        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
     }
 
     // MARK: - 切歌期间的后台任务(防止锁屏时歌曲播完后 App 被挂起)
@@ -61,10 +113,12 @@ final class AudioPlayer: ObservableObject {
                 guard let self else { return }
                 if type == .began {
                     self.isPlaying = false
+                    self.refreshNowPlayingState()
                 } else if shouldResume, self.player.currentItem != nil {
                     self.activateSession()
                     self.player.play()
                     self.isPlaying = true
+                    self.refreshNowPlayingState()
                 }
             }
         }
@@ -134,6 +188,7 @@ final class AudioPlayer: ObservableObject {
         player.volume = 1.0
         player.play()
         isPlaying = true
+        refreshNowPlayingState()
         // 新歌已开始播放,音频后台模式接管,释放临时后台任务
         endTransition()
     }
@@ -141,12 +196,14 @@ final class AudioPlayer: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        refreshNowPlayingState()
     }
 
     func resume() {
         activateSession()
         player.play()
         isPlaying = true
+        refreshNowPlayingState()
     }
 
     func toggle() {
@@ -158,6 +215,8 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
         endTransition()
     }
 
