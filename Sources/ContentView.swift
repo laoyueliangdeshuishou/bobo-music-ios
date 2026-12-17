@@ -175,40 +175,77 @@ struct NowPlayingBar: View {
     @EnvironmentObject var store: AppStore
     @ObservedObject var player = AudioPlayer.shared
 
+    private var total: Double { max(player.duration, 0.01) }
+
     var body: some View {
-        HStack(spacing: 10) {
-            Button { onLocate() } label: {
-                Cover(key: song.albumCoverUrl)
-                    .frame(width: 46, height: 46)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button { onLocate() } label: {
+                    Cover(key: song.albumCoverUrl)
+                        .frame(width: 46, height: 46)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
 
-            Text("\(song.name) · \(song.artist)")
-                .font(.subheadline)
-                .fontWeight(.medium)
-                .lineLimit(1)
-                .foregroundColor(.white)
-
-            Spacer()
-
-            Button { player.toggle() } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 18, weight: .semibold))
+                Text("\(song.name) · \(song.artist)")
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
                     .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
+
+                Spacer(minLength: 4)
+
+                Button { store.playPrevious() } label: {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 38, height: 44)
+                }
+
+                Button { player.toggle() } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 44)
+                }
+
+                Button { store.playNext() } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 38, height: 44)
+                }
             }
 
-            Button { store.playNext() } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
+            HStack(spacing: 8) {
+                Text(Self.format(player.currentTime))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.white.opacity(0.65))
+                    .frame(width: 36, alignment: .trailing)
+
+                Slider(value: Binding(
+                    get: { min(max(player.currentTime, 0), total) },
+                    set: { player.seek(to: $0) }
+                ), in: 0...total)
+                .tint(.white)
+
+                Text(Self.format(player.duration))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.white.opacity(0.65))
+                    .frame(width: 36, alignment: .leading)
             }
+            .disabled(player.duration <= 0)
         }
         .padding(.leading, 8)
-        .padding(.trailing, 4)
-        .padding(.vertical, 8)
+        .padding(.trailing, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
         .background { GlassBarBackground() }
+    }
+
+    private static func format(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let s = Int(seconds)
+        return String(format: "%d:%02d", s / 60, s % 60)
     }
 }
