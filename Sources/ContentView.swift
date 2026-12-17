@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @State private var showLogin = false
+    @State private var locateTick = 0
 
     var body: some View {
         ZStack {
@@ -22,7 +23,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 AlbumCarouselView(albums: store.albums)
-                    .id(store.uid)
+                    .id("\(store.uid)-\(locateTick)")
                     .ignoresSafeArea()
             }
 
@@ -47,7 +48,7 @@ struct ContentView: View {
                 Spacer()
 
                 if let song = store.currentSong {
-                    NowPlayingBar(song: song)
+                    NowPlayingBar(song: song, onLocate: { locateTick += 1 })
                         .padding(.horizontal, 16)
                         .padding(.bottom, 32)
                 }
@@ -107,16 +108,41 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Liquid Glass 背景(iOS 26+ 用 glassEffect,低版本回退到毛玻璃)
+
+struct GlassBarBackground: View {
+    var radius: CGFloat = 26
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            Color.clear.glassEffect(.regular.interactive(), in: shape)
+        } else {
+            Color.clear.background(.ultraThinMaterial, in: shape)
+        }
+        #else
+        Color.clear
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+        #endif
+    }
+}
+
 struct NowPlayingBar: View {
     let song: NeteaseSong
+    var onLocate: () -> Void = {}
     @EnvironmentObject var store: AppStore
     @ObservedObject var player = AudioPlayer.shared
 
     var body: some View {
         HStack(spacing: 10) {
-            Cover(key: song.albumCoverUrl)
-                .frame(width: 46, height: 46)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+            Button { onLocate() } label: {
+                Cover(key: song.albumCoverUrl)
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
             Text("\(song.name) · \(song.artist)")
                 .font(.subheadline)
@@ -143,6 +169,6 @@ struct NowPlayingBar: View {
         .padding(.leading, 8)
         .padding(.trailing, 4)
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .background { GlassBarBackground() }
     }
 }
