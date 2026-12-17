@@ -96,6 +96,7 @@ final class NeteaseAPI {
         let url = URL(string: "https://music.163.com/weapi\(path)?csrf_token=\(csrfToken())")!
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("https://music.163.com",             forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
@@ -146,6 +147,20 @@ final class NeteaseAPI {
 
     // MARK: - 喜欢的音乐
 
+    private func parseSong(_ t: [String: Any]) -> NeteaseSong? {
+        guard let id = t["id"] as? Int, let name = t["name"] as? String else { return nil }
+        let ar = (t["ar"] as? [[String: Any]])?.first
+        let al = t["al"] as? [String: Any]
+        return NeteaseSong(
+            id:            id,
+            name:          name,
+            artist:        ar?["name"]   as? String ?? "",
+            albumId:       al?["id"]     as? Int    ?? 0,
+            albumName:     al?["name"]   as? String ?? "",
+            albumCoverUrl: al?["picUrl"] as? String ?? ""
+        )
+    }
+
     func fetchLikedSongs(uid: Int) async throws -> [NeteaseSong] {
         let r1 = try await post(path: "/user/playlist",
                                 body: ["uid": uid, "limit": 1, "offset": 0])
@@ -155,25 +170,36 @@ final class NeteaseAPI {
         else { return [] }
 
         let r2 = try await post(path: "/v3/playlist/detail",
-                                body: ["id": lid, "n": 1000])
-        guard
-            let playlist = r2["playlist"] as? [String: Any],
-            let tracks   = playlist["tracks"] as? [[String: Any]]
-        else { return [] }
+                                body: ["id": lid, "n": 1000, "s": 0])
+        guard let playlist = r2["playlist"] as? [String: Any] else { return [] }
 
-        return tracks.compactMap { t -> NeteaseSong? in
-            guard let id = t["id"] as? Int, let name = t["name"] as? String else { return nil }
-            let ar = (t["ar"] as? [[String: Any]])?.first
-            let al = t["al"] as? [String: Any]
-            return NeteaseSong(
-                id:            id,
-                name:          name,
-                artist:        ar?["name"]   as? String ?? "",
-                albumId:       al?["id"]     as? Int    ?? 0,
-                albumName:     al?["name"]   as? String ?? "",
-                albumCoverUrl: al?["picUrl"] as? String ?? ""
-            )
+        let tracks   = playlist["tracks"]   as? [[String: Any]] ?? []
+        let trackIds = (playlist["trackIds"] as? [[String: Any]] ?? [])
+            .compactMap { $0["id"] as? Int }
+
+        var byId: [Int: NeteaseSong] = [:]
+        for t in tracks {
+            if let s = parseSong(t) { byId[s.id] = s }
         }
+
+        // tracks 最多返回 1000 首,超出的部分用 trackIds 分批补全
+        let missing = trackIds.filter { byId[$0] == nil }
+        var start = 0
+        while start < missing.count {
+            let chunk = Array(missing[start..<min(start + 500, missing.count)])
+            start += 500
+            let c = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
+            let r = try await post(path: "/v3/song/detail", body: ["c": c])
+            for t in (r["songs"] as? [[String: Any]] ?? []) {
+                if let s = parseSong(t) { byId[s.id] = s }
+            }
+        }
+
+        // 按 trackIds 的顺序(新收藏在前)输出;没有 trackIds 时退回 tracks 顺序
+        if trackIds.isEmpty {
+            return tracks.compactMap(parseSong)
+        }
+        return trackIds.compactMap { byId[$0] }
     }
 
     func fetchSongURL(id: Int) async throws -> URL? {
