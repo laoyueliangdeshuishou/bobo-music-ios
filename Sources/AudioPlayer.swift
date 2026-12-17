@@ -8,10 +8,13 @@ final class AudioPlayer: ObservableObject {
     static let shared = AudioPlayer()
 
     @Published private(set) var isPlaying = false
+    @Published private(set) var currentTime: Double = 0
+    @Published private(set) var duration: Double = 0
 
     private let player = AVPlayer()
     private var endToken: NSObjectProtocol?
     private var interruptionToken: NSObjectProtocol?
+    private var timeToken: Any?
     private var urls: [Int: URL] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<URL?, Never>] = [:]
@@ -42,12 +45,27 @@ final class AudioPlayer: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         observeInterruptions()
         setupRemoteCommands()
+        setupTimeObserver()
     }
 
     private func activateSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+    }
+
+    /// 定时发布播放进度,供播放栏进度条使用
+    private func setupTimeObserver() {
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.isSeeking {
+                    let s = time.seconds
+                    if s.isFinite { self.currentTime = max(0, s) }
+                }
+            }
+        }
     }
 
     // MARK: - 锁屏 / 控制中心
@@ -95,6 +113,7 @@ final class AudioPlayer: ObservableObject {
         let gen = seekGeneration
         isSeeking = true
         seekTarget = target
+        currentTime = target
         // 先把目标位置写入锁屏,进度条不会跳回旧位置
         refreshNowPlayingState()
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
@@ -103,6 +122,7 @@ final class AudioPlayer: ObservableObject {
                 guard let self, self.seekGeneration == gen else { return }
                 // 只有最后一次 seek 完成后才恢复读取真实进度
                 self.isSeeking = false
+                self.currentTime = target
                 self.refreshNowPlayingState()
             }
         }
@@ -151,12 +171,13 @@ final class AudioPlayer: ObservableObject {
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
     }
 
-    /// 读取总时长并写入锁屏
+    /// 读取总时长并写入锁屏与播放栏
     private func publishDuration(asset: AVAsset, item: AVPlayerItem) {
         Task {
             guard let d = try? await asset.load(.duration) else { return }
             let s = d.seconds
             guard s.isFinite, s > 0, self.player.currentItem === item else { return }
+            self.duration = s
             var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
             info[MPMediaItemPropertyPlaybackDuration] = s
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
@@ -262,6 +283,8 @@ final class AudioPlayer: ObservableObject {
         // 新歌开始,丢弃上一首未完成的拖动状态
         seekGeneration += 1
         isSeeking = false
+        currentTime = 0
+        duration = 0
         let asset = assets[url] ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
@@ -301,6 +324,8 @@ final class AudioPlayer: ObservableObject {
         isPlaying = false
         seekGeneration += 1
         isSeeking = false
+        currentTime = 0
+        duration = 0
         nowPlayingKey = ""
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
