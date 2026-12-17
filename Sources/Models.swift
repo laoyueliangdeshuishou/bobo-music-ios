@@ -20,6 +20,7 @@ struct NeteaseSong: Identifiable, Hashable {
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
     @Published var username = ""
+    @Published var avatarUrl = ""
     @Published var uid = 0
     @Published var albums: [NeteaseAlbum] = []
     @Published var songs: [NeteaseSong] = []

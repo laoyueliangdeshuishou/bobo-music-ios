@@ -33,27 +33,33 @@ struct LoginView: View {
                 Spacer()
             }
         }
-        .onAppear { if !store.isLoggedIn { model.start(onSuccess: success) } }
+        .onAppear {
+            if !store.isLoggedIn {
+                model.start(onSuccess: success)
+            } else if store.avatarUrl.isEmpty {
+                Task { store.avatarUrl = await NeteaseAPI.shared.fetchAvatarURL() }
+            }
+        }
         .onDisappear { model.stop() }
     }
 
     private var accountView: some View {
         VStack(spacing: 16) {
-            Image(systemName: "person.crop.circle.fill")
-                .font(.system(size: 72))
-                .foregroundColor(.white.opacity(0.9))
+            Group {
+                if store.avatarUrl.isEmpty {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 88))
+                        .foregroundColor(.white.opacity(0.9))
+                } else {
+                    Cover(key: store.avatarUrl)
+                        .frame(width: 88, height: 88)
+                        .clipShape(Circle())
+                }
+            }
             Text(store.username.isEmpty ? "用户" : store.username)
                 .font(.title2)
                 .fontWeight(.semibold)
                 .foregroundColor(.white)
-            if store.uid > 0 {
-                Text("UID: \(store.uid)")
-                    .font(.subheadline)
-                    .foregroundColor(.white.opacity(0.6))
-            }
-            Text("已登录网易云音乐")
-                .font(.footnote)
-                .foregroundColor(.white.opacity(0.5))
             Button("退出登录") { logout() }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
@@ -99,6 +105,7 @@ struct LoginView: View {
         store.isLoggedIn = true
         store.uid = uid
         store.username = name
+        Task { store.avatarUrl = await NeteaseAPI.shared.fetchAvatarURL() }
         // 留在页面上显示账号信息,由用户点"完成"关闭
     }
 
@@ -110,10 +117,12 @@ struct LoginView: View {
         let d = UserDefaults.standard
         d.removeObject(forKey: "netease_uid")
         d.removeObject(forKey: "netease_name")
+        d.removeObject(forKey: "netease_avatar")
         d.removeObject(forKey: "netease_session_cookies")
         store.isLoggedIn = false
         store.uid = 0
         store.username = ""
+        store.avatarUrl = ""
         store.albums = []
         store.songs = []
         model.start(onSuccess: success)
