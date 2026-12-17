@@ -14,7 +14,12 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 HStack { Button { showLogin = true } label: { ZStack { Circle().fill(.white.opacity(0.12)).frame(width: 40, height: 40); if store.isLoggedIn && !store.avatarUrl.isEmpty { Cover(key: store.avatarUrl).frame(width: 40, height: 40).clipShape(Circle()) } else { Image(systemName: store.isLoggedIn ? "person.crop.circle.fill" : "info.circle").font(.system(size: 22)).foregroundColor(.white) } } }; Spacer() }.padding(.horizontal, 20).padding(.top, 12)
                 Spacer()
-                if let song = store.currentSong { NowPlayingBar(song: song, onLocate: { locateTick += 1 }).padding(.horizontal, 28).padding(.bottom, 32) }
+                if let song = store.currentSong {
+                    NowPlayingBar(song: song, onLocate: { locateTick += 1 })
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 0)
+                        .background { GlassBarBackground(radius: 18).ignoresSafeArea(edges: .bottom) }
+                }
             }
         }
         .sheet(isPresented: $showLogin) { LoginView().environmentObject(store) }
@@ -63,30 +68,29 @@ struct NowPlayingBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: 14) {
             Button { onLocate() } label: {
                 Cover(key: song.albumCoverUrl)
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .frame(width: 68, height: 68)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("定位到当前歌曲")
 
-            VStack(spacing: 3) {
-                VStack(spacing: 1) {
+            VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(song.name)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundColor(.white)
-                        .frame(maxWidth: .infinity, alignment: .center)
                     Text(song.artist)
-                        .font(.system(size: 10, weight: .regular))
+                        .font(.system(size: 12, weight: .regular))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .foregroundColor(.white.opacity(0.68))
-                        .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Slider(
                     value: Binding(
@@ -106,51 +110,52 @@ struct NowPlayingBar: View {
                     }
                 )
                 .tint(.white)
-                .controlSize(.small)
-                .frame(maxWidth: 164)
+                .controlSize(.regular)
                 .disabled(player.duration <= 0)
                 .accessibilityLabel("播放进度")
 
                 HStack {
                     Text(Self.timeString(displayedProgress))
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 16)
                     Text(Self.timeString(player.duration))
                 }
-                .font(.system(size: 9, weight: .medium, design: .rounded).monospacedDigit())
-                .foregroundColor(.white.opacity(0.62))
-                .frame(maxWidth: 164)
-
-                HStack(spacing: 25) {
-                    Button { store.playPrevious() } label: {
-                        Image(systemName: "backward.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                    }
-                    .accessibilityLabel("上一首")
-
-                    Button { player.toggle() } label: {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 21, weight: .bold))
-                            .frame(width: 32, height: 28)
-                    }
-                    .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
-
-                    Button { store.playNext() } label: {
-                        Image(systemName: "forward.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                    }
-                    .accessibilityLabel("下一首")
-                }
-                .foregroundColor(.white)
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundColor(.white.opacity(0.72))
             }
+            .frame(maxWidth: .infinity, minHeight: 68)
+
+            HStack(spacing: 17) {
+                Button { store.playPrevious() } label: {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 23, weight: .semibold))
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("上一首")
+
+                Button { player.toggle() } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 27, weight: .bold))
+                        .frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                Button { store.playNext() } label: {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 23, weight: .semibold))
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("下一首")
+            }
+            .foregroundColor(.white)
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .frame(maxWidth: 320)
-        .background { GlassBarBackground() }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background { GlassBarBackground(radius: 18) }
         .onChange(of: song.id) { _ in
             isEditingProgress = false
             previewTime = 0
