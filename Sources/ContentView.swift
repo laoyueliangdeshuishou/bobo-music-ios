@@ -156,22 +156,14 @@ struct GlassBarBackground: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         ZStack {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                Color.clear.glassEffect(.regular, in: shape)
-            } else {
-                Color.clear.background(.ultraThinMaterial, in: shape)
-            }
-            #else
             Color.clear.background(.ultraThinMaterial, in: shape)
-            #endif
 
             shape.fill(
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(0.075),
-                        Color.black.opacity(0.16),
-                        Color.black.opacity(0.28)
+                        Color.white.opacity(0.035),
+                        Color.black.opacity(0.10),
+                        Color.black.opacity(0.19)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
@@ -192,14 +184,14 @@ struct NowPlayingBar: View {
     @State private var previewTime: Double = 0
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
-    private var coverSize: CGFloat { isCompactLandscape ? 42 : 56 }
+    private var coverSize: CGFloat { isCompactLandscape ? 40 : 56 }
     private var total: Double { max(player.duration, 0.01) }
     private var displayedTime: Double {
         isScrubbing ? previewTime : min(max(player.currentTime, 0), total)
     }
 
     var body: some View {
-        HStack(spacing: isCompactLandscape ? 10 : 12) {
+        HStack(spacing: isCompactLandscape ? 11 : 12) {
             Button { onLocate() } label: {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: coverSize, height: coverSize)
@@ -208,7 +200,7 @@ struct NowPlayingBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: .leading, spacing: isCompactLandscape ? 3 : 7) {
+            VStack(alignment: .leading, spacing: isCompactLandscape ? 2 : 7) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.name)
                         .font(isCompactLandscape ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
@@ -228,41 +220,44 @@ struct NowPlayingBar: View {
                         Text(Self.format(player.duration))
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
-                    .font(isCompactLandscape ? .system(size: 9, weight: .regular, design: .monospaced) : .caption2.monospacedDigit())
+                    .font(isCompactLandscape ? .system(size: 8, weight: .regular, design: .monospaced) : .caption2.monospacedDigit())
                     .foregroundColor(.white.opacity(0.58))
                 }
+                .padding(.horizontal, isCompactLandscape ? 13 : 0)
 
-                HStack(spacing: isCompactLandscape ? 24 : 30) {
+                HStack(spacing: isCompactLandscape ? 19 : 30) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
                             .font(.system(size: isCompactLandscape ? 14 : 15, weight: .medium))
-                            .frame(width: 28, height: isCompactLandscape ? 22 : 28)
+                            .frame(width: 26, height: isCompactLandscape ? 20 : 28)
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: isCompactLandscape ? 16 : 17, weight: .semibold))
-                            .frame(width: 32, height: isCompactLandscape ? 22 : 28)
+                            .frame(width: 30, height: isCompactLandscape ? 20 : 28)
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                     Button { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
                             .font(.system(size: 15, weight: .medium))
-                            .frame(width: 30, height: 28)
+                            .frame(width: 26, height: isCompactLandscape ? 20 : 28)
                     }
                     .accessibilityLabel("下一首")
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
+                .padding(.horizontal, isCompactLandscape ? 12 : 0)
             }
         }
-        .padding(.horizontal, isCompactLandscape ? 10 : 12)
-        .padding(.vertical, isCompactLandscape ? 5 : 11)
-        .frame(maxWidth: .infinity)
-        .background { GlassBarBackground(radius: isCompactLandscape ? 19 : 22) }
+        .padding(.horizontal, isCompactLandscape ? 13 : 12)
+        .padding(.vertical, isCompactLandscape ? 3 : 11)
+        .frame(maxWidth: isCompactLandscape ? 560 : .infinity)
+        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private var progressControl: some View {
@@ -271,8 +266,8 @@ struct NowPlayingBar: View {
             let progress = min(max(displayedTime / total, 0), 1)
             let thumbX = width * progress
 
-            let trackHeight: CGFloat = isCompactLandscape ? 1.8 : 2
-            let controlHeight: CGFloat = isCompactLandscape ? 13 : 18
+            let trackHeight: CGFloat = isCompactLandscape ? 1.6 : 2
+            let controlHeight: CGFloat = isCompactLandscape ? 10 : 18
 
             ZStack(alignment: .leading) {
                 Capsule()
@@ -285,8 +280,8 @@ struct NowPlayingBar: View {
 
                 Circle()
                     .fill(Color.white)
-                    .frame(width: isCompactLandscape ? 7 : 8, height: isCompactLandscape ? 7 : 8)
-                    .position(x: min(max(thumbX, 4), max(width - 4, 4)), y: controlHeight / 2)
+                    .frame(width: isCompactLandscape ? 6 : 8, height: isCompactLandscape ? 6 : 8)
+                    .position(x: min(max(thumbX, 3), max(width - 3, 3)), y: controlHeight / 2)
             }
             .frame(height: controlHeight)
             .contentShape(Rectangle())
@@ -313,7 +308,7 @@ struct NowPlayingBar: View {
             .accessibilityLabel("播放进度")
             .accessibilityValue("\(Self.format(displayedTime)) / \(Self.format(player.duration))")
         }
-        .frame(height: isCompactLandscape ? 13 : 18)
+        .frame(height: isCompactLandscape ? 10 : 18)
         .disabled(player.duration <= 0)
     }
 
