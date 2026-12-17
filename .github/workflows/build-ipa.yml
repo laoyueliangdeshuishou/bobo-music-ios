@@ -2,6 +2,8 @@ name: build-ipa
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -157,6 +159,7 @@ jobs:
           retention-days: 7
 
       - name: Publish IPA as release asset
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
