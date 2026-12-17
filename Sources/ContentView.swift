@@ -8,115 +8,141 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if store.isLoggedIn {
-                // 封面墙铺满全屏（安全区内）
-                AlbumCarouselView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                // 右上角账户按钮（半透明叠加）
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button { showLogin = true } label: {
-                            Image(systemName: "person.crop.circle")
-                                .font(.system(size: 22))
-                                .foregroundColor(.white.opacity(0.55))
-                        }
-                        .padding(.trailing, 24)
-                    }
-                    .padding(.top, 8)
-                    Spacer()
-                }
-
-                // 底部悬浮播放胶囊
-                VStack {
-                    Spacer()
-                    NowPlayingBar()
-                        .padding(.bottom, 20)
-                }
-
-            } else {
-                // 未登录提示
-                VStack(spacing: 20) {
+            if store.albums.isEmpty {
+                VStack(spacing: 16) {
                     Image(systemName: "music.note.list")
-                        .font(.system(size: 60))
-                        .foregroundColor(.white.opacity(0.2))
-                    Text("BOBO MUSIC")
-                        .font(.system(size: 24, weight: .heavy, design: .rounded))
-                        .foregroundColor(.white.opacity(0.5))
-                    Button("登录网易云") { showLogin = true }
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 36)
-                        .padding(.vertical, 14)
-                        .background(Color.white)
-                        .clipShape(Capsule())
+                        .font(.system(size: 48, weight: .light))
+                        .opacity(0.4)
+                    Text(store.isLoading
+                         ? "正在加载…"
+                         : (store.isLoggedIn ? "喜欢的音乐里还没有专辑" : "点左上角登录网易云音乐"))
+                        .font(.subheadline)
+                        .opacity(0.6)
+                }
+                .foregroundColor(.white)
+            } else {
+                AlbumCarouselView(albums: store.albums)
+                    .id(store.uid)
+                    .ignoresSafeArea()
+            }
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button { showLogin = true } label: {
+                        ZStack {
+                            Circle()
+                                .fill(.white.opacity(0.12))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: store.isLoggedIn
+                                  ? "person.crop.circle.fill" : "info.circle")
+                                .font(.system(size: 22))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+
+                Spacer()
+
+                if let song = store.currentSong {
+                    NowPlayingBar(song: song)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 32)
                 }
             }
         }
         .sheet(isPresented: $showLogin) {
-            LoginView()
-                .environmentObject(store)
-                .onDisappear {
-                    if store.isLoggedIn {
-                        Task { await store.loadSongs() }
-                    }
-                }
+            LoginView().environmentObject(store)
         }
-        .task {
-            if store.isLoggedIn {
-                await store.loadSongs()
+        .onAppear(perform: bootstrap)
+        .onChange(of: showLogin) { shown in
+            if !shown && store.isLoggedIn && store.albums.isEmpty {
+                loadLiked()
+            }
+        }
+        .onChange(of: store.currentSong?.id) { _ in
+            preloadNext()
+        }
+    }
+
+    private func bootstrap() {
+        store.isLoggedIn = NeteaseAPI.shared.isLoggedIn()
+        store.uid = NeteaseAPI.shared.savedUID ?? 0
+        store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
+        AudioPlayer.shared.onTrackEnded = { store.playNext() }
+        if store.isLoggedIn && store.albums.isEmpty {
+            loadLiked()
+        }
+    }
+
+    private func loadLiked() {
+        guard let uid = NeteaseAPI.shared.savedUID else { return }
+        store.uid = uid
+        store.isLoading = true
+        store.errorText = ""
+        Task { @MainActor in
+            defer { store.isLoading = false }
+            do {
+                let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
+                guard store.uid == uid, store.isLoggedIn else { return }
+                var seen = Set<Int>()
+                var list: [NeteaseAlbum] = []
+                for s in songs where s.albumId != 0 && seen.insert(s.albumId).inserted {
+                    list.append(NeteaseAlbum(id: s.albumId, name: s.albumName,
+                                            coverUrl: s.albumCoverUrl, artist: s.artist))
+                }
+                store.songs = songs
+                store.albums = list
+            } catch {
+                store.errorText = "加载失败：\(error.localizedDescription)"
             }
         }
     }
+
+    private func preloadNext() {
+        guard let cur = store.currentSong, let next = store.nextSongAfter(cur) else { return }
+        Task { await AudioPlayer.shared.warmAddress([next.id]) }
+    }
 }
 
-// MARK: - 悬浮播放胶囊（对齐效果图）
-
 struct NowPlayingBar: View {
+    let song: NeteaseSong
     @EnvironmentObject var store: AppStore
-    @ObservedObject private var player = AudioPlayer.shared
+    @ObservedObject var player = AudioPlayer.shared
 
     var body: some View {
-        if let song = store.currentSong {
-            HStack(spacing: 12) {
-                // 专辑缩略图
-                CoverImage(url: song.albumCoverUrl)
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+        HStack(spacing: 10) {
+            Cover(key: song.albumCoverUrl)
+                .frame(width: 46, height: 46)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                // 歌名 · 艺人
-                Text("\(song.name) · \(song.artist)")
-                    .font(.system(size: 14, weight: .medium))
+            Text("\(song.name) · \(song.artist)")
+                .font(.subheadline)
+                .fontWeight(.medium)
+                .lineLimit(1)
+                .foregroundColor(.white)
+
+            Spacer()
+
+            Button { player.toggle() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(.white)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                // 暂停 / 播放
-                Button { player.toggle() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 32, height: 32)
-                }
-
-                // 下一首
-                Button { store.next() } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 32, height: 32)
-                }
+                    .frame(width: 44, height: 44)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                Capsule()
-                    .fill(Color(white: 0.14))
-            )
-            .padding(.horizontal, 24)
+
+            Button { store.playNext() } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+            }
         }
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
     }
 }
