@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showLogin = false
     @State private var locateTick = 0
 
@@ -66,12 +67,18 @@ struct ContentView: View {
         }
         .onAppear(perform: bootstrap)
         .onChange(of: showLogin) { shown in
-            if !shown && store.isLoggedIn && store.albums.isEmpty {
+            if !shown && store.isLoggedIn {
                 loadLiked()
             }
         }
         .onChange(of: store.isLoggedIn) { loggedIn in
             if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() }
+        }
+        .onChange(of: scenePhase) { phase in
+            // 回到前台时重新同步红心歌曲
+            if phase == .active && store.isLoggedIn {
+                loadLiked()
+            }
         }
         .onChange(of: store.currentSong?.id) { _ in
             preloadNext()
@@ -86,7 +93,7 @@ struct ContentView: View {
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
         if store.isLoggedIn {
             refreshAvatar()
-            if store.albums.isEmpty { loadLiked() }
+            loadLiked()
         }
     }
 
@@ -99,6 +106,7 @@ struct ContentView: View {
 
     private func loadLiked() {
         guard let uid = NeteaseAPI.shared.savedUID else { return }
+        guard !store.isLoading else { return }
         store.uid = uid
         store.isLoading = true
         store.errorText = ""
@@ -114,8 +122,11 @@ struct ContentView: View {
                     list.append(NeteaseAlbum(id: s.id, name: s.name,
                                             coverUrl: s.albumCoverUrl, artist: s.artist))
                 }
-                store.songs = songs
-                store.albums = list
+                // 没有变化时不替换,避免转盘无谓刷新
+                if store.songs.map(\.id) != songs.map(\.id) {
+                    store.songs = songs
+                    store.albums = list
+                }
             } catch {
                 store.errorText = "加载失败:\(error.localizedDescription)"
             }
