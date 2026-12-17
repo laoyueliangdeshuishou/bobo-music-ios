@@ -85,7 +85,7 @@ struct AlbumCarouselView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .contentShape(Rectangle())
-                .simultaneousGesture(dragGesture)
+                .gesture(dragGesture)   // 改为 .gesture，让子视图 onTapGesture 优先
             }
             .clipped()
             .onAppear { syncPos() }
@@ -159,12 +159,11 @@ struct AlbumCarouselView: View {
                           anchor: UnitPoint(x: 0.5, y: pivotY),
                           perspective: 0.001)
         .scaleEffect(scale)
+        // contentShape 和 onTapGesture 必须在 position 之前，保证坐标系正确
+        .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
+        .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
         .zIndex(Double(100) - af * 10)
-        .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
-        .onTapGesture {
-            handleTap(i: i)
-        }
     }
 
     // MARK: 点击处理
