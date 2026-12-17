@@ -9,247 +9,152 @@ final class CoverCache {
     private init() {
         store.totalCostLimit = 160 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
-        URLCache.shared.diskCapacity = 300 * 1024 * 1024
+        URLCache.shared.diskCapacity   = 256 * 1024 * 1024
     }
-    func cached(_ key: String) -> UIImage? { store.object(forKey: key as NSString) }
-    func load(_ key: String) async -> UIImage? {
-        if let img = cached(key) { return img }
-        guard let url = URL(string: key) else { return nil }
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
-              let img = UIImage(data: data) else { return nil }
-        store.setObject(img, forKey: key as NSString, cost: data.count)
-        return img
-    }
-    func warm(_ keys: [String]) {
-        for k in keys where cached(k) == nil {
-            Task { _ = await load(k) }
-        }
+    func get(_ key: String) -> UIImage? { store.object(forKey: key as NSString) }
+    func set(_ img: UIImage, for key: String) {
+        store.setObject(img, forKey: key as NSString, cost: img.pngData()?.count ?? 0)
     }
 }
 
-// MARK: - 封面组件
+// MARK: - 异步封面图
 
-struct Cover: View {
-    let key: String
-    var placeholderTint: Color = .white.opacity(0.5)
-    @State private var image: UIImage?
+struct CoverImage: View {
+    let url: String
+    @State private var image: UIImage? = nil
+
     var body: some View {
-        ZStack {
-            Rectangle().fill(Color(white: 0.13))
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+        Group {
+            if let img = image {
+                Image(uiImage: img).resizable().scaledToFill()
             } else {
-                Image(systemName: "music.note")
-                    .font(.system(size: 40, weight: .light))
-                    .foregroundColor(placeholderTint)
+                Rectangle().fill(Color.white.opacity(0.08))
+                    .overlay(ProgressView().tint(.white))
             }
         }
-        .task(id: key) { image = await CoverCache.shared.load(key) }
+        .task(id: url) { await load() }
+    }
+
+    private func load() async {
+        if let cached = CoverCache.shared.get(url) { image = cached; return }
+        guard let u = URL(string: url),
+              let (data, _) = try? await URLSession.shared.data(from: u),
+              let img = UIImage(data: data) else { return }
+        CoverCache.shared.set(img, for: url)
+        image = img
     }
 }
 
-// MARK: - Coverflow 封面墙
+// MARK: - 专辑卡片
+
+struct AlbumCard: View {
+    let album: AlbumGroup
+    let isCenter: Bool
+
+    private let W: CGFloat = 160
+    private let H: CGFloat = 220
+    private let spineW: CGFloat = 28
+
+    var body: some View {
+        if isCenter {
+            frontFace
+        } else {
+            spineFace
+        }
+    }
+
+    // 正面（居中专辑）
+    private var frontFace: some View {
+        ZStack(alignment: .bottom) {
+            CoverImage(url: album.coverUrl)
+                .frame(width: W, height: W)
+                .clipped()
+            // 底部信息条
+            VStack(spacing: 2) {
+                Text(album.albumName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Text(album.artistName)
+                    .font(.system(size: 10))
+                    .opacity(0.7)
+                    .lineLimit(1)
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(width: W)
+            .background(.ultraThinMaterial.opacity(0.85))
+        }
+        .frame(width: W, height: W)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .shadow(color: .black.opacity(0.5), radius: 12, y: 6)
+    }
+
+    // 书脊面（非居中专辑）
+    private var spineFace: some View {
+        ZStack {
+            CoverImage(url: album.coverUrl)
+                .frame(width: spineW, height: H)
+                .clipped()
+            // 半透明遮罩
+            LinearGradient(
+                colors: [.black.opacity(0.35), .clear, .black.opacity(0.2)],
+                startPoint: .leading, endPoint: .trailing
+            )
+            // 竖排文字
+            VStack(spacing: 0) {
+                Spacer()
+                Text(album.albumName)
+                    .font(.system(size: 8, weight: .medium))
+                    .foregroundColor(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: H - 20)
+                    .fixedSize()
+                Spacer()
+            }
+        }
+        .frame(width: spineW, height: H)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .shadow(color: .black.opacity(0.4), radius: 4, x: 2)
+    }
+}
+
+// MARK: - 轮播主视图
 
 struct AlbumCarouselView: View {
-    let albums: [NeteaseAlbum]
-    @EnvironmentObject private var store: AppStore
-
-    @State private var pos:          CGFloat = 0
-    @State private var center:       Int     = 0
-    @State private var isDragging:   Bool    = false
-    @State private var dragStartPos: CGFloat = 0
-
-    private let cardSize:     CGFloat = 240
-    private let reflectH:     CGFloat = 108
-    private let reflectGap:   CGFloat = 6
-    private let spacing:      CGFloat = 88
-    private let anglePerUnit: Double  = 54
-    private let maxAngle:     Double  = 66
-    private let ptPerUnit:    CGFloat = 68
-
-    private var pivotY: CGFloat {
-        (cardSize / 2) / (cardSize + reflectGap + reflectH)
-    }
+    @EnvironmentObject var store: AppStore
 
     var body: some View {
-        if albums.isEmpty {
-            Color.clear
-        } else {
-            GeometryReader { geo in
-                ZStack {
-                    ForEach(visibleRange, id: \.self) { i in
-                        cardView(i: i, geo: geo)
-                    }
+        GeometryReader { geo in
+            let albums = store.albums
+            let idx    = store.currentAlbumIndex
+
+            HStack(alignment: .center, spacing: 0) {
+                ForEach(Array(albums.enumerated()), id: \.element.id) { i, album in
+                    AlbumCard(album: album, isCenter: i == idx)
+                        .onTapGesture {
+                            if i == idx {
+                                // 再次点击居中专辑 → 播放
+                                store.playCurrentAlbum()
+                            } else {
+                                // 点击书脊 → 切换居中
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
+                                    store.currentAlbumIndex = i
+                                }
+                                store.preloadCurrentAlbum()
+                            }
+                        }
+                        .animation(.spring(response: 0.35, dampingFraction: 0.75), value: idx)
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
-                .contentShape(Rectangle())
-                // simultaneousGesture 让子视图的 tap 和父层的 drag 并存，不互相抢夺
-                .simultaneousGesture(dragGesture)
             }
-            .clipped()
-            .onAppear { syncPos() }
-            .onChange(of: store.currentSong?.albumId) { newId in
-                guard let newId,
-                      let idx = albums.firstIndex(where: { $0.id == newId }),
-                      idx != center else { return }
-                animateTo(idx)
-            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
         }
-    }
-
-    private var visibleRange: ClosedRange<Int> {
-        let lo = max(0, center - 5)
-        let hi = min(albums.count - 1, center + 5)
-        return lo...max(lo, hi)
-    }
-
-    // MARK: 单张卡片
-
-    @ViewBuilder
-    private func cardView(i: Int, geo: GeometryProxy) -> some View {
-        let frac     = CGFloat(i) - pos
-        let af       = abs(Double(frac))
-        let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
-        let xPos     = geo.size.width  / 2 + frac * spacing
-        let totalH   = cardSize + reflectGap + reflectH
-        let yPos     = geo.size.height / 2 - totalH * 0.08
-        let scale    = CGFloat(max(0.76, 1.0 - af * 0.1))
-        let dim      = CGFloat(min(0.6, af * 0.3))
-        let isNear   = af < 0.5
-
-        ZStack(alignment: .top) {
-            // 主封面
-            Cover(key: albums[i].coverUrl)
-                .frame(width: cardSize, height: cardSize)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.black.opacity(dim))
-                        .allowsHitTesting(false)
-                }
-                .shadow(color: .black.opacity(isNear ? 0.55 : 0.2),
-                        radius: isNear ? 20 : 8,
-                        y:      isNear ?  8 : 3)
-
-            // 倒影
-            Cover(key: albums[i].coverUrl)
-                .frame(width: cardSize, height: cardSize)
-                .scaleEffect(y: -1)
-                .frame(height: reflectH, alignment: .top)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .opacity(0.38)
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0.0),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint:   .bottom
-                    )
-                }
-                .padding(.top, cardSize + reflectGap)
-                .allowsHitTesting(false)
+        .frame(height: 240)
+        .onAppear { store.preloadCurrentAlbum() }
+        .onChange(of: store.currentAlbumIndex) { _ in
+            store.preloadCurrentAlbum()
+            store.warmUpNeighbors()
         }
-        .frame(width: cardSize, height: totalH)
-        .rotation3DEffect(angle,
-                          axis: (x: 0, y: 1, z: 0),
-                          anchor: UnitPoint(x: 0.5, y: pivotY),
-                          perspective: 0.001)
-        .scaleEffect(scale)
-        .position(x: xPos, y: yPos)
-        .zIndex(Double(100) - af * 10)
-        .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
-        .onTapGesture {
-            handleTap(i: i)
-        }
-    }
-
-    // MARK: 点击处理
-
-    private func handleTap(i: Int) {
-        let frac = CGFloat(i) - pos
-        let af   = abs(Double(frac))
-        if af >= 0.5 { animateTo(i) }
-
-        let albumId = albums[i].id
-        let matched = store.songs.filter { $0.albumId == albumId }
-
-        // 调试：点击后底部显示命中情况，确认 tap 已触发
-        store.errorText = "点击: \(albums[i].name.prefix(8)) | 总歌曲:\(store.songs.count) | 匹配:\(matched.count)"
-
-        if let song = matched.first {
-            store.play(song)
-        }
-    }
-
-    // MARK: 拖动手势
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .onChanged { v in
-                if !isDragging {
-                    isDragging   = true
-                    dragStartPos = pos
-                }
-                let raw       = dragStartPos - v.translation.width / ptPerUnit
-                let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
-                let newCenter = Int(newPos.rounded())
-                if newCenter != center {
-                    center = newCenter
-                    prefetch(around: center)
-                }
-                pos = newPos
-            }
-            .onEnded { v in
-                isDragging = false
-                let velocity = -v.velocity.width / (ptPerUnit * 2.5)
-                let raw      = pos + velocity
-                let snapped  = min(max(Int(raw.rounded()), 0), albums.count - 1)
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                    pos    = CGFloat(snapped)
-                    center = snapped
-                }
-                prefetch(around: snapped)
-            }
-    }
-
-    // MARK: 辅助
-
-    private func animateTo(_ idx: Int) {
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-            pos    = CGFloat(idx)
-            center = idx
-        }
-        prefetch(around: idx)
-    }
-
-    private func syncPos() {
-        let idx: Int
-        if let cur = store.currentSong,
-           let i = albums.firstIndex(where: { $0.id == cur.albumId }) {
-            idx = i
-        } else {
-            idx = 0
-        }
-        pos    = CGFloat(idx)
-        center = idx
-        prefetch(around: idx)
-    }
-
-    private func prefetch(around i: Int) {
-        guard albums.indices.contains(i) else { return }
-        let lo = max(0, i - 5)
-        let hi = min(albums.count - 1, i + 5)
-        CoverCache.shared.warm((lo...hi).map { albums[$0].coverUrl })
-        var ids: [Int] = []
-        for idx in [i - 1, i, i + 1] where albums.indices.contains(idx) {
-            ids.append(contentsOf: store.songsForAlbum(id: albums[idx].id)
-                .prefix(3).map(\.id))
-        }
-        Task { await AudioPlayer.shared.warmAddress(ids) }
     }
 }
