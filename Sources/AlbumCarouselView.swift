@@ -56,21 +56,19 @@ struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
     @EnvironmentObject private var store: AppStore
 
-    @State private var pos:          CGFloat = 0   // 分数索引
-    @State private var center:       Int     = 0   // pos 四舍五入
+    @State private var pos:          CGFloat = 0
+    @State private var center:       Int     = 0
     @State private var isDragging:   Bool    = false
     @State private var dragStartPos: CGFloat = 0
 
-    // 布局常量
-    private let cardSize:     CGFloat = 240   // 正方形封面边长
-    private let reflectH:     CGFloat = 108   // 倒影高度
-    private let reflectGap:   CGFloat = 6     // 封面与倒影间距
-    private let spacing:      CGFloat = 88    // 相邻卡片 X 间距
-    private let anglePerUnit: Double  = 54    // 每单位 Y 旋转角度（度）
-    private let maxAngle:     Double  = 66    // 最大旋转角度
-    private let ptPerUnit:    CGFloat = 68    // 拖动像素 / 一个专辑步
+    private let cardSize:     CGFloat = 240
+    private let reflectH:     CGFloat = 108
+    private let reflectGap:   CGFloat = 6
+    private let spacing:      CGFloat = 88
+    private let anglePerUnit: Double  = 54
+    private let maxAngle:     Double  = 66
+    private let ptPerUnit:    CGFloat = 68
 
-    // 轴心归一化 Y（以主封面中心为旋转轴）
     private var pivotY: CGFloat {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
     }
@@ -106,23 +104,22 @@ struct AlbumCarouselView: View {
         return lo...max(lo, hi)
     }
 
-    // MARK: 单张卡片（主封面 + 倒影）
+    // MARK: 单张卡片
 
     @ViewBuilder
     private func cardView(i: Int, geo: GeometryProxy) -> some View {
         let frac     = CGFloat(i) - pos
         let af       = abs(Double(frac))
-        // 右边卡片向左倾（负角），左边向右倾（正角）
         let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
         let xPos     = geo.size.width  / 2 + frac * spacing
         let totalH   = cardSize + reflectGap + reflectH
-        let yPos     = geo.size.height / 2 - totalH * 0.08  // 略高留倒影空间
+        let yPos     = geo.size.height / 2 - totalH * 0.08
         let scale    = CGFloat(max(0.76, 1.0 - af * 0.1))
         let dim      = CGFloat(min(0.6, af * 0.3))
         let isNear   = af < 0.5
 
         ZStack(alignment: .top) {
-            // ── 主封面 ──
+            // 主封面
             Cover(key: albums[i].coverUrl)
                 .frame(width: cardSize, height: cardSize)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -135,10 +132,10 @@ struct AlbumCarouselView: View {
                         radius: isNear ? 20 : 8,
                         y:      isNear ?  8 : 3)
 
-            // ── 倒影 ──
+            // 倒影
             Cover(key: albums[i].coverUrl)
                 .frame(width: cardSize, height: cardSize)
-                .scaleEffect(y: -1)                 // 垂直镜像
+                .scaleEffect(y: -1)
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -157,7 +154,6 @@ struct AlbumCarouselView: View {
                 .allowsHitTesting(false)
         }
         .frame(width: cardSize, height: totalH)
-        // 以主封面中心为旋转轴
         .rotation3DEffect(angle,
                           axis: (x: 0, y: 1, z: 0),
                           anchor: UnitPoint(x: 0.5, y: pivotY),
@@ -167,17 +163,18 @@ struct AlbumCarouselView: View {
         .zIndex(Double(100) - af * 10)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture {
-            if isNear {
-                if let song = store.songsForAlbum(id: albums[i].id).first {
-                    store.play(song)
-                }
+            // 无论点哪张：先居中，同时播放该专辑第一首
+            if !isNear { animateTo(i) }
+            let songs = store.songsForAlbum(id: albums[i].id)
+            if let song = songs.first {
+                store.play(song)
             } else {
-                animateTo(i)
+                store.errorText = "\(albums[i].name) 暂无可播曲目"
             }
         }
     }
 
-    // MARK: 拖动手势（无音效无触感）
+    // MARK: 拖动手势
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 8)
