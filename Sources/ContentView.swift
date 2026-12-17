@@ -22,8 +22,9 @@ struct ContentView: View {
                 }
                 .foregroundColor(.white)
             } else {
-                AlbumCarouselView(albums: store.albums)
-                    .id("\(store.uid)-\(locateTick)")
+                // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
+                AlbumCarouselView(albums: store.albums, locateTick: locateTick)
+                    .id(store.uid)
                     .ignoresSafeArea()
             }
 
@@ -34,10 +35,16 @@ struct ContentView: View {
                             Circle()
                                 .fill(.white.opacity(0.12))
                                 .frame(width: 40, height: 40)
-                            Image(systemName: store.isLoggedIn
-                                  ? "person.crop.circle.fill" : "info.circle")
-                                .font(.system(size: 22))
-                                .foregroundColor(.white)
+                            if store.isLoggedIn && !store.avatarUrl.isEmpty {
+                                Cover(key: store.avatarUrl)
+                                    .frame(width: 40, height: 40)
+                                    .clipShape(Circle())
+                            } else {
+                                Image(systemName: store.isLoggedIn
+                                      ? "person.crop.circle.fill" : "info.circle")
+                                    .font(.system(size: 22))
+                                    .foregroundColor(.white)
+                            }
                         }
                     }
                     Spacer()
@@ -63,6 +70,9 @@ struct ContentView: View {
                 loadLiked()
             }
         }
+        .onChange(of: store.isLoggedIn) { loggedIn in
+            if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() }
+        }
         .onChange(of: store.currentSong?.id) { _ in
             preloadNext()
         }
@@ -72,9 +82,18 @@ struct ContentView: View {
         store.isLoggedIn = NeteaseAPI.shared.isLoggedIn()
         store.uid = NeteaseAPI.shared.savedUID ?? 0
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
+        store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
-        if store.isLoggedIn && store.albums.isEmpty {
-            loadLiked()
+        if store.isLoggedIn {
+            refreshAvatar()
+            if store.albums.isEmpty { loadLiked() }
+        }
+    }
+
+    private func refreshAvatar() {
+        Task { @MainActor in
+            let url = await NeteaseAPI.shared.fetchAvatarURL()
+            if !url.isEmpty { store.avatarUrl = url }
         }
     }
 
@@ -97,7 +116,7 @@ struct ContentView: View {
                 store.songs = songs
                 store.albums = list
             } catch {
-                store.errorText = "加载失败：\(error.localizedDescription)"
+                store.errorText = "加载失败:\(error.localizedDescription)"
             }
         }
     }
