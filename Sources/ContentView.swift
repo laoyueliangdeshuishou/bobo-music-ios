@@ -23,7 +23,6 @@ struct ContentView: View {
                 }
                 .foregroundColor(.white)
             } else {
-                // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 AlbumCarouselView(albums: store.albums, locateTick: locateTick)
                     .id(store.uid)
                     .ignoresSafeArea()
@@ -41,8 +40,7 @@ struct ContentView: View {
                                     .frame(width: 40, height: 40)
                                     .clipShape(Circle())
                             } else {
-                                Image(systemName: store.isLoggedIn
-                                      ? "person.crop.circle.fill" : "info.circle")
+                                Image(systemName: store.isLoggedIn ? "person.crop.circle.fill" : "info.circle")
                                     .font(.system(size: 22))
                                     .foregroundColor(.white)
                             }
@@ -62,27 +60,12 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showLogin) {
-            LoginView().environmentObject(store)
-        }
+        .sheet(isPresented: $showLogin) { LoginView().environmentObject(store) }
         .onAppear(perform: bootstrap)
-        .onChange(of: showLogin) { shown in
-            if !shown && store.isLoggedIn {
-                loadLiked()
-            }
-        }
-        .onChange(of: store.isLoggedIn) { loggedIn in
-            if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() }
-        }
-        .onChange(of: scenePhase) { phase in
-            // 回到前台时重新同步红心歌曲
-            if phase == .active && store.isLoggedIn {
-                loadLiked()
-            }
-        }
-        .onChange(of: store.currentSong?.id) { _ in
-            preloadNext()
-        }
+        .onChange(of: showLogin) { shown in if !shown && store.isLoggedIn { loadLiked() } }
+        .onChange(of: store.isLoggedIn) { loggedIn in if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() } }
+        .onChange(of: scenePhase) { phase in if phase == .active && store.isLoggedIn { loadLiked() } }
+        .onChange(of: store.currentSong?.id) { _ in preloadNext() }
     }
 
     private func bootstrap() {
@@ -92,7 +75,6 @@ struct ContentView: View {
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
         if store.isLoggedIn {
-            // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 { store.restoreCache(uid: store.uid) }
             refreshAvatar()
             loadLiked()
@@ -118,20 +100,13 @@ struct ContentView: View {
                 let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
                 guard store.uid == uid, store.isLoggedIn else { return }
                 store.saveCache(uid: uid, songs: songs)
-                // 没有变化时不替换,避免转盘无谓刷新
-                if store.songs.map(\.id) != songs.map(\.id) {
-                    store.apply(songs: songs)
-                }
+                if store.songs.map(\.id) != songs.map(\.id) { store.apply(songs: songs) }
             } catch {
-                // 已有缓存内容时,后台刷新失败不打扰用户
-                if store.albums.isEmpty {
-                    store.errorText = "加载失败:\(error.localizedDescription)"
-                }
+                if store.albums.isEmpty { store.errorText = "加载失败:\(error.localizedDescription)" }
             }
         }
     }
 
-    /// 预加载后续 3 首的播放地址,并预热下一首的音频资源与封面
     private func preloadNext() {
         guard let cur = store.currentSong else { return }
         var upcoming: [NeteaseSong] = []
@@ -148,10 +123,8 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Liquid Glass 背景(iOS 26+ 用 glassEffect,低版本回退到毛玻璃)
-
 struct GlassBarBackground: View {
-    var radius: CGFloat = 26
+    var radius: CGFloat = 22
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -172,80 +145,45 @@ struct GlassBarBackground: View {
 struct NowPlayingBar: View {
     let song: NeteaseSong
     var onLocate: () -> Void = {}
-    @EnvironmentObject var store: AppStore
     @ObservedObject var player = AudioPlayer.shared
 
     private var total: Double { max(player.duration, 0.01) }
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button { onLocate() } label: {
-                    Cover(key: song.albumCoverUrl)
-                        .frame(width: 46, height: 46)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Text("\(song.name) · \(song.artist)")
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                    .lineLimit(1)
-                    .foregroundColor(.white)
-
-                Spacer(minLength: 4)
-
-                Button { store.playPrevious() } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 38, height: 44)
-                }
-
-                Button { player.toggle() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 40, height: 44)
-                }
-
-                Button { store.playNext() } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 38, height: 44)
-                }
+        HStack(spacing: 10) {
+            Button { onLocate() } label: {
+                Cover(key: song.albumCoverUrl)
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+            .buttonStyle(.plain)
 
-            HStack(spacing: 8) {
-                Text(Self.format(player.currentTime))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.65))
-                    .frame(width: 36, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(song.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundColor(.white)
 
                 Slider(value: Binding(
                     get: { min(max(player.currentTime, 0), total) },
                     set: { player.seek(to: $0) }
                 ), in: 0...total)
                 .tint(.white)
-
-                Text(Self.format(player.duration))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.65))
-                    .frame(width: 36, alignment: .leading)
+                .frame(height: 18)
+                .disabled(player.duration <= 0)
             }
-            .disabled(player.duration <= 0)
-        }
-        .padding(.leading, 8)
-        .padding(.trailing, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .background { GlassBarBackground() }
-    }
 
-    private static func format(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-        let s = Int(seconds)
-        return String(format: "%d:%02d", s / 60, s % 60)
+            Button { player.toggle() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 34, height: 42)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background { GlassBarBackground() }
     }
 }
