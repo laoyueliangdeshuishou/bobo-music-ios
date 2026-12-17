@@ -16,7 +16,7 @@ struct ContentView: View {
                         .opacity(0.4)
                     Text(store.isLoading
                          ? "正在加载…"
-                         : (store.isLoggedIn ? "喜欢的音乐里还没有专辑" : "点左上角登录网易云音乐"))
+                         : (store.isLoggedIn ? "喜欢的音乐里还没有歌曲" : "点左上角登录网易云音乐"))
                         .font(.subheadline)
                         .opacity(0.6)
                 }
@@ -107,10 +107,11 @@ struct ContentView: View {
             do {
                 let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
                 guard store.uid == uid, store.isLoggedIn else { return }
+                // 每首歌一张封面:id 使用歌曲 id,不再按专辑去重
                 var seen = Set<Int>()
                 var list: [NeteaseAlbum] = []
-                for s in songs where s.albumId != 0 && seen.insert(s.albumId).inserted {
-                    list.append(NeteaseAlbum(id: s.albumId, name: s.albumName,
+                for s in songs where seen.insert(s.id).inserted {
+                    list.append(NeteaseAlbum(id: s.id, name: s.name,
                                             coverUrl: s.albumCoverUrl, artist: s.artist))
                 }
                 store.songs = songs

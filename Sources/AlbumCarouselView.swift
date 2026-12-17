@@ -93,11 +93,11 @@ struct Cover: View {
     }
 }
 
-// MARK: - Coverflow 封面墙
+// MARK: - Coverflow 封面墙(每张封面 = 一首歌,albums 中的 id 为歌曲 id)
 
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
-    /// 每次变化都表示“定位到当前播放专辑”
+    /// 每次变化都表示“定位到当前播放歌曲”
     var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
 
@@ -138,7 +138,7 @@ struct AlbumCarouselView: View {
                 syncPos()
                 SwipeFeedback.prepare()
             }
-            .onChange(of: store.currentSong?.albumId) { newId in
+            .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }),
                       idx != center else { return }
@@ -223,9 +223,9 @@ struct AlbumCarouselView: View {
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
         if af >= 0.5 { animateTo(i) }
-        guard let song = store.songs.first(where: { $0.albumId == albums[i].id }) else { return }
-        // 点击的是正在播放的专辑封面:暂停/继续;否则播放该专辑
-        if af < 0.5, store.currentSong?.albumId == albums[i].id {
+        guard let song = store.songs.first(where: { $0.id == albums[i].id }) else { return }
+        // 点击的是正在播放的歌曲封面:暂停/继续;否则播放该歌曲
+        if af < 0.5, store.currentSong?.id == song.id {
             AudioPlayer.shared.toggle()
         } else {
             store.play(song)
@@ -276,10 +276,10 @@ struct AlbumCarouselView: View {
         prefetch(around: idx)
     }
 
-    /// 定位到当前播放歌曲所在专辑:平滑滑动,到位后轻微弹一下
+    /// 定位到当前播放歌曲:平滑滑动,到位后轻微弹一下
     private func locateCurrent() {
         guard let cur = store.currentSong,
-              let idx = albums.firstIndex(where: { $0.id == cur.albumId }) else { return }
+              let idx = albums.firstIndex(where: { $0.id == cur.id }) else { return }
         animateTo(idx)
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 220_000_000)
@@ -292,7 +292,7 @@ struct AlbumCarouselView: View {
     private func syncPos() {
         let idx: Int
         if let cur = store.currentSong,
-           let i = albums.firstIndex(where: { $0.id == cur.albumId }) {
+           let i = albums.firstIndex(where: { $0.id == cur.id }) {
             idx = i
         } else {
             idx = 0
@@ -305,7 +305,7 @@ struct AlbumCarouselView: View {
     /// 分层预取:
     /// - 近处 ±5:解码进内存,滑到即显示
     /// - 远处 ±150:后台限流拉进磁盘缓存,按离中心由近到远排序
-    /// - 播放地址:中心 ±4 张专辑,每张前 2 首
+    /// - 播放地址:中心 ±4 首歌曲
     private func prefetch(around i: Int) {
         guard albums.indices.contains(i) else { return }
         let lo = max(0, i - 5)
@@ -321,8 +321,7 @@ struct AlbumCarouselView: View {
 
         var ids: [Int] = []
         for idx in (i - 4)...(i + 4) where albums.indices.contains(idx) {
-            ids.append(contentsOf: store.songsForAlbum(id: albums[idx].id)
-                .prefix(2).map(\.id))
+            ids.append(albums[idx].id)
         }
         AudioPlayer.shared.warmAddress(ids)
     }
