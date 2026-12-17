@@ -12,6 +12,8 @@ final class AudioPlayer: ObservableObject {
     private var urls: [Int: URL] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<URL?, Never>] = [:]
+    private var assets: [URL: AVURLAsset] = [:]
+    private var assetOrder: [URL] = []
 
     var onTrackEnded: (() -> Void)?
 
@@ -52,10 +54,32 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    // MARK: - 音频资源预热（提前建立连接、读取头部信息）
+
+    /// 解析地址后,为该歌曲预热 AVURLAsset,切歌时可更快起播
+    func warmAsset(for id: Int) {
+        Task {
+            guard let url = await address(for: id) else { return }
+            if assets[url] != nil { return }
+            let asset = AVURLAsset(url: url)
+            assets[url] = asset
+            assetOrder.append(url)
+            if assetOrder.count > 6 {
+                let old = assetOrder.removeFirst()
+                assets[old] = nil
+            }
+            _ = try? await asset.load(.isPlayable)
+        }
+    }
+
     // MARK: - 播放控制
 
     func play(url: URL) {
-        let target = AVPlayer(playerItem: AVPlayerItem(url: url))
+        let asset = assets[url] ?? AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 20
+        let target = AVPlayer(playerItem: item)
+        target.automaticallyWaitsToMinimizeStalling = false
         player = target
         attachEndObserver(to: target.currentItem)
         target.play()

@@ -121,9 +121,20 @@ struct ContentView: View {
         }
     }
 
+    /// 预加载后续 3 首的播放地址,并预热下一首的音频资源与封面
     private func preloadNext() {
-        guard let cur = store.currentSong, let next = store.nextSongAfter(cur) else { return }
-        Task { await AudioPlayer.shared.warmAddress([next.id]) }
+        guard let cur = store.currentSong else { return }
+        var upcoming: [NeteaseSong] = []
+        var last = cur
+        for _ in 0..<3 {
+            guard let n = store.nextSongAfter(last) else { break }
+            upcoming.append(n)
+            last = n
+        }
+        guard let first = upcoming.first else { return }
+        AudioPlayer.shared.warmAddress(upcoming.map(\.id))
+        AudioPlayer.shared.warmAsset(for: first.id)
+        CoverCache.shared.warm(upcoming.map(\.albumCoverUrl))
     }
 }
 
