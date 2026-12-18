@@ -93,16 +93,33 @@ final class AudioPlayer: ObservableObject {
                     didReportPlaybackStart = true
                     onPlaybackStarted?(trackID)
                 }
-                // 网易云播放排行的 play 事件在实际听完 80% 后发送。
-                if !didReportPlaybackFinished,
-                   duration > 45,
-                   trackedPlaybackSeconds >= duration * 0.8 {
-                    didReportPlaybackFinished = true
-                    onPlaybackFinished?(trackID, max(1, Int(trackedPlaybackSeconds.rounded())))
-                }
+                reportPlaybackIfEligible(reachedNaturalEnd: false)
             }
         }
         lastObservedMediaTime = mediaTime
+    }
+
+    /// 网易云公示规则：歌曲累计收听至少 30 秒；不足 30 秒的歌曲须自然完整播放。
+    private func reportPlaybackIfEligible(reachedNaturalEnd: Bool) {
+        guard !didReportPlaybackFinished,
+              let trackID = trackingTrackID,
+              trackedPlaybackSeconds > 0 else { return }
+
+        let reachedThirtySeconds = trackedPlaybackSeconds >= 30
+        let completedShortTrack = reachedNaturalEnd &&
+            duration.isFinite && duration > 0 && duration < 30
+
+        guard reachedThirtySeconds || completedShortTrack else { return }
+        didReportPlaybackFinished = true
+        onPlaybackFinished?(trackID, max(1, Int(trackedPlaybackSeconds.rounded())))
+    }
+
+    /// 在暂停、停止、切歌或自然结束前补采最后一段真实媒体时间。
+    private func finalizePlaybackTracking(reachedNaturalEnd: Bool) {
+        if isPlaying {
+            updatePlaybackTracking(player.currentTime().seconds)
+        }
+        reportPlaybackIfEligible(reachedNaturalEnd: reachedNaturalEnd)
     }
 
     // MARK: - 锁屏 / 控制中心
@@ -320,6 +337,8 @@ final class AudioPlayer: ObservableObject {
     // MARK: - 播放控制
 
     func play(url: URL, trackID: Int? = nil) {
+        // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
+        finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
         trackingTrackID = trackID
         lastObservedMediaTime = nil
@@ -347,6 +366,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func pause() {
+        finalizePlaybackTracking(reachedNaturalEnd: false)
         player.pause()
         isPlaying = false
         lastObservedMediaTime = nil
@@ -366,6 +386,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func stop() {
+        finalizePlaybackTracking(reachedNaturalEnd: false)
         player.pause()
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
@@ -398,14 +419,8 @@ final class AudioPlayer: ObservableObject {
                 guard let self else { return }
                 // 先申请后台时间,再去取下一首的地址并起播
                 self.beginTransition()
+                self.finalizePlaybackTracking(reachedNaturalEnd: true)
                 self.isPlaying = false
-                if !self.didReportPlaybackFinished,
-                   self.duration > 45,
-                   self.trackedPlaybackSeconds >= self.duration * 0.8,
-                   let trackID = self.trackingTrackID {
-                    self.didReportPlaybackFinished = true
-                    self.onPlaybackFinished?(trackID, max(1, Int(self.trackedPlaybackSeconds.rounded())))
-                }
                 self.onTrackEnded?()
             }
         }
