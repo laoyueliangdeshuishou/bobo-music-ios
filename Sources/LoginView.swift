@@ -8,6 +8,7 @@ struct LoginView: View {
     @StateObject private var model = QRLoginModel()
 
     var body: some View {
+        NavigationStack {
         ZStack {
             Color(red: 0.08, green: 0.06, blue: 0.1).ignoresSafeArea()
             VStack(spacing: 20) {
@@ -41,6 +42,7 @@ struct LoginView: View {
             }
         }
         .onDisappear { model.stop() }
+        }
     }
 
     private var accountView: some View {

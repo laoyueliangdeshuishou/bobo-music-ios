@@ -52,6 +52,18 @@ final class AppStore: ObservableObject {
                 await self.submitPlayHistory(songID: songID, expectedUID: expectedUID)
             }
         }
+        AudioPlayer.shared.onPlaybackFinished = { [weak self] songID, playedSeconds in
+            guard let self,
+                  self.autoSyncPlayHistory,
+                  self.isLoggedIn,
+                  self.uid > 0,
+                  NeteaseAPI.shared.savedUID == self.uid,
+                  NeteaseAPI.shared.isLoggedIn() else { return }
+            let expectedUID = self.uid
+            Task { @MainActor in
+                await self.submitPlayCompletion(songID: songID, playedSeconds: playedSeconds, expectedUID: expectedUID)
+            }
+        }
     }
 
     private func submitPlayHistory(songID: Int, expectedUID: Int) async {
@@ -62,13 +74,34 @@ final class AppStore: ObservableObject {
               NeteaseAPI.shared.isLoggedIn() else { return }
         playHistorySyncStatus = "正在同步最近播放…"
         do {
-            try await NeteasePlayReporter.shared.enqueueAndSubmit(songID: songID, uid: expectedUID)
+            try await NeteasePlayReporter.shared.enqueueStartAndSubmit(songID: songID, uid: expectedUID)
             if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
-                playHistorySyncStatus = "请求已接受，待网易云官方历史验证"
+                playHistorySyncStatus = "开始播放事件已提交，等待官方记录核验"
             }
         } catch {
             if uid == expectedUID {
-                playHistorySyncStatus = "同步失败：\(error.localizedDescription)"
+                playHistorySyncStatus = "开始播放同步失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func submitPlayCompletion(songID: Int, playedSeconds: Int, expectedUID: Int) async {
+        guard autoSyncPlayHistory,
+              isLoggedIn,
+              uid == expectedUID,
+              NeteaseAPI.shared.savedUID == expectedUID,
+              NeteaseAPI.shared.isLoggedIn() else { return }
+        playHistorySyncStatus = "正在提交实际播放时长…"
+        do {
+            try await NeteasePlayReporter.shared.enqueuePlayAndSubmit(
+                songID: songID, playedSeconds: playedSeconds, uid: expectedUID
+            )
+            if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
+                playHistorySyncStatus = "播放时长事件已提交，等待网易云统计核验"
+            }
+        } catch {
+            if uid == expectedUID {
+                playHistorySyncStatus = "播放时长同步失败：\(error.localizedDescription)"
             }
         }
     }

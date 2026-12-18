@@ -33,10 +33,13 @@ final class AudioPlayer: ObservableObject {
     var onNextCommand: (() -> Void)?
     var onPreviousCommand: (() -> Void)?
     var onPlaybackStarted: ((Int) -> Void)?
+    var onPlaybackFinished: ((Int, Int) -> Void)?
 
     private var trackingTrackID: Int?
     private var lastObservedMediaTime: Double?
+    private var trackedPlaybackSeconds: Double = 0
     private var didReportPlaybackStart = false
+    private var didReportPlaybackFinished = false
 
     /// 当前播放进度(秒)
     var currentSeconds: Double {
@@ -76,20 +79,27 @@ final class AudioPlayer: ObservableObject {
 
     private func updatePlaybackTracking(_ mediaTime: Double) {
         guard let trackID = trackingTrackID,
-              !didReportPlaybackStart,
-              isPlaying,
-              !isSeeking,
-              mediaTime.isFinite else {
+              isPlaying, !isSeeking, mediaTime.isFinite else {
             lastObservedMediaTime = nil
             return
         }
 
         if let previous = lastObservedMediaTime {
             let delta = mediaTime - previous
-            // 只在媒体时间真实、连续前进时触发，排除缓冲等待与 seek 跳转。
-            if delta > 0, delta <= 1.5 {
-                didReportPlaybackStart = true
-                onPlaybackStarted?(trackID)
+            // 只累计媒体时间自然、连续前进的部分；暂停、缓冲和 seek 不计入。
+            if delta > 0, delta <= 3.0 {
+                trackedPlaybackSeconds += delta
+                if !didReportPlaybackStart {
+                    didReportPlaybackStart = true
+                    onPlaybackStarted?(trackID)
+                }
+                // 网易云播放排行的 play 事件在实际听完 80% 后发送。
+                if !didReportPlaybackFinished,
+                   duration > 45,
+                   trackedPlaybackSeconds >= duration * 0.8 {
+                    didReportPlaybackFinished = true
+                    onPlaybackFinished?(trackID, max(1, Int(trackedPlaybackSeconds.rounded())))
+                }
             }
         }
         lastObservedMediaTime = mediaTime
@@ -314,6 +324,8 @@ final class AudioPlayer: ObservableObject {
         trackingTrackID = trackID
         lastObservedMediaTime = nil
         didReportPlaybackStart = false
+        didReportPlaybackFinished = false
+        trackedPlaybackSeconds = 0
         // 新歌开始,丢弃上一首未完成的拖动状态
         seekGeneration += 1
         isSeeking = false
@@ -361,6 +373,8 @@ final class AudioPlayer: ObservableObject {
         trackingTrackID = nil
         lastObservedMediaTime = nil
         didReportPlaybackStart = false
+        didReportPlaybackFinished = false
+        trackedPlaybackSeconds = 0
         seekGeneration += 1
         isSeeking = false
         currentTime = 0
@@ -385,6 +399,13 @@ final class AudioPlayer: ObservableObject {
                 // 先申请后台时间,再去取下一首的地址并起播
                 self.beginTransition()
                 self.isPlaying = false
+                if !self.didReportPlaybackFinished,
+                   self.duration > 45,
+                   self.trackedPlaybackSeconds >= self.duration * 0.8,
+                   let trackID = self.trackingTrackID {
+                    self.didReportPlaybackFinished = true
+                    self.onPlaybackFinished?(trackID, max(1, Int(self.trackedPlaybackSeconds.rounded())))
+                }
                 self.onTrackEnded?()
             }
         }
