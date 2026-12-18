@@ -146,7 +146,6 @@ struct ContentView: View {
         guard let first = upcoming.first else { return }
         AudioPlayer.shared.warmAddress(upcoming.map(\.id))
         AudioPlayer.shared.warmAsset(for: first.id)
-        CoverCache.shared.warm(upcoming.map(\.albumCoverUrl))
     }
 }
 
