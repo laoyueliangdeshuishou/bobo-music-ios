@@ -89,8 +89,8 @@ struct ListenStatsView: View {
                 return
             }
             values = result
-        } catch {
-            error = error.localizedDescription
+        } catch let caughtError {
+            error = caughtError.localizedDescription
         }
     }
 }
