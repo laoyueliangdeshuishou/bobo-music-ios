@@ -58,7 +58,7 @@ struct ContentView: View {
                 if let song = store.currentSong {
                     NowPlayingBar(song: song, onLocate: { locateTick += 1 })
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 32)
+                        .padding(.bottom, 14)
                 }
             }
         }
@@ -155,17 +155,22 @@ struct GlassBarBackground: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            Color.clear.glassEffect(.regular.interactive(), in: shape)
-        } else {
+        ZStack {
             Color.clear.background(.ultraThinMaterial, in: shape)
+
+            shape.fill(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.045),
+                        Color.black.opacity(0.075),
+                        Color.black.opacity(0.16)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            )
         }
-        #else
-        Color.clear
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.stroke(Color.white.opacity(0.18), lineWidth: 0.5))
-        #endif
+        .clipShape(shape)
     }
 }
 
@@ -173,74 +178,185 @@ struct NowPlayingBar: View {
     let song: NeteaseSong
     var onLocate: () -> Void = {}
     @EnvironmentObject var store: AppStore
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject var player = AudioPlayer.shared
+    @State private var isScrubbing = false
+    @State private var previewTime: Double = 0
 
+    private var isCompactLandscape: Bool { verticalSizeClass == .compact }
+    private var coverSize: CGFloat { isCompactLandscape ? 43 : 50 }
     private var total: Double { max(player.duration, 0.01) }
+    private var displayedTime: Double {
+        isScrubbing ? previewTime : min(max(player.currentTime, 0), total)
+    }
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button { onLocate() } label: {
-                    Cover(key: song.albumCoverUrl)
-                        .frame(width: 46, height: 46)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        HStack(spacing: isCompactLandscape ? 10 : 16) {
+            Button { onLocate() } label: {
+                Cover(key: song.albumCoverUrl)
+                    .frame(width: coverSize, height: coverSize)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .offset(y: 0)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("定位当前专辑")
+
+            VStack(alignment: .center, spacing: isCompactLandscape ? 2 : 5) {
+                if isCompactLandscape {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(song.name)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundColor(.white)
+                            .layoutPriority(1)
+                        Text(song.artist)
+                            .font(.system(size: 9, weight: .regular))
+                            .lineLimit(1)
+                            .foregroundColor(.white.opacity(0.58))
+                            .layoutPriority(0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .offset(y: 1)
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(song.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .foregroundColor(.white)
+                            .layoutPriority(1)
+                        Text(song.artist)
+                            .font(.system(size: 10.5, weight: .regular))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .foregroundColor(.white.opacity(0.60))
+                            .layoutPriority(0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+
+                if isCompactLandscape {
+                    HStack(spacing: 7) {
+                        Text(Self.format(displayedTime))
+                            .font(.system(size: 8, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .fixedSize()
+                        progressControl
+                            .frame(maxWidth: .infinity)
+                        Text(Self.format(player.duration))
+                            .font(.system(size: 8, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .fixedSize()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 10)
+                    .padding(.horizontal, 3)
+                } else {
+                    HStack(spacing: 8) {
+                        Text(Self.format(displayedTime))
+                            .font(.system(size: 9, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .frame(width: 30, alignment: .leading)
+                        progressControl
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 3)
+                        Text(Self.format(player.duration))
+                            .font(.system(size: 9, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .frame(width: 30, alignment: .trailing)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 12)
+                    .padding(.horizontal, 2)
+                }
+
+                HStack(spacing: isCompactLandscape ? 22 : 34) {
+                    Button { store.playPrevious() } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 25 : 28)
+                    }
+                    .accessibilityLabel("上一首")
+
+                    Button { player.toggle() } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: isCompactLandscape ? 22 : 19, weight: .semibold))
+                            .frame(width: isCompactLandscape ? 38 : 30, height: isCompactLandscape ? 27 : 28)
+                    }
+                    .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                    Button { store.playNext() } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 27 : 28)
+                    }
+                    .accessibilityLabel("下一首")
                 }
                 .buttonStyle(.plain)
-
-                Text("\(song.name) · \(song.artist)")
-                    .font(.subheadline)
-                    .fontWeight(.medium)
-                    .lineLimit(1)
-                    .foregroundColor(.white)
-
-                Spacer(minLength: 4)
-
-                Button { store.playPrevious() } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 38, height: 44)
-                }
-
-                Button { player.toggle() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 40, height: 44)
-                }
-
-                Button { store.playNext() } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 38, height: 44)
-                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, isCompactLandscape ? 3 : 0)
+                .offset(y: isCompactLandscape ? -1 : 0)
             }
-
-            HStack(spacing: 8) {
-                Text(Self.format(player.currentTime))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.65))
-                    .frame(width: 36, alignment: .trailing)
-
-                Slider(value: Binding(
-                    get: { min(max(player.currentTime, 0), total) },
-                    set: { player.seek(to: $0) }
-                ), in: 0...total)
-                .tint(.white)
-
-                Text(Self.format(player.duration))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.65))
-                    .frame(width: 36, alignment: .leading)
-            }
-            .disabled(player.duration <= 0)
         }
-        .padding(.leading, 8)
-        .padding(.trailing, 10)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .background { GlassBarBackground() }
+        .padding(.horizontal, isCompactLandscape ? 13 : 12)
+        .padding(.top, isCompactLandscape ? 0 : 8)
+        .padding(.bottom, isCompactLandscape ? 0 : 8)
+        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    private var progressControl: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            let progress = min(max(displayedTime / total, 0), 1)
+            let thumbX = width * progress
+
+            let trackHeight: CGFloat = isCompactLandscape ? 1.6 : 1.8
+            let controlHeight: CGFloat = isCompactLandscape ? 8 : 10
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.22))
+                    .frame(height: trackHeight)
+
+                Capsule()
+                    .fill(Color.white.opacity(0.9))
+                    .frame(width: max(2, thumbX), height: trackHeight)
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: isCompactLandscape ? 6 : 8, height: isCompactLandscape ? 6 : 8)
+                    .position(x: min(max(thumbX, isCompactLandscape ? 3 : 4), max(width - (isCompactLandscape ? 3 : 4), isCompactLandscape ? 3 : 4)), y: controlHeight / 2)
+            }
+            .frame(height: controlHeight)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard player.duration > 0 else { return }
+                        isScrubbing = true
+                        previewTime = min(max(value.location.x / width, 0), 1) * total
+                    }
+                    .onEnded { value in
+                        guard player.duration > 0 else {
+                            isScrubbing = false
+                            return
+                        }
+                        let finalProgress = min(max(value.location.x / width, 0), 1)
+                        let finalTime = finalProgress * total
+                        previewTime = finalTime
+                        isScrubbing = false
+                        player.seek(to: finalTime)
+                    }
+            )
+            .accessibilityElement()
+            .accessibilityLabel("播放进度")
+            .accessibilityValue("\(Self.format(displayedTime)) / \(Self.format(player.duration))")
+        }
+        .frame(height: isCompactLandscape ? 8 : 10)
+        .disabled(player.duration <= 0)
     }
 
     private static func format(_ seconds: Double) -> String {
