@@ -550,18 +550,20 @@ struct AlbumCarouselView: View {
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                // 倒影不参与主封面的明暗竞争：中心略清晰，两侧更暗、更柔。
-                .saturation(max(0.45, saturation * 0.78))
-                .brightness(-Double(dim) * 0.12 - 0.035)
-                .blur(radius: 0.35 + af * 0.48)
-                .opacity(max(0.075, 0.22 - Double(af) * 0.035))
+                // 增强倒影质感：中心清晰明亮，两侧仅适度收敛，不削弱整体存在感。
+                .saturation(max(0.78, saturation * 0.94))
+                .brightness(-Double(dim) * 0.045)
+                .contrast(1.06)
+                .blur(radius: 0.10 + af * 0.18)
+                .opacity(max(0.30, 0.50 - Double(af) * 0.10))
                 .mask {
                     LinearGradient(
                         stops: [
-                            .init(color: .black.opacity(0.82), location: 0.0),
-                            .init(color: .black.opacity(0.46), location: 0.22),
-                            .init(color: .black.opacity(0.12), location: 0.58),
-                            .init(color: .clear, location: 0.88)
+                            .init(color: .black, location: 0.0),
+                            .init(color: .black.opacity(0.88), location: 0.24),
+                            .init(color: .black.opacity(0.48), location: 0.58),
+                            .init(color: .black.opacity(0.16), location: 0.82),
+                            .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .top,
                         endPoint:   .bottom
