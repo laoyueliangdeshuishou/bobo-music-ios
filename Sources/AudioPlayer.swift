@@ -32,12 +32,11 @@ final class AudioPlayer: ObservableObject {
     var onTrackEnded: (() -> Void)?
     var onNextCommand: (() -> Void)?
     var onPreviousCommand: (() -> Void)?
-    var onTenSecondPlayback: ((Int) -> Void)?
+    var onPlaybackStarted: ((Int) -> Void)?
 
     private var trackingTrackID: Int?
-    private var accumulatedPlaybackSeconds: Double = 0
     private var lastObservedMediaTime: Double?
-    private var didReachPlaybackThreshold = false
+    private var didReportPlaybackStart = false
 
     /// 当前播放进度(秒)
     var currentSeconds: Double {
@@ -76,8 +75,8 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func updatePlaybackTracking(_ mediaTime: Double) {
-        guard trackingTrackID != nil,
-              !didReachPlaybackThreshold,
+        guard let trackID = trackingTrackID,
+              !didReportPlaybackStart,
               isPlaying,
               !isSeeking,
               mediaTime.isFinite else {
@@ -87,18 +86,13 @@ final class AudioPlayer: ObservableObject {
 
         if let previous = lastObservedMediaTime {
             let delta = mediaTime - previous
-            // 0.5 秒观察周期；只接受合理的自然前进，排除 seek、卡顿恢复和时间跳变。
+            // 只在媒体时间真实、连续前进时触发，排除缓冲等待与 seek 跳转。
             if delta > 0, delta <= 1.5 {
-                accumulatedPlaybackSeconds += delta
+                didReportPlaybackStart = true
+                onPlaybackStarted?(trackID)
             }
         }
         lastObservedMediaTime = mediaTime
-
-        if accumulatedPlaybackSeconds >= 10,
-           let trackID = trackingTrackID {
-            didReachPlaybackThreshold = true
-            onTenSecondPlayback?(trackID)
-        }
     }
 
     // MARK: - 锁屏 / 控制中心
@@ -318,9 +312,8 @@ final class AudioPlayer: ObservableObject {
     func play(url: URL, trackID: Int? = nil) {
         activateSession()
         trackingTrackID = trackID
-        accumulatedPlaybackSeconds = 0
         lastObservedMediaTime = nil
-        didReachPlaybackThreshold = false
+        didReportPlaybackStart = false
         // 新歌开始,丢弃上一首未完成的拖动状态
         seekGeneration += 1
         isSeeking = false
@@ -366,9 +359,8 @@ final class AudioPlayer: ObservableObject {
         clearEndObserver()
         isPlaying = false
         trackingTrackID = nil
-        accumulatedPlaybackSeconds = 0
         lastObservedMediaTime = nil
-        didReachPlaybackThreshold = false
+        didReportPlaybackStart = false
         seekGeneration += 1
         isSeeking = false
         currentTime = 0

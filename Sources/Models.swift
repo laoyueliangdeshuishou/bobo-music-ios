@@ -30,7 +30,7 @@ final class AppStore: ObservableObject {
     @Published var autoSyncPlayHistory = UserDefaults.standard.object(forKey: "netease_auto_sync_play_history") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoSyncPlayHistory, forKey: "netease_auto_sync_play_history") }
     }
-    @Published private(set) var playHistorySyncStatus = "等待播放满 10 秒"
+    @Published private(set) var playHistorySyncStatus = "等待播放开始"
 
     init() {
         // 锁屏/控制中心的“下一首”“上一首”
@@ -40,7 +40,7 @@ final class AppStore: ObservableObject {
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
         }
-        AudioPlayer.shared.onTenSecondPlayback = { [weak self] songID in
+        AudioPlayer.shared.onPlaybackStarted = { [weak self] songID in
             guard let self,
                   self.autoSyncPlayHistory,
                   self.isLoggedIn,
