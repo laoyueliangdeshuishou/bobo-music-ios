@@ -95,6 +95,52 @@ private actor CoverDataPool {
     }
 }
 
+@MainActor
+final class CoverPreloadCoordinator {
+    static let shared = CoverPreloadCoordinator()
+
+    private var albums: [NeteaseAlbum] = []
+    private var preloadTask: Task<Void, Never>?
+    private var playbackBusy = false
+    private var generation = 0
+    private var progressHandler: (@MainActor @Sendable (Int, Int) -> Void)?
+
+    func configure(
+        albums: [NeteaseAlbum],
+        onProgress: @escaping @MainActor @Sendable (Int, Int) -> Void
+    ) {
+        self.albums = albums
+        self.progressHandler = onProgress
+        restartIfIdle()
+    }
+
+    func setPlaybackBusy(_ busy: Bool) {
+        playbackBusy = busy
+        if busy {
+            generation += 1
+            preloadTask?.cancel()
+            preloadTask = nil
+        } else {
+            restartIfIdle()
+        }
+    }
+
+    private func restartIfIdle() {
+        guard !playbackBusy, preloadTask == nil, !albums.isEmpty else { return }
+        generation += 1
+        let taskGeneration = generation
+        let currentAlbums = albums
+        let handler = progressHandler
+        preloadTask = Task(priority: .utility) {
+            await CoverCache.shared.preloadAll(currentAlbums) { completed, total in
+                handler?(completed, total)
+            }
+            guard !Task.isCancelled, self.generation == taskGeneration else { return }
+            self.preloadTask = nil
+        }
+    }
+}
+
 final class CoverCache {
     static let shared = CoverCache()
 
@@ -216,14 +262,33 @@ final class CoverCache {
             await withTaskGroup(of: Void.self) { group in
                 for key in batch {
                     group.addTask {
-                        guard !(await PersistentLibraryCache.hasCoverData(for: key)),
-                              let data = await CoverDataPool.shared.data(for: key) else { return }
+                        guard !Task.isCancelled,
+                              !(await PersistentLibraryCache.hasCoverData(for: key)),
+                              let data = await Self.downloadPreloadData(for: key),
+                              !Task.isCancelled else { return }
                         await PersistentLibraryCache.saveCoverData(data, for: key)
                     }
                 }
             }
             await onProgress(index, missingKeys.count)
         }
+    }
+
+    /// 独立的后台预加载请求可随预加载任务取消，不占用可见封面的共享下载池。
+    private static func downloadPreloadData(for key: String) async -> Data? {
+        guard let url = URL(string: key) else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
+                                 timeoutInterval: 25)
+        request.httpShouldHandleCookies = true
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard !Task.isCancelled,
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              !Task.isCancelled,
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty else { return nil }
+        return data
     }
 
     /// 图片解码在后台执行；缩略图限制像素尺寸，先快速完成首帧显示。
