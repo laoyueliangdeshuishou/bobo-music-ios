@@ -4,6 +4,7 @@ import UIKit
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
     @State private var locateTick = 0
     @ObservedObject private var player = AudioPlayer.shared
@@ -68,6 +69,7 @@ struct ContentView: View {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
+        .animation(.easeInOut(duration: 0.45), value: verticalSizeClass)
         .onChange(of: player.isPlaying) { isPlaying in
             PlaybackOrientation.apply(
                 isPlaying: isPlaying,
@@ -187,7 +189,14 @@ enum PlaybackOrientation {
             let scenes = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
                 .filter { $0.activationState == .foregroundActive }
+
             for scene in scenes {
+                // 避免重复请求当前方向，减少播放状态连续变化时的布局抖动。
+                let current = scene.interfaceOrientation
+                let alreadyInRequestedOrientation =
+                    mask == .portrait ? current.isPortrait : current.isLandscape
+                guard !alreadyInRequestedOrientation else { continue }
+
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
                     print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
                 }
