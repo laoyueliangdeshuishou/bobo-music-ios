@@ -25,20 +25,54 @@ enum SwipeFeedback {
 private actor CoverDataPool {
     static let shared = CoverDataPool()
     private var inFlight: [String: Task<Data?, Never>] = [:]
+    private var activeDownloads = 0
+    private var downloadWaiters: [CheckedContinuation<Void, Never>] = []
+    private let maximumConcurrentDownloads = 4
 
     func data(for key: String) async -> Data? {
         if let task = inFlight[key] { return await task.value }
         guard let url = URL(string: key) else { return nil }
-        let task = Task.detached(priority: .utility) { () -> Data? in
-            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
-                                     timeoutInterval: 30)
-            request.httpShouldHandleCookies = true
-            return try? await URLSession.shared.data(for: request).0
+        let task = Task.detached(priority: .utility) {
+            await CoverDataPool.shared.download(url)
         }
         inFlight[key] = task
         let result = await task.value
         inFlight[key] = nil
         return result
+    }
+
+    /// 全局限制网络并发，避免快速滑动时为每张封面同时创建大量连接。
+    private func acquireDownloadSlot() async {
+        if activeDownloads < maximumConcurrentDownloads {
+            activeDownloads += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            downloadWaiters.append(continuation)
+        }
+    }
+
+    private func releaseDownloadSlot() {
+        if downloadWaiters.isEmpty {
+            activeDownloads = max(0, activeDownloads - 1)
+        } else {
+            downloadWaiters.removeFirst().resume()
+        }
+    }
+
+    private func download(_ url: URL) async -> Data? {
+        await acquireDownloadSlot()
+        defer { releaseDownloadSlot() }
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
+                                 timeoutInterval: 25)
+        request.httpShouldHandleCookies = true
+        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty else { return nil }
+        return data
     }
 }
 
@@ -64,10 +98,25 @@ final class CoverCache {
         thumbnailStore.object(forKey: key as NSString)
     }
 
+    func thumbnailRequestURL(_ key: String) -> String { thumbnailURL(for: key) }
+
+    /// 网易云 CDN 支持 param=宽y高；独立下载 520px 预览，不再等待原图完整传输。
+    private func thumbnailURL(for key: String) -> String {
+        guard var components = URLComponents(string: key),
+              let host = components.host?.lowercased(),
+              host.hasSuffix("music.126.net") else { return key }
+        var items = components.queryItems ?? []
+        items.removeAll { $0.name == "param" }
+        items.append(URLQueryItem(name: "param", value: "520y520"))
+        components.queryItems = items
+        return components.url?.absoluteString ?? key
+    }
+
     func loadThumbnail(_ key: String) async -> UIImage? {
         if let image = cachedThumbnail(key) { return image }
         if let image = cached(key) { return image }
-        guard let data = await CoverDataPool.shared.data(for: key) else { return nil }
+        let previewKey = thumbnailURL(for: key)
+        guard let data = await CoverDataPool.shared.data(for: previewKey) else { return nil }
         let image = await Self.decode(data: data, maxPixelSize: 520)
         if let image {
             thumbnailStore.setObject(image, forKey: key as NSString,
@@ -111,12 +160,11 @@ final class CoverCache {
         }.value
     }
 
-    /// 近处先生成缩略图，再升级高清图；任务可被视图复用，但共享下载不因单个视图消失而清缓存。
+    /// 预取阶段只请求 CDN 独立低清图；原图只由当前可见 Cover 在预览出现后升级。
     func warm(_ keys: [String]) {
         for key in Set(keys) where cached(key) == nil && cachedThumbnail(key) == nil {
-            Task(priority: .userInitiated) {
+            Task(priority: .utility) {
                 _ = await loadThumbnail(key)
-                _ = await load(key)
             }
         }
     }
@@ -129,9 +177,11 @@ final class CoverCache {
         var seen = Set<String>()
         let uniqueKeys = keys.filter { seen.insert($0).inserted }
         farTask = Task.detached(priority: .utility) {
+            // 远距离预取只取低清版本，并在每项之间检查取消，避免挤占可视封面的原图请求。
             for key in uniqueKeys {
                 guard !Task.isCancelled else { break }
-                _ = await CoverDataPool.shared.data(for: key)
+                let previewURL = await CoverCache.shared.thumbnailRequestURL(key)
+                _ = await CoverDataPool.shared.data(for: previewURL)
             }
         }
     }
