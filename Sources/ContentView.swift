@@ -94,7 +94,10 @@ struct ContentView: View {
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
-            if store.uid > 0 { store.restoreCache(uid: store.uid) }
+            if store.uid > 0 {
+                // 本地封面由可见 Cover 直接从磁盘读取；完整缺失项预加载统一在网络同步后启动。 
+                store.restoreCache(uid: store.uid)
+            }
             refreshAvatar()
             loadLiked()
             store.retryPendingPlayHistory()
@@ -120,15 +123,29 @@ struct ContentView: View {
                 let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
                 guard store.uid == uid, store.isLoggedIn else { return }
                 store.saveCache(uid: uid, songs: songs)
+                store.recordLibrarySync(uid: uid)
                 // 没有变化时不替换,避免转盘无谓刷新
                 if store.songs.map(\.id) != songs.map(\.id) {
                     store.apply(songs: songs)
                 }
+                startCoverPreload(store.albums)
+                await store.refreshLibraryCacheStatus()
             } catch {
                 // 已有缓存内容时,后台刷新失败不打扰用户
                 if store.albums.isEmpty {
                     store.errorText = "加载失败:\(error.localizedDescription)"
                 }
+            }
+        }
+    }
+
+    /// 后台预加载全部喜欢歌曲的封面；磁盘中已存在的图片会自动跳过。
+    private func startCoverPreload(_ albums: [NeteaseAlbum]) {
+        guard !albums.isEmpty else { return }
+        CoverPreloadCoordinator.shared.configure(albums: albums) { completed, total in
+            store.updateCoverPreloadProgress(completed: completed, total: total)
+            if completed >= total {
+                Task { await store.refreshLibraryCacheStatus() }
             }
         }
     }

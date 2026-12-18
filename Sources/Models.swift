@@ -31,6 +31,14 @@ final class AppStore: ObservableObject {
         didSet { UserDefaults.standard.set(autoSyncPlayHistory, forKey: "netease_auto_sync_play_history") }
     }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
+    @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
+        cachedSongCount: 0, likedSongCount: 0, cachedCoverCount: 0, totalCoverCount: 0, diskBytes: 0
+    )
+    @Published private(set) var coverPreloadCompleted = 0
+    @Published private(set) var coverPreloadTotal = 0
+    @Published private(set) var lastLibrarySyncDate: Date?
+    @Published private(set) var audioCacheSnapshot = AudioCacheSnapshot(fileCount: 0, diskBytes: 0)
+    private var audioCacheObserver: NSObjectProtocol?
 
     init() {
         // 锁屏/控制中心的“下一首”“上一首”
@@ -63,6 +71,11 @@ final class AppStore: ObservableObject {
             Task { @MainActor in
                 await self.submitPlayCompletion(songID: songID, playedSeconds: playedSeconds, expectedUID: expectedUID)
             }
+        }
+        audioCacheObserver = NotificationCenter.default.addObserver(
+            forName: .boboAudioCacheDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.refreshAudioCacheStatus() }
         }
     }
 
@@ -127,11 +140,6 @@ final class AppStore: ObservableObject {
 
     // MARK: - 本地缓存(先显示缓存,再后台刷新)
 
-    private static func cacheURL(uid: Int) -> URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("liked_songs_\(uid).json")
-    }
-
     /// 把歌曲列表应用到界面(每首歌一张封面)
     func apply(songs list: [NeteaseSong]) {
         var seen = Set<Int>()
@@ -147,15 +155,53 @@ final class AppStore: ObservableObject {
     /// 读取本地缓存,成功则立即显示
     func restoreCache(uid: Int) {
         guard albums.isEmpty,
-              let data = try? Data(contentsOf: Self.cacheURL(uid: uid)),
-              let list = try? JSONDecoder().decode([NeteaseSong].self, from: data),
+              let list = PersistentLibraryCache.loadSongs(uid: uid),
               !list.isEmpty else { return }
         apply(songs: list)
     }
 
     func saveCache(uid: Int, songs list: [NeteaseSong]) {
-        guard let data = try? JSONEncoder().encode(list) else { return }
-        try? data.write(to: Self.cacheURL(uid: uid), options: .atomic)
+        PersistentLibraryCache.saveSongs(list, uid: uid)
+    }
+
+    func recordLibrarySync(uid: Int) {
+        guard self.uid == uid else { return }
+        let date = Date()
+        UserDefaults.standard.set(date, forKey: "bobo_library_last_sync_\(uid)")
+        lastLibrarySyncDate = date
+    }
+
+    func updateCoverPreloadProgress(completed: Int, total: Int) {
+        coverPreloadCompleted = completed
+        coverPreloadTotal = total
+    }
+
+    func refreshLibraryCacheStatus() async {
+        let expectedUID = uid
+        guard expectedUID > 0 else { return }
+        let snapshot = await PersistentLibraryCache.snapshot(uid: expectedUID, songs: songs, albums: albums)
+        guard uid == expectedUID else { return }
+        cacheSnapshot = snapshot
+        lastLibrarySyncDate = UserDefaults.standard.object(forKey: "bobo_library_last_sync_\(expectedUID)") as? Date
+    }
+
+    func clearLibraryCache() async {
+        let expectedUID = uid
+        guard expectedUID > 0 else { return }
+        await PersistentLibraryCache.clear(uid: expectedUID)
+        CoverCache.shared.clearMemoryCache()
+        guard uid == expectedUID else { return }
+        coverPreloadCompleted = 0
+        await refreshLibraryCacheStatus()
+    }
+
+    func refreshAudioCacheStatus() async {
+        audioCacheSnapshot = await AudioFileCache.shared.snapshot()
+    }
+
+    func clearAudioCache() async {
+        await AudioFileCache.shared.clear()
+        await refreshAudioCacheStatus()
     }
 
     func songsForAlbum(id: Int) -> [NeteaseSong] {
@@ -163,16 +209,29 @@ final class AppStore: ObservableObject {
     }
 
     func play(_ song: NeteaseSong) {
+        CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         currentSong = song
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
                                          album: song.albumName, coverUrl: song.albumCoverUrl)
         Task { @MainActor in
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
                 errorText = "暂时无法播放这首歌"
+                CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                 return
             }
             guard currentSong?.id == song.id else { return }
-            AudioPlayer.shared.play(url: url, trackID: song.id)
+            let quality = 320000
+            let cachedURL = await AudioFileCache.shared.cachedFileURL(
+                songID: song.id, audioURL: url, quality: quality
+            )
+            guard currentSong?.id == song.id else { return }
+            await AudioFileCache.shared.setActivePlayback(
+                songID: song.id, audioURL: url, quality: quality
+            )
+            AudioPlayer.shared.play(
+                url: cachedURL ?? url, trackID: song.id,
+                cacheSourceURL: url, quality: quality
+            )
         }
     }
 
