@@ -81,7 +81,6 @@ final class CoverCache {
 
     private let fullStore = NSCache<NSString, UIImage>()
     private let thumbnailStore = NSCache<NSString, UIImage>()
-    private var farTask: Task<Void, Never>?
 
     private init() {
         fullStore.totalCostLimit = 128 * 1024 * 1024
@@ -160,31 +159,9 @@ final class CoverCache {
         }.value
     }
 
-    /// 预取阶段只请求 CDN 独立低清图；原图只由当前可见 Cover 在预览出现后升级。
-    func warm(_ keys: [String]) {
-        for key in Set(keys) where cached(key) == nil && cachedThumbnail(key) == nil {
-            Task(priority: .utility) {
-                _ = await loadThumbnail(key)
-            }
-        }
-    }
-
-    /// 远处只预取原始数据到 URLCache，限流且使用低优先级。
-    /// 取消旧预取只停止队列，不清理内存或磁盘中已完成的缓存。
-    @MainActor
-    func warmFar(_ keys: [String]) {
-        farTask?.cancel()
-        var seen = Set<String>()
-        let uniqueKeys = keys.filter { seen.insert($0).inserted }
-        farTask = Task.detached(priority: .utility) {
-            // 远距离预取只取低清版本，并在每项之间检查取消，避免挤占可视封面的原图请求。
-            for key in uniqueKeys {
-                guard !Task.isCancelled else { break }
-                let previewURL = await CoverCache.shared.thumbnailRequestURL(key)
-                _ = await CoverDataPool.shared.data(for: previewURL)
-            }
-        }
-    }
+    // 不在滑动过程中主动创建后台封面下载任务。
+    // 所有封面请求由当前渲染范围内的 Cover 按可见优先顺序发起，
+    // 避免远距离预取占满 FIFO 等待队列，使屏幕上的封面反而排队。
 }
 
 // MARK: - 封面组件
@@ -282,7 +259,7 @@ struct AlbumCarouselView: View {
         } else {
             GeometryReader { geo in
                 ZStack {
-                    ForEach(visibleRange, id: \.self) { i in
+                    ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
                     }
                 }
@@ -306,10 +283,18 @@ struct AlbumCarouselView: View {
         }
     }
 
-    private var visibleRange: ClosedRange<Int> {
+    /// 维持原有 ±5 张渲染范围，但按距中心由近到远创建视图。
+    /// Cover 的异步加载因此先启动当前封面，再启动相邻封面。
+    private var visibleIndices: [Int] {
         let lo = max(0, center - 5)
         let hi = min(albums.count - 1, center + 5)
-        return lo...max(lo, hi)
+        guard lo <= hi else { return [] }
+        return Array(lo...hi).sorted {
+            let leftDistance = abs($0 - center)
+            let rightDistance = abs($1 - center)
+            if leftDistance != rightDistance { return leftDistance < rightDistance }
+            return $0 < $1
+        }
     }
 
     // MARK: 单张卡片
@@ -466,35 +451,10 @@ struct AlbumCarouselView: View {
         prefetch(around: idx)
     }
 
-    /// 分层预取:
-    /// - 近处 ±5:解码进内存,滑到即显示
-    /// - 远处 ±150:后台限流拉进磁盘缓存,按离中心由近到远排序
-    /// - 播放地址:中心 ±4 首歌曲
+    /// 封面不再在这里启动后台预取；由可见 Cover 按距中心顺序自行加载。
+    /// 这里只预热中心附近歌曲的播放地址，避免封面请求队列被滑动预取污染。
     private func prefetch(around i: Int, direction: Int = 1) {
         guard albums.indices.contains(i) else { return }
-        let lo = max(0, i - 5)
-        let hi = min(albums.count - 1, i + 5)
-        var nearKeys = (lo...hi).map { albums[$0].coverUrl }
-
-        // 沿当前滑动方向扩展高优先级预取，反方向保留较小缓冲区便于快速回滑。
-        let forward = direction >= 0 ? 1 : -1
-        for distance in 6...16 {
-            let next = i + distance * forward
-            if albums.indices.contains(next) { nearKeys.append(albums[next].coverUrl) }
-        }
-        for distance in 6...8 {
-            let previous = i - distance * forward
-            if albums.indices.contains(previous) { nearKeys.append(albums[previous].coverUrl) }
-        }
-        CoverCache.shared.warm(nearKeys)
-
-        var far: [String] = []
-        for distance in 17...100 {
-            let next = i + distance * forward
-            if albums.indices.contains(next) { far.append(albums[next].coverUrl) }
-        }
-        if !far.isEmpty { CoverCache.shared.warmFar(far) }
-
         var ids: [Int] = []
         for idx in (i - 4)...(i + 4) where albums.indices.contains(idx) {
             ids.append(albums[idx].id)
