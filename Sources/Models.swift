@@ -160,7 +160,7 @@ final class AppStore: ObservableObject {
     func recordLibrarySync(uid: Int) {
         guard self.uid == uid else { return }
         let date = Date()
-        UserDefaults.standard.set(date, forKey: "bobo_library_last_sync_\\(uid)")
+        UserDefaults.standard.set(date, forKey: "bobo_library_last_sync_\(uid)")
         lastLibrarySyncDate = date
     }
 
@@ -175,7 +175,7 @@ final class AppStore: ObservableObject {
         let snapshot = await PersistentLibraryCache.snapshot(uid: expectedUID, songs: songs, albums: albums)
         guard uid == expectedUID else { return }
         cacheSnapshot = snapshot
-        lastLibrarySyncDate = UserDefaults.standard.object(forKey: "bobo_library_last_sync_\\(expectedUID)") as? Date
+        lastLibrarySyncDate = UserDefaults.standard.object(forKey: "bobo_library_last_sync_\(expectedUID)") as? Date
     }
 
     func clearLibraryCache() async {

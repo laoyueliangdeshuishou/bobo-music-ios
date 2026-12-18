@@ -98,8 +98,8 @@ struct LoginView: View {
             Text("本地缓存")
                 .font(.headline)
                 .foregroundColor(.white)
-            cacheRow("歌曲资料", value: "\\(store.cacheSnapshot.cachedSongCount) / \\(store.cacheSnapshot.likedSongCount)")
-            cacheRow("专辑封面", value: "\\(store.cacheSnapshot.cachedCoverCount) / \\(store.cacheSnapshot.totalCoverCount)")
+            cacheRow("歌曲资料", value: "\(store.cacheSnapshot.cachedSongCount) / \(store.cacheSnapshot.likedSongCount)")
+            cacheRow("专辑封面", value: "\(store.cacheSnapshot.cachedCoverCount) / \(store.cacheSnapshot.totalCoverCount)")
             cacheRow("占用空间", value: Self.formattedBytes(store.cacheSnapshot.diskBytes))
             cacheRow("最近同步", value: store.lastLibrarySyncDate?.formatted(date: .abbreviated, time: .shortened) ?? "暂无记录")
 
@@ -108,7 +108,7 @@ struct LoginView: View {
                     Text("封面预加载")
                     Spacer()
                     Text(store.coverPreloadTotal > 0
-                         ? "\\(store.coverPreloadCompleted) / \\(store.coverPreloadTotal)"
+                         ? "\(store.coverPreloadCompleted) / \(store.coverPreloadTotal)"
                          : "等待开始")
                         .monospacedDigit()
                 }
