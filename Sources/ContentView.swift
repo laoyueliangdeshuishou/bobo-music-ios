@@ -201,7 +201,7 @@ struct NowPlayingBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: .leading, spacing: isCompactLandscape ? 3 : 7) {
+            VStack(alignment: .leading, spacing: isCompactLandscape ? 2 : 7) {
                 if isCompactLandscape {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
@@ -261,14 +261,14 @@ struct NowPlayingBar: View {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
                             .font(.system(size: isCompactLandscape ? 18 : 15, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 24, height: isCompactLandscape ? 27 : 28)
+                            .frame(width: isCompactLandscape ? 34 : 24, height: isCompactLandscape ? 25 : 28)
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: isCompactLandscape ? 22 : 17, weight: .semibold))
-                            .frame(width: isCompactLandscape ? 38 : 28, height: isCompactLandscape ? 29 : 28)
+                            .frame(width: isCompactLandscape ? 38 : 28, height: isCompactLandscape ? 27 : 28)
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
