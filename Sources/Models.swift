@@ -37,6 +37,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var coverPreloadCompleted = 0
     @Published private(set) var coverPreloadTotal = 0
     @Published private(set) var lastLibrarySyncDate: Date?
+    @Published private(set) var audioCacheSnapshot = AudioCacheSnapshot(fileCount: 0, diskBytes: 0)
+    private var audioCacheObserver: NSObjectProtocol?
 
     init() {
         // 锁屏/控制中心的“下一首”“上一首”
@@ -69,6 +71,11 @@ final class AppStore: ObservableObject {
             Task { @MainActor in
                 await self.submitPlayCompletion(songID: songID, playedSeconds: playedSeconds, expectedUID: expectedUID)
             }
+        }
+        audioCacheObserver = NotificationCenter.default.addObserver(
+            forName: .boboAudioCacheDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.refreshAudioCacheStatus() }
         }
     }
 
@@ -188,6 +195,15 @@ final class AppStore: ObservableObject {
         await refreshLibraryCacheStatus()
     }
 
+    func refreshAudioCacheStatus() async {
+        audioCacheSnapshot = await AudioFileCache.shared.snapshot()
+    }
+
+    func clearAudioCache() async {
+        await AudioFileCache.shared.clear()
+        await refreshAudioCacheStatus()
+    }
+
     func songsForAlbum(id: Int) -> [NeteaseSong] {
         songs.filter { $0.albumId == id }
     }
@@ -202,7 +218,18 @@ final class AppStore: ObservableObject {
                 return
             }
             guard currentSong?.id == song.id else { return }
-            AudioPlayer.shared.play(url: url, trackID: song.id)
+            let quality = 320000
+            let cachedURL = await AudioFileCache.shared.cachedFileURL(
+                songID: song.id, audioURL: url, quality: quality
+            )
+            guard currentSong?.id == song.id else { return }
+            await AudioFileCache.shared.setActivePlayback(
+                songID: song.id, audioURL: url, quality: quality
+            )
+            AudioPlayer.shared.play(
+                url: cachedURL ?? url, trackID: song.id,
+                cacheSourceURL: url, quality: quality
+            )
         }
     }
 

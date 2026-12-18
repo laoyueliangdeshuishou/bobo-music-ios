@@ -7,7 +7,9 @@ struct LoginView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = QRLoginModel()
     @State private var showClearCacheConfirmation = false
+    @State private var pendingClearAudioOnly = false
     @State private var isClearingCache = false
+    @State private var isClearingAudioCache = false
 
     var body: some View {
         NavigationStack {
@@ -101,6 +103,8 @@ struct LoginView: View {
             cacheRow("歌曲资料", value: "\(store.cacheSnapshot.cachedSongCount) / \(store.cacheSnapshot.likedSongCount)")
             cacheRow("专辑封面", value: "\(store.cacheSnapshot.cachedCoverCount) / \(store.cacheSnapshot.totalCoverCount)")
             cacheRow("占用空间", value: Self.formattedBytes(store.cacheSnapshot.diskBytes))
+            cacheRow("已缓存音频", value: "\(store.audioCacheSnapshot.fileCount) 首")
+            cacheRow("音频缓存大小", value: Self.formattedBytes(store.audioCacheSnapshot.diskBytes))
             cacheRow("最近同步", value: store.lastLibrarySyncDate?.formatted(date: .abbreviated, time: .shortened) ?? "暂无记录")
 
             VStack(alignment: .leading, spacing: 6) {
@@ -122,11 +126,28 @@ struct LoginView: View {
             }
 
             Button {
+                pendingClearAudioOnly = true
+                showClearCacheConfirmation = true
+            } label: {
+                HStack {
+                    if isClearingAudioCache { ProgressView().tint(.white) }
+                    Text(isClearingAudioCache ? "正在清理音频…" : "清理音频缓存")
+                    Spacer()
+                    Image(systemName: "waveform.badge.minus")
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(.red.opacity(0.95))
+                .padding(.top, 4)
+            }
+            .disabled(isClearingAudioCache)
+
+            Button {
+                pendingClearAudioOnly = false
                 showClearCacheConfirmation = true
             } label: {
                 HStack {
                     if isClearingCache { ProgressView().tint(.white) }
-                    Text(isClearingCache ? "正在清理…" : "清理本地缓存")
+                    Text(isClearingCache ? "正在清理…" : "清理歌曲资料与封面")
                     Spacer()
                     Image(systemName: "trash")
                 }
@@ -138,18 +159,34 @@ struct LoginView: View {
         }
         .padding(14)
         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-        .onAppear { Task { await store.refreshLibraryCacheStatus() } }
-        .alert("清理本地缓存？", isPresented: $showClearCacheConfirmation) {
+        .onAppear {
+            Task {
+                await store.refreshLibraryCacheStatus()
+                await store.refreshAudioCacheStatus()
+            }
+        }
+        .alert(pendingClearAudioOnly ? "清理音频缓存？" : "清理歌曲资料与封面？",
+               isPresented: $showClearCacheConfirmation) {
             Button("取消", role: .cancel) {}
             Button("确认清理", role: .destructive) {
-                isClearingCache = true
-                Task {
-                    await store.clearLibraryCache()
-                    isClearingCache = false
+                if pendingClearAudioOnly {
+                    isClearingAudioCache = true
+                    Task {
+                        await store.clearAudioCache()
+                        isClearingAudioCache = false
+                    }
+                } else {
+                    isClearingCache = true
+                    Task {
+                        await store.clearLibraryCache()
+                        isClearingCache = false
+                    }
                 }
             }
         } message: {
-            Text("将删除当前账号保存的歌曲资料和本地封面，不会取消网易云收藏。下次同步时会重新建立缓存。")
+            Text(pendingClearAudioOnly
+                 ? "将清理已缓存的歌曲音频。当前正在播放的音频文件会暂时保留，切歌或停止后释放。"
+                 : "将删除当前账号保存的歌曲资料和本地封面，不会取消网易云收藏。下次同步时会重新建立缓存。")
         }
     }
 

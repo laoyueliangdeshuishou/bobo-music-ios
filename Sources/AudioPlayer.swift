@@ -23,6 +23,8 @@ final class AudioPlayer: ObservableObject {
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var nowPlayingKey = ""
     private var coverCache: [String: UIImage] = [:]
+    private var cacheSourceURL: URL?
+    private var cacheQuality = 320000
 
     // 拖动进度期间,以目标位置为准,避免读到 seek 尚未完成时的旧进度而被拉回
     private var isSeeking = false
@@ -92,6 +94,15 @@ final class AudioPlayer: ObservableObject {
                 if !didReportPlaybackStart {
                     didReportPlaybackStart = true
                     onPlaybackStarted?(trackID)
+                    if let sourceURL = cacheSourceURL {
+                        let quality = cacheQuality
+                        Task {
+                            await AudioFileCache.shared.enqueue(
+                                songID: trackID, audioURL: sourceURL,
+                                quality: quality, priority: .playing
+                            )
+                        }
+                    }
                 }
                 reportPlaybackIfEligible(reachedNaturalEnd: false)
             }
@@ -336,11 +347,22 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 播放控制
 
-    func play(url: URL, trackID: Int? = nil) {
+    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000) {
         // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
         finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
         trackingTrackID = trackID
+        cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
+        cacheQuality = quality
+        if let trackID, let cacheSourceURL {
+            Task {
+                await AudioFileCache.shared.setActivePlayback(
+                    songID: trackID, audioURL: cacheSourceURL, quality: quality
+                )
+            }
+        } else {
+            Task { await AudioFileCache.shared.clearActivePlayback() }
+        }
         lastObservedMediaTime = nil
         didReportPlaybackStart = false
         didReportPlaybackFinished = false
@@ -401,6 +423,8 @@ final class AudioPlayer: ObservableObject {
         currentTime = 0
         duration = 0
         nowPlayingKey = ""
+        cacheSourceURL = nil
+        Task { await AudioFileCache.shared.clearActivePlayback() }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         endTransition()
