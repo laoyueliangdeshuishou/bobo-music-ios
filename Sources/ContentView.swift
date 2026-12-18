@@ -76,7 +76,7 @@ struct ContentView: View {
         .onChange(of: verticalSizeClass) { sizeClass in
             if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
                 revealLandscapeLayers()
-            } else if sizeClass != .compact && !player.isPlaying {
+            } else if sizeClass != .compact && (!player.isPlaying || !store.autoLandscapePlayback) {
                 withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
                     transitionStage = .idle
                 }
@@ -112,10 +112,24 @@ struct ContentView: View {
     private func coordinatePlaybackOrientation(isPlaying: Bool, enabled: Bool) {
         transitionTask?.cancel()
         guard enabled else {
-            if !isPlaying {
+            if isPlaying && verticalSizeClass == .compact {
+                // 用户关闭自动横屏时，同样先收起横屏装饰，再回到竖屏。
+                transitionTask = Task { @MainActor in
+                    withAnimation(.easeInOut(duration: 0.18)) { transitionStage = .far }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 0.20)) { transitionStage = .near }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .center }
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled else { return }
+                    PlaybackOrientation.apply(isPlaying: true, enabled: false)
+                }
+            } else {
                 withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .idle }
+                PlaybackOrientation.apply(isPlaying: isPlaying, enabled: false)
             }
-            PlaybackOrientation.apply(isPlaying: isPlaying, enabled: false)
             return
         }
 
