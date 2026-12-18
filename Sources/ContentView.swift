@@ -142,11 +142,11 @@ struct ContentView: View {
     /// 后台预加载全部喜欢歌曲的封面；磁盘中已存在的图片会自动跳过。
     private func startCoverPreload(_ albums: [NeteaseAlbum]) {
         guard !albums.isEmpty else { return }
-        Task(priority: .utility) {
-            await CoverCache.shared.preloadAll(albums) { completed, total in
-                store.updateCoverPreloadProgress(completed: completed, total: total)
+        CoverPreloadCoordinator.shared.configure(albums: albums) { completed, total in
+            store.updateCoverPreloadProgress(completed: completed, total: total)
+            if completed >= total {
+                Task { await store.refreshLibraryCacheStatus() }
             }
-            await store.refreshLibraryCacheStatus()
         }
     }
 
