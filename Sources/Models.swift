@@ -30,6 +30,9 @@ final class AppStore: ObservableObject {
     @Published var autoSyncPlayHistory = UserDefaults.standard.object(forKey: "netease_auto_sync_play_history") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoSyncPlayHistory, forKey: "netease_auto_sync_play_history") }
     }
+    @Published var autoLandscapePlayback = UserDefaults.standard.object(forKey: "bobo_auto_landscape_playback") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(autoLandscapePlayback, forKey: "bobo_auto_landscape_playback") }
+    }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
     @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
         cachedSongCount: 0, likedSongCount: 0, cachedCoverCount: 0, totalCoverCount: 0, diskBytes: 0

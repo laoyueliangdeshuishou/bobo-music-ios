@@ -72,6 +72,9 @@ struct LoginView: View {
                 Toggle("自动同步播放历史", isOn: $store.autoSyncPlayHistory)
                     .tint(.white)
                     .foregroundColor(.white)
+                Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
+                    .tint(.white)
+                    .foregroundColor(.white)
                 Text(store.autoSyncPlayHistory
                      ? store.playHistorySyncStatus
                      : "已关闭自动同步")

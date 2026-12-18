@@ -1,10 +1,12 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var showLogin = false
     @State private var locateTick = 0
+    @ObservedObject private var player = AudioPlayer.shared
 
     var body: some View {
         ZStack {
@@ -66,6 +68,15 @@ struct ContentView: View {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
+        .onChange(of: player.isPlaying) { isPlaying in
+            PlaybackOrientation.apply(
+                isPlaying: isPlaying,
+                enabled: store.autoLandscapePlayback
+            )
+        }
+        .onChange(of: store.autoLandscapePlayback) { enabled in
+            PlaybackOrientation.apply(isPlaying: player.isPlaying, enabled: enabled)
+        }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
                 loadLiked()
@@ -163,6 +174,25 @@ struct ContentView: View {
         guard let first = upcoming.first else { return }
         AudioPlayer.shared.warmAddress(upcoming.map(\.id))
         AudioPlayer.shared.warmAsset(for: first.id)
+    }
+}
+
+/// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。
+enum PlaybackOrientation {
+    static func apply(isPlaying: Bool, enabled: Bool) {
+        let mask: UIInterfaceOrientationMask =
+            enabled && isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
+
+        DispatchQueue.main.async {
+            let scenes = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .filter { $0.activationState == .foregroundActive }
+            for scene in scenes {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+                    print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
+                }
+            }
+        }
     }
 }
 
