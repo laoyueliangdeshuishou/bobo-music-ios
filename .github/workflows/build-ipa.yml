@@ -159,7 +159,7 @@ jobs:
           retention-days: 7
 
       - name: Publish IPA as release asset
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
