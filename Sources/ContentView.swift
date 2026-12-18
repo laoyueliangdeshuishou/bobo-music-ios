@@ -258,7 +258,14 @@ struct ContentView: View {
 }
 
 /// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。
-enum PlaybackTransitionStage: Int {\n    case idle = 0\n    case center = 1\n    case near = 2\n    case far = 3\n    case reflection = 4\n}\n\nenum PlaybackOrientation {
+enum PlaybackTransitionStage: Int {
+    case idle = 0
+    case center = 1
+    case near = 2
+    case far = 3
+    case reflection = 4
+}
+\nenum PlaybackOrientation {
     static func apply(isPlaying: Bool, enabled: Bool) {
         let mask: UIInterfaceOrientationMask =
             enabled && isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
