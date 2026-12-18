@@ -69,10 +69,17 @@ final class NeteasePlayReporter {
                 "content": "id=\(songID)"
             ]
         ]
-        guard JSONSerialization.isValidJSONObject([event]),
-              let data = try? JSONSerialization.data(withJSONObject: [event], options: [.sortedKeys]),
-              let json = String(data: data, encoding: .utf8) else {
+        // EAPI 接口要求将事件数组序列化为 logs 字符串，再把 logs 字段放入加密对象。
+        // 不能直接加密事件数组，否则服务端可能返回 success 却静默丢弃记录。
+        guard let logsData = try? JSONSerialization.data(withJSONObject: [event], options: [.sortedKeys]),
+              let logsJSON = String(data: logsData, encoding: .utf8) else {
             throw APIError.failed("无法构造播放历史事件")
+        }
+        let payload: [String: Any] = ["logs": logsJSON]
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            throw APIError.failed("无法构造 EAPI 上报参数")
         }
 
         let digestInput = "nobody/api/feedback/webloguse\(json)md5forencrypt"
