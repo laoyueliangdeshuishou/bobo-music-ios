@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AudioToolbox
+import ImageIO
 
 // MARK: - 滑动触感与音效
 
@@ -18,53 +19,119 @@ enum SwipeFeedback {
     }
 }
 
-// MARK: - 封面缓存
+// MARK: - 封面缓存与两阶段解码
+
+/// 同一 URL 的下载任务只存在一份。调用方取消等待不会清除已完成的 URLCache 数据。
+private actor CoverDataPool {
+    static let shared = CoverDataPool()
+    private var inFlight: [String: Task<Data?, Never>] = [:]
+
+    func data(for key: String) async -> Data? {
+        if let task = inFlight[key] { return await task.value }
+        guard let url = URL(string: key) else { return nil }
+        let task = Task.detached(priority: .utility) { () -> Data? in
+            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
+                                     timeoutInterval: 30)
+            request.httpShouldHandleCookies = true
+            return try? await URLSession.shared.data(for: request).0
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+}
 
 final class CoverCache {
     static let shared = CoverCache()
-    private let store = NSCache<NSString, UIImage>()
+
+    private let fullStore = NSCache<NSString, UIImage>()
+    private let thumbnailStore = NSCache<NSString, UIImage>()
     private var farTask: Task<Void, Never>?
 
     private init() {
-        store.totalCostLimit = 160 * 1024 * 1024
+        fullStore.totalCostLimit = 128 * 1024 * 1024
+        thumbnailStore.totalCostLimit = 48 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
         URLCache.shared.diskCapacity = 600 * 1024 * 1024
     }
-    func cached(_ key: String) -> UIImage? { store.object(forKey: key as NSString) }
-    func load(_ key: String) async -> UIImage? {
-        if let img = cached(key) { return img }
-        guard let url = URL(string: key) else { return nil }
-        let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let img = UIImage(data: data) else { return nil }
-        store.setObject(img, forKey: key as NSString, cost: data.count)
-        return img
+
+    func cached(_ key: String) -> UIImage? {
+        fullStore.object(forKey: key as NSString)
     }
-    /// 近处:直接解码进内存缓存
+
+    func cachedThumbnail(_ key: String) -> UIImage? {
+        thumbnailStore.object(forKey: key as NSString)
+    }
+
+    func loadThumbnail(_ key: String) async -> UIImage? {
+        if let image = cachedThumbnail(key) { return image }
+        if let image = cached(key) { return image }
+        guard let data = await CoverDataPool.shared.data(for: key) else { return nil }
+        let image = await Self.decode(data: data, maxPixelSize: 520)
+        if let image {
+            thumbnailStore.setObject(image, forKey: key as NSString,
+                                     cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+        }
+        return image
+    }
+
+    func load(_ key: String) async -> UIImage? {
+        if let image = cached(key) { return image }
+        guard let data = await CoverDataPool.shared.data(for: key) else { return nil }
+        let image = await Self.decode(data: data, maxPixelSize: 0)
+        if let image {
+            fullStore.setObject(image, forKey: key as NSString,
+                                cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+        }
+        return image
+    }
+
+    /// 图片解码在后台执行；缩略图限制像素尺寸，先快速完成首帧显示。
+    private static func decode(data: Data, maxPixelSize: Int) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            var options: [CFString: Any] = [
+                kCGImageSourceShouldCache: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            if maxPixelSize > 0 {
+                options[kCGImageSourceCreateThumbnailFromImageAlways] = true
+                options[kCGImageSourceThumbnailMaxPixelSize] = maxPixelSize
+                options[kCGImageSourceCreateThumbnailWithTransform] = true
+                guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                    return nil
+                }
+                return UIImage(cgImage: cgImage)
+            }
+            guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            return UIImage(cgImage: cgImage)
+        }.value
+    }
+
+    /// 近处先生成缩略图，再升级高清图；任务可被视图复用，但共享下载不因单个视图消失而清缓存。
     func warm(_ keys: [String]) {
-        for k in keys where cached(k) == nil {
-            Task { _ = await load(k) }
+        for key in Set(keys) where cached(key) == nil && cachedThumbnail(key) == nil {
+            Task(priority: .userInitiated) {
+                _ = await loadThumbnail(key)
+                _ = await load(key)
+            }
         }
     }
-    /// 远处:只把数据拉进磁盘缓存(不解码、不占内存),限流 4 路并发。
-    /// keys 需按优先级(离当前位置由近到远)排序;新的调用会取消上一次未完成的预取。
+
+    /// 远处只预取原始数据到 URLCache，限流且使用低优先级。
+    /// 取消旧预取只停止队列，不清理内存或磁盘中已完成的缓存。
     @MainActor
     func warmFar(_ keys: [String]) {
         farTask?.cancel()
+        var seen = Set<String>()
+        let uniqueKeys = keys.filter { seen.insert($0).inserted }
         farTask = Task.detached(priority: .utility) {
-            var index = 0
-            while index < keys.count, !Task.isCancelled {
-                let batch = keys[index..<min(index + 4, keys.count)]
-                index += 4
-                await withTaskGroup(of: Void.self) { group in
-                    for k in batch {
-                        group.addTask {
-                            guard let url = URL(string: k) else { return }
-                            let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
-                            _ = try? await URLSession.shared.data(for: req)
-                        }
-                    }
-                }
+            for key in uniqueKeys {
+                guard !Task.isCancelled else { break }
+                _ = await CoverDataPool.shared.data(for: key)
             }
         }
     }
@@ -75,21 +142,60 @@ final class CoverCache {
 struct Cover: View {
     let key: String
     var placeholderTint: Color = .white.opacity(0.5)
+    @State private var thumbnail: UIImage?
     @State private var image: UIImage?
+
+    private var displayedImage: UIImage? { image ?? thumbnail }
+
     var body: some View {
         ZStack {
-            Rectangle().fill(Color(white: 0.13))
-            if let image {
-                Image(uiImage: image)
+            Rectangle().fill(Color(white: 0.13).opacity(0.32))
+            if let displayedImage {
+                Image(uiImage: displayedImage)
                     .resizable()
                     .scaledToFill()
+                    .transition(.opacity)
             } else {
-                Image(systemName: "music.note")
-                    .font(.system(size: 40, weight: .light))
-                    .foregroundColor(placeholderTint)
+                // 低对比柔和占位，避免深灰底上突兀的大音符。
+                Rectangle()
+                    .fill(
+                        LinearGradient(colors: [
+                            Color.white.opacity(0.055),
+                            Color.white.opacity(0.018),
+                            Color.white.opacity(0.04)
+                        ], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    )
             }
         }
-        .task(id: key) { image = await CoverCache.shared.load(key) }
+        .clipped()
+        .task(id: key) {
+            let cache = CoverCache.shared
+            if let cached = cache.cached(key) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    image = cached
+                    thumbnail = cached
+                }
+                return
+            }
+            if let cachedThumbnail = cache.cachedThumbnail(key) {
+                withAnimation(.easeOut(duration: 0.12)) {
+                    thumbnail = cachedThumbnail
+                }
+            }
+            if let quick = await cache.loadThumbnail(key) {
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    thumbnail = quick
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let highResolution = await cache.load(key) {
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    image = highResolution
+                }
+            }
+        }
     }
 }
 
@@ -249,9 +355,10 @@ struct AlbumCarouselView: View {
                 let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
                 let newCenter = Int(newPos.rounded())
                 if newCenter != center {
+                    let direction = newCenter > center ? 1 : -1
                     center = newCenter
                     SwipeFeedback.tick()   // 每滑过一张:触感 + 音效
-                    prefetch(around: center)
+                    prefetch(around: center, direction: direction)
                 }
                 pos = newPos
             }
@@ -313,16 +420,28 @@ struct AlbumCarouselView: View {
     /// - 近处 ±5:解码进内存,滑到即显示
     /// - 远处 ±150:后台限流拉进磁盘缓存,按离中心由近到远排序
     /// - 播放地址:中心 ±4 首歌曲
-    private func prefetch(around i: Int) {
+    private func prefetch(around i: Int, direction: Int = 1) {
         guard albums.indices.contains(i) else { return }
         let lo = max(0, i - 5)
         let hi = min(albums.count - 1, i + 5)
-        CoverCache.shared.warm((lo...hi).map { albums[$0].coverUrl })
+        var nearKeys = (lo...hi).map { albums[$0].coverUrl }
+
+        // 沿当前滑动方向扩展高优先级预取，反方向保留较小缓冲区便于快速回滑。
+        let forward = direction >= 0 ? 1 : -1
+        for distance in 6...16 {
+            let next = i + distance * forward
+            if albums.indices.contains(next) { nearKeys.append(albums[next].coverUrl) }
+        }
+        for distance in 6...8 {
+            let previous = i - distance * forward
+            if albums.indices.contains(previous) { nearKeys.append(albums[previous].coverUrl) }
+        }
+        CoverCache.shared.warm(nearKeys)
 
         var far: [String] = []
-        for d in 6...150 {
-            if i + d < albums.count { far.append(albums[i + d].coverUrl) }
-            if i - d >= 0 { far.append(albums[i - d].coverUrl) }
+        for distance in 17...100 {
+            let next = i + distance * forward
+            if albums.indices.contains(next) { far.append(albums[next].coverUrl) }
         }
         if !far.isEmpty { CoverCache.shared.warmFar(far) }
 
