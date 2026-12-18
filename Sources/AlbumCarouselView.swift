@@ -106,6 +106,7 @@ struct AlbumCarouselView: View {
     @State private var isDragging:   Bool    = false
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
+    @State private var snapTask: Task<Void, Never>?
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
@@ -138,6 +139,7 @@ struct AlbumCarouselView: View {
                 syncPos()
                 SwipeFeedback.prepare()
             }
+            .onDisappear { snapTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }),
@@ -239,6 +241,7 @@ struct AlbumCarouselView: View {
             .onChanged { v in
                 if !isDragging {
                     isDragging   = true
+                    snapTask?.cancel()
                     dragStartPos = pos
                     SwipeFeedback.prepare()
                 }
@@ -254,11 +257,10 @@ struct AlbumCarouselView: View {
             }
             .onEnded { v in
                 isDragging = false
-                let velocity = -v.velocity.width / (ptPerUnit * 2.5)
-                let raw      = pos + velocity
-                let snapped  = min(max(Int(raw.rounded()), 0), albums.count - 1)
+                let projected = pos - v.velocity.width / (ptPerUnit * 3.2)
+                let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
                 if snapped != center { SwipeFeedback.tick() }
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
+                withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.86, blendDuration: 0.12)) {
                     pos    = CGFloat(snapped)
                     center = snapped
                 }
@@ -269,7 +271,9 @@ struct AlbumCarouselView: View {
     // MARK: 辅助
 
     private func animateTo(_ idx: Int) {
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+        guard albums.indices.contains(idx) else { return }
+        snapTask?.cancel()
+        withAnimation(.interactiveSpring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12)) {
             pos    = CGFloat(idx)
             center = idx
         }
@@ -281,10 +285,13 @@ struct AlbumCarouselView: View {
         guard let cur = store.currentSong,
               let idx = albums.firstIndex(where: { $0.id == cur.id }) else { return }
         animateTo(idx)
-        Task { @MainActor in
+        snapTask?.cancel()
+        snapTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled else { return }
             withAnimation(.spring(response: 0.25, dampingFraction: 0.5)) { bounce = true }
             try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { bounce = false }
         }
     }
