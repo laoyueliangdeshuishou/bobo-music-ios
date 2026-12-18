@@ -6,6 +6,8 @@ struct LoginView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = QRLoginModel()
+    @State private var showClearCacheConfirmation = false
+    @State private var isClearingCache = false
 
     var body: some View {
         NavigationStack {
@@ -23,15 +25,16 @@ struct LoginView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
 
-                Spacer()
-
                 if store.isLoggedIn {
-                    accountView
+                    ScrollView(.vertical) {
+                        accountView
+                            .padding(.vertical, 22)
+                    }
                 } else {
+                    Spacer()
                     qrView
+                    Spacer()
                 }
-
-                Spacer()
             }
         }
         .onAppear {
@@ -78,6 +81,9 @@ struct LoginView: View {
             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
             .padding(.horizontal, 28)
 
+            cacheStatusView
+                .padding(.horizontal, 28)
+
             Button("退出登录") { logout() }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
@@ -85,6 +91,79 @@ struct LoginView: View {
                 .foregroundColor(.white)
                 .padding(.top, 8)
         }
+    }
+
+    private var cacheStatusView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("本地缓存")
+                .font(.headline)
+                .foregroundColor(.white)
+            cacheRow("歌曲资料", value: "\\(store.cacheSnapshot.cachedSongCount) / \\(store.cacheSnapshot.likedSongCount)")
+            cacheRow("专辑封面", value: "\\(store.cacheSnapshot.cachedCoverCount) / \\(store.cacheSnapshot.totalCoverCount)")
+            cacheRow("占用空间", value: Self.formattedBytes(store.cacheSnapshot.diskBytes))
+            cacheRow("最近同步", value: store.lastLibrarySyncDate?.formatted(date: .abbreviated, time: .shortened) ?? "暂无记录")
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("封面预加载")
+                    Spacer()
+                    Text(store.coverPreloadTotal > 0
+                         ? "\\(store.coverPreloadCompleted) / \\(store.coverPreloadTotal)"
+                         : "等待开始")
+                        .monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundColor(.white.opacity(0.78))
+                ProgressView(
+                    value: Double(store.coverPreloadCompleted),
+                    total: Double(max(store.coverPreloadTotal, 1))
+                )
+                .tint(.white)
+            }
+
+            Button {
+                showClearCacheConfirmation = true
+            } label: {
+                HStack {
+                    if isClearingCache { ProgressView().tint(.white) }
+                    Text(isClearingCache ? "正在清理…" : "清理本地缓存")
+                    Spacer()
+                    Image(systemName: "trash")
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(.red.opacity(0.95))
+                .padding(.top, 4)
+            }
+            .disabled(isClearingCache)
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .onAppear { Task { await store.refreshLibraryCacheStatus() } }
+        .alert("清理本地缓存？", isPresented: $showClearCacheConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("确认清理", role: .destructive) {
+                isClearingCache = true
+                Task {
+                    await store.clearLibraryCache()
+                    isClearingCache = false
+                }
+            }
+        } message: {
+            Text("将删除当前账号保存的歌曲资料和本地封面，不会取消网易云收藏。下次同步时会重新建立缓存。")
+        }
+    }
+
+    private func cacheRow(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title).foregroundColor(.white.opacity(0.68))
+            Spacer()
+            Text(value).foregroundColor(.white).monospacedDigit()
+        }
+        .font(.caption)
+    }
+
+    private static func formattedBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private var qrView: some View {

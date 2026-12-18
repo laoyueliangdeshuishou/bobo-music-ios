@@ -31,6 +31,12 @@ final class AppStore: ObservableObject {
         didSet { UserDefaults.standard.set(autoSyncPlayHistory, forKey: "netease_auto_sync_play_history") }
     }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
+    @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
+        cachedSongCount: 0, likedSongCount: 0, cachedCoverCount: 0, totalCoverCount: 0, diskBytes: 0
+    )
+    @Published private(set) var coverPreloadCompleted = 0
+    @Published private(set) var coverPreloadTotal = 0
+    @Published private(set) var lastLibrarySyncDate: Date?
 
     init() {
         // 锁屏/控制中心的“下一首”“上一首”
@@ -149,6 +155,37 @@ final class AppStore: ObservableObject {
 
     func saveCache(uid: Int, songs list: [NeteaseSong]) {
         PersistentLibraryCache.saveSongs(list, uid: uid)
+    }
+
+    func recordLibrarySync(uid: Int) {
+        guard self.uid == uid else { return }
+        let date = Date()
+        UserDefaults.standard.set(date, forKey: "bobo_library_last_sync_\\(uid)")
+        lastLibrarySyncDate = date
+    }
+
+    func updateCoverPreloadProgress(completed: Int, total: Int) {
+        coverPreloadCompleted = completed
+        coverPreloadTotal = total
+    }
+
+    func refreshLibraryCacheStatus() async {
+        let expectedUID = uid
+        guard expectedUID > 0 else { return }
+        let snapshot = await PersistentLibraryCache.snapshot(uid: expectedUID, songs: songs, albums: albums)
+        guard uid == expectedUID else { return }
+        cacheSnapshot = snapshot
+        lastLibrarySyncDate = UserDefaults.standard.object(forKey: "bobo_library_last_sync_\\(expectedUID)") as? Date
+    }
+
+    func clearLibraryCache() async {
+        let expectedUID = uid
+        guard expectedUID > 0 else { return }
+        await PersistentLibraryCache.clear(uid: expectedUID)
+        CoverCache.shared.clearMemoryCache()
+        guard uid == expectedUID else { return }
+        coverPreloadCompleted = 0
+        await refreshLibraryCacheStatus()
     }
 
     func songsForAlbum(id: Int) -> [NeteaseSong] {

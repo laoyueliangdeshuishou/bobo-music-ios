@@ -123,11 +123,13 @@ struct ContentView: View {
                 let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
                 guard store.uid == uid, store.isLoggedIn else { return }
                 store.saveCache(uid: uid, songs: songs)
+                store.recordLibrarySync(uid: uid)
                 // 没有变化时不替换,避免转盘无谓刷新
                 if store.songs.map(\.id) != songs.map(\.id) {
                     store.apply(songs: songs)
                 }
                 startCoverPreload(store.albums)
+                await store.refreshLibraryCacheStatus()
             } catch {
                 // 已有缓存内容时,后台刷新失败不打扰用户
                 if store.albums.isEmpty {
@@ -141,7 +143,10 @@ struct ContentView: View {
     private func startCoverPreload(_ albums: [NeteaseAlbum]) {
         guard !albums.isEmpty else { return }
         Task(priority: .utility) {
-            await CoverCache.shared.preloadAll(albums)
+            await CoverCache.shared.preloadAll(albums) { completed, total in
+                store.updateCoverPreloadProgress(completed: completed, total: total)
+            }
+            await store.refreshLibraryCacheStatus()
         }
     }
 

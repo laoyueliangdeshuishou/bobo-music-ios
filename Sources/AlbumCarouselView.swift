@@ -116,6 +116,11 @@ final class CoverCache {
         thumbnailStore.object(forKey: key as NSString)
     }
 
+    func clearMemoryCache() {
+        fullStore.removeAllObjects()
+        thumbnailStore.removeAllObjects()
+    }
+
     func thumbnailRequestURL(_ key: String) -> String { thumbnailURL(for: key) }
 
     /// 让当前中心、屏幕可见和滑动方向即将进入视野的封面拥有不同下载优先级。
@@ -183,7 +188,10 @@ final class CoverCache {
 
     /// 低优先级预加载全部喜欢歌曲的 520px 封面，最多 2 路后台并发。
     /// 当前可见封面使用同一个下载池，仍可优先获得其余下载槽位。
-    func preloadAll(_ albums: [NeteaseAlbum]) async {
+    func preloadAll(
+        _ albums: [NeteaseAlbum],
+        onProgress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
+    ) async {
         var seen = Set<String>()
         let keys = albums.map { thumbnailURL(for: $0.coverUrl) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -201,6 +209,7 @@ final class CoverCache {
                     }
                 }
             }
+            await onProgress(index, keys.count)
         }
     }
 
