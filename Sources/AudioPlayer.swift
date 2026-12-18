@@ -281,12 +281,14 @@ final class AudioPlayer: ObservableObject {
                 guard let self else { return }
                 if type == .began {
                     self.isPlaying = false
+                    CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                     self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
                 } else if shouldResume, self.player.currentItem != nil {
                     self.activateSession()
                     self.player.play()
                     self.isPlaying = true
+                    CoverPreloadCoordinator.shared.setPlaybackBusy(true)
                     self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
                 }
@@ -381,6 +383,7 @@ final class AudioPlayer: ObservableObject {
         player.volume = 1.0
         player.play()
         isPlaying = true
+        CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         refreshNowPlayingState()
         publishDuration(asset: asset, item: item)
         // 新歌已开始播放,音频后台模式接管,释放临时后台任务
@@ -391,6 +394,7 @@ final class AudioPlayer: ObservableObject {
         finalizePlaybackTracking(reachedNaturalEnd: false)
         player.pause()
         isPlaying = false
+        CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         lastObservedMediaTime = nil
         refreshNowPlayingState()
     }
@@ -399,6 +403,7 @@ final class AudioPlayer: ObservableObject {
         activateSession()
         player.play()
         isPlaying = true
+        CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         lastObservedMediaTime = nil
         refreshNowPlayingState()
     }
@@ -413,6 +418,7 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         trackingTrackID = nil
         lastObservedMediaTime = nil
         didReportPlaybackStart = false
