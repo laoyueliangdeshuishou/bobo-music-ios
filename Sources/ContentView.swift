@@ -201,7 +201,7 @@ struct NowPlayingBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: .leading, spacing: isCompactLandscape ? 2 : 7) {
+            VStack(alignment: .leading, spacing: isCompactLandscape ? 3 : 7) {
                 if isCompactLandscape {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
@@ -228,50 +228,66 @@ struct NowPlayingBar: View {
                     }
                 }
 
-                VStack(spacing: isCompactLandscape ? 0 : 1) {
-                    progressControl
-                    HStack {
+                if isCompactLandscape {
+                    HStack(spacing: 7) {
                         Text(Self.format(displayedTime))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .font(.system(size: 8, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .fixedSize()
+                        progressControl
+                            .frame(maxWidth: .infinity)
                         Text(Self.format(player.duration))
-                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .font(.system(size: 8, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .fixedSize()
                     }
-                    .font(isCompactLandscape ? .system(size: 8, weight: .regular, design: .monospaced) : .caption2.monospacedDigit())
-                    .foregroundColor(.white.opacity(0.58))
+                    .frame(height: 10)
+                    .padding(.horizontal, 3)
+                } else {
+                    VStack(spacing: 1) {
+                        progressControl
+                        HStack {
+                            Text(Self.format(displayedTime))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(Self.format(player.duration))
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.58))
+                    }
                 }
-                .padding(.horizontal, isCompactLandscape ? 13 : 0)
 
-                HStack(spacing: isCompactLandscape ? 13 : 30) {
+                HStack(spacing: isCompactLandscape ? 22 : 30) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 14 : 15, weight: .medium))
-                            .frame(width: 24, height: isCompactLandscape ? 18 : 28)
+                            .font(.system(size: isCompactLandscape ? 18 : 15, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 24, height: isCompactLandscape ? 27 : 28)
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCompactLandscape ? 16 : 17, weight: .semibold))
-                            .frame(width: 28, height: isCompactLandscape ? 18 : 28)
+                            .font(.system(size: isCompactLandscape ? 22 : 17, weight: .semibold))
+                            .frame(width: isCompactLandscape ? 38 : 28, height: isCompactLandscape ? 29 : 28)
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                     Button { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
-                            .font(.system(size: 15, weight: .medium))
-                            .frame(width: 26, height: isCompactLandscape ? 20 : 28)
+                            .font(.system(size: isCompactLandscape ? 18 : 15, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 26, height: isCompactLandscape ? 27 : 28)
                     }
                     .accessibilityLabel("下一首")
                 }
                 .buttonStyle(.plain)
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, isCompactLandscape ? 9 : 0)
+                .padding(.horizontal, isCompactLandscape ? 3 : 0)
             }
         }
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
         .padding(.vertical, isCompactLandscape ? 0 : 11)
-        .frame(maxWidth: isCompactLandscape ? 560 : .infinity)
+        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
     }
