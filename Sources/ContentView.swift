@@ -253,7 +253,6 @@ struct NowPlayingBar: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, isCompactLandscape ? 9 : 0)
             }
-            .frame(maxHeight: .infinity, alignment: .center)
         }
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
         .padding(.vertical, isCompactLandscape ? 1 : 11)
