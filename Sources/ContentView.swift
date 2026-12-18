@@ -196,12 +196,12 @@ struct NowPlayingBar: View {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: coverSize, height: coverSize)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .offset(y: isCompactLandscape ? -1 : 0)
+                    .offset(y: 0)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: .leading, spacing: isCompactLandscape ? 2 : 7) {
+            VStack(alignment: isCompactLandscape ? .center : .leading, spacing: isCompactLandscape ? 2 : 7) {
                 if isCompactLandscape {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
@@ -215,6 +215,8 @@ struct NowPlayingBar: View {
                             .foregroundColor(.white.opacity(0.58))
                             .layoutPriority(0)
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .offset(y: 1)
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(song.name)
@@ -241,6 +243,7 @@ struct NowPlayingBar: View {
                             .foregroundColor(.white.opacity(0.58))
                             .fixedSize()
                     }
+                    .frame(maxWidth: .infinity)
                     .frame(height: 10)
                     .padding(.horizontal, 3)
                 } else {
@@ -283,6 +286,7 @@ struct NowPlayingBar: View {
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, isCompactLandscape ? 3 : 0)
+                .offset(y: isCompactLandscape ? -1 : 0)
             }
         }
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
