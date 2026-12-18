@@ -24,16 +24,29 @@ enum SwipeFeedback {
 /// 同一 URL 的下载任务只存在一份。调用方取消等待不会清除已完成的 URLCache 数据。
 private actor CoverDataPool {
     static let shared = CoverDataPool()
+
+    private struct Waiter {
+        let key: String
+        let order: Int
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
     private var inFlight: [String: Task<Data?, Never>] = [:]
     private var activeDownloads = 0
-    private var downloadWaiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [Waiter] = []
+    private var priorities: [String: Int] = [:]
+    private var nextOrder = 0
     private let maximumConcurrentDownloads = 4
+
+    func setPriorities(_ values: [String: Int]) {
+        priorities = values
+    }
 
     func data(for key: String) async -> Data? {
         if let task = inFlight[key] { return await task.value }
         guard let url = URL(string: key) else { return nil }
-        let task = Task.detached(priority: .utility) {
-            await CoverDataPool.shared.download(url)
+        let task = Task.detached(priority: .userInitiated) {
+            await CoverDataPool.shared.download(url, key: key)
         }
         inFlight[key] = task
         let result = await task.value
@@ -41,27 +54,33 @@ private actor CoverDataPool {
         return result
     }
 
-    /// 全局限制网络并发，避免快速滑动时为每张封面同时创建大量连接。
-    private func acquireDownloadSlot() async {
+    /// 等待队列按最新视图优先级动态排序，而不是按请求创建时间 FIFO 出队。
+    private func acquireDownloadSlot(for key: String) async {
         if activeDownloads < maximumConcurrentDownloads {
             activeDownloads += 1
             return
         }
         await withCheckedContinuation { continuation in
-            downloadWaiters.append(continuation)
+            nextOrder += 1
+            waiters.append(Waiter(key: key, order: nextOrder, continuation: continuation))
         }
     }
 
     private func releaseDownloadSlot() {
-        if downloadWaiters.isEmpty {
+        guard !waiters.isEmpty else {
             activeDownloads = max(0, activeDownloads - 1)
-        } else {
-            downloadWaiters.removeFirst().resume()
+            return
         }
+        waiters.sort {
+            let left = priorities[$0.key, default: 0]
+            let right = priorities[$1.key, default: 0]
+            return left == right ? $0.order < $1.order : left > right
+        }
+        waiters.removeFirst().continuation.resume()
     }
 
-    private func download(_ url: URL) async -> Data? {
-        await acquireDownloadSlot()
+    private func download(_ url: URL, key: String) async -> Data? {
+        await acquireDownloadSlot(for: key)
         defer { releaseDownloadSlot() }
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
                                  timeoutInterval: 25)
@@ -98,6 +117,26 @@ final class CoverCache {
     }
 
     func thumbnailRequestURL(_ key: String) -> String { thumbnailURL(for: key) }
+
+    /// 让当前中心、屏幕可见和滑动方向即将进入视野的封面拥有不同下载优先级。
+    func updatePriorities(center: Int, predictedCenter: Int, albums: [NeteaseAlbum]) {
+        var values: [String: Int] = [:]
+        func assign(_ index: Int, _ priority: Int) {
+            guard albums.indices.contains(index) else { return }
+            let key = albums[index].coverUrl
+            values[key] = max(values[key, default: 0], priority)
+        }
+        assign(center, 1000)
+        for distance in 1...5 {
+            assign(center - distance, 700 - distance * 40)
+            assign(center + distance, 700 - distance * 40)
+        }
+        for distance in 0...3 {
+            assign(predictedCenter - distance, 300 - distance * 30)
+            assign(predictedCenter + distance, 300 - distance * 30)
+        }
+        Task { await CoverDataPool.shared.setPriorities(values) }
+    }
 
     /// 网易云 CDN 支持 param=宽y高；独立下载 520px 预览，不再等待原图完整传输。
     private func thumbnailURL(for key: String) -> String {
@@ -388,7 +427,10 @@ struct AlbumCarouselView: View {
                 }
                 let raw       = dragStartPos - v.translation.width / ptPerUnit
                 let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
+                let predictedRaw = dragStartPos - v.predictedEndTranslation.width / ptPerUnit
+                let predictedCenter = Int(max(0, min(CGFloat(albums.count - 1), predictedRaw)).rounded())
                 let newCenter = Int(newPos.rounded())
+                CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: predictedCenter, albums: albums)
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
                     center = newCenter
@@ -460,5 +502,10 @@ struct AlbumCarouselView: View {
             ids.append(albums[idx].id)
         }
         AudioPlayer.shared.warmAddress(ids)
+        CoverCache.shared.updatePriorities(
+            center: i,
+            predictedCenter: max(0, min(albums.count - 1, i + direction * 2)),
+            albums: albums
+        )
     }
 }
