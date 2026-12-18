@@ -209,12 +209,14 @@ final class AppStore: ObservableObject {
     }
 
     func play(_ song: NeteaseSong) {
+        CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         currentSong = song
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
                                          album: song.albumName, coverUrl: song.albumCoverUrl)
         Task { @MainActor in
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
                 errorText = "暂时无法播放这首歌"
+                CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                 return
             }
             guard currentSong?.id == song.id else { return }
