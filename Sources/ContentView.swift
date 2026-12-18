@@ -7,6 +7,8 @@ struct ContentView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
     @State private var locateTick = 0
+    @State private var transitionStage: PlaybackTransitionStage = .idle
+    @State private var transitionTask: Task<Void, Never>?
     @ObservedObject private var player = AudioPlayer.shared
 
     var body: some View {
@@ -27,7 +29,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, locateTick: locateTick)
+                AlbumCarouselView(albums: store.albums, locateTick: locateTick, transitionStage: transitionStage)
                     .id(store.uid)
                     .ignoresSafeArea()
             }
@@ -55,6 +57,8 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
+                .opacity(transitionStage == .idle ? 1 : 0)
+                .animation(.easeInOut(duration: 0.28), value: transitionStage)
 
                 Spacer()
 
@@ -69,15 +73,20 @@ struct ContentView: View {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
-        .animation(.easeInOut(duration: 0.45), value: verticalSizeClass)
+        .onChange(of: verticalSizeClass) { sizeClass in
+            if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
+                revealLandscapeLayers()
+            } else if sizeClass != .compact && !player.isPlaying {
+                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+                    transitionStage = .idle
+                }
+            }
+        }
         .onChange(of: player.isPlaying) { isPlaying in
-            PlaybackOrientation.apply(
-                isPlaying: isPlaying,
-                enabled: store.autoLandscapePlayback
-            )
+            coordinatePlaybackOrientation(isPlaying: isPlaying, enabled: store.autoLandscapePlayback)
         }
         .onChange(of: store.autoLandscapePlayback) { enabled in
-            PlaybackOrientation.apply(isPlaying: player.isPlaying, enabled: enabled)
+            coordinatePlaybackOrientation(isPlaying: player.isPlaying, enabled: enabled)
         }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
@@ -96,6 +105,61 @@ struct ContentView: View {
         }
         .onChange(of: store.currentSong?.id) { _ in
             preloadNext()
+        }
+    }
+
+    /// 播放先行，方向请求与视觉阶段并行；不等待旋转完成才更新曲目或播放栏。
+    private func coordinatePlaybackOrientation(isPlaying: Bool, enabled: Bool) {
+        transitionTask?.cancel()
+        guard enabled else {
+            if !isPlaying {
+                withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .idle }
+            }
+            PlaybackOrientation.apply(isPlaying: isPlaying, enabled: false)
+            return
+        }
+
+        if isPlaying {
+            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+                transitionStage = .center
+            }
+            // 立即请求系统旋转，绝不让音频启动等待动画。
+            PlaybackOrientation.apply(isPlaying: true, enabled: true)
+            if verticalSizeClass == .compact { revealLandscapeLayers() }
+        } else {
+            // 反向收起：先撤去倒影和远侧卡片，再收近侧卡片，最后请求竖屏。
+            transitionTask = Task { @MainActor in
+                withAnimation(.easeInOut(duration: 0.18)) { transitionStage = .far }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.20)) { transitionStage = .near }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.28)) {
+                    transitionStage = .center
+                }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                PlaybackOrientation.apply(isPlaying: false, enabled: true)
+            }
+        }
+    }
+
+    /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
+    private func revealLandscapeLayers() {
+        transitionTask?.cancel()
+        transitionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.34)) {
+                transitionStage = .near
+            }
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.38)) { transitionStage = .far }
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.46)) { transitionStage = .reflection }
         }
     }
 
@@ -180,7 +244,7 @@ struct ContentView: View {
 }
 
 /// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。
-enum PlaybackOrientation {
+enum PlaybackTransitionStage: Int {\n    case idle = 0\n    case center = 1\n    case near = 2\n    case far = 3\n    case reflection = 4\n}\n\nenum PlaybackOrientation {
     static func apply(isPlaying: Bool, enabled: Bool) {
         let mask: UIInterfaceOrientationMask =
             enabled && isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
@@ -362,6 +426,7 @@ struct NowPlayingBar: View {
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
+        .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.42), value: verticalSizeClass)
     }
 
     private var progressControl: some View {

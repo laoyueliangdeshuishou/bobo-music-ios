@@ -386,6 +386,7 @@ struct Cover: View {
 
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
+    var transitionStage: PlaybackTransitionStage = .idle
     /// 每次变化都表示“定位到当前播放歌曲”
     var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
@@ -492,6 +493,9 @@ struct AlbumCarouselView: View {
         let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
+        let isCenterCard = af < 0.5
+        let sideCardVisible = transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
+        let reflectionVisible = transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
 
         ZStack(alignment: .top) {
             // 主封面
@@ -555,7 +559,7 @@ struct AlbumCarouselView: View {
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
                 .blur(radius: 0.10 + af * 0.18)
-                .opacity(max(0.30, 0.50 - Double(af) * 0.10))
+                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0))
                 .mask {
                     LinearGradient(
                         stops: [
@@ -583,6 +587,8 @@ struct AlbumCarouselView: View {
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
+        .opacity(isCenterCard || sideCardVisible ? 1 : 0)
+        .animation(.easeOut(duration: af < 1.5 ? 0.34 : 0.40).delay(af < 1.5 ? 0 : 0.06), value: transitionStage)
         .zIndex(Double(100) - af * 10)
     }
 
