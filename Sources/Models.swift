@@ -68,7 +68,7 @@ final class AppStore: ObservableObject {
             }
         } catch {
             if uid == expectedUID {
-                playHistorySyncStatus = "同步失败，已保存并等待重试"
+                playHistorySyncStatus = "同步失败：\(error.localizedDescription)"
             }
         }
     }
@@ -86,7 +86,7 @@ final class AppStore: ObservableObject {
                 }
             } catch {
                 if self.uid == expectedUID {
-                    self.playHistorySyncStatus = "同步失败，已保存并等待重试"
+                    self.playHistorySyncStatus = "重试失败：\(error.localizedDescription)"
                 }
             }
         }

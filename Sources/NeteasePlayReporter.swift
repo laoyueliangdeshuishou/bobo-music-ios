@@ -89,20 +89,37 @@ final class NeteasePlayReporter {
         request.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
                          forHTTPHeaderField: "User-Agent")
-        request.setValue(cookieHeader(), forHTTPHeaderField: "Cookie")
+        let cookies = cookieHeader()
+        guard cookies.split(separator: ";").contains(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("MUSIC_U=") }) else {
+            throw APIError.failed("未能从当前网易云登录会话读取 MUSIC_U 凭证")
+        }
+        request.setValue(cookies, forHTTPHeaderField: "Cookie")
         request.httpBody = "params=\(encrypted)".data(using: .utf8)
 
-        let (responseData, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw APIError.failed("网易云上报接口 HTTP 请求失败")
+        let (responseData, response) : (Data, URLResponse)
+        do {
+            (responseData, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw APIError.failed("网络请求失败（\(error.localizedDescription)）")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.failed("网易云上报接口未返回 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw APIError.failed("网易云上报接口返回 HTTP \(http.statusCode)")
         }
         guard isCurrentAccount(uid) else {
             throw APIError.failed("请求期间账号状态发生变化")
         }
 
         let responseObject = parseResponse(responseData)
-        guard let code = responseObject?["code"] as? Int, code == 200 else {
-            throw APIError.failed("网易云未确认接受播放历史事件")
+        // 此日志接口在部分响应版本中返回 {"data":"success"}，而非标准 {"code":200}。
+        // 这只表示接口响应接受，不表示最近播放列表已实际落账。
+        let code = responseObject?["code"] as? Int
+        let dataValue = responseObject?["data"] as? String
+        guard code == 200 || dataValue == "success" else {
+            let keys = responseObject.map { $0.keys.sorted().joined(separator: ",") } ?? "无法解析 JSON"
+            throw APIError.failed("网易云接口响应未确认接受（响应字段：\(keys)）")
         }
     }
 
