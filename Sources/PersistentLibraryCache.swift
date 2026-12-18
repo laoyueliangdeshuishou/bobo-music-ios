@@ -64,16 +64,22 @@ enum PersistentLibraryCache {
         try? data.write(to: destination, options: .atomic)
     }
 
-    static func hasCoverData(for key: String) -> Bool {
-        FileManager.default.fileExists(atPath: coverFileURL(for: key).path)
+    static func hasCoverData(for key: String) async -> Bool {
+        await Task.detached(priority: .utility) {
+            FileManager.default.fileExists(atPath: coverFileURL(for: key).path)
+        }.value
     }
 
-    static func coverData(for key: String) -> Data? {
-        try? Data(contentsOf: coverFileURL(for: key), options: .mappedIfSafe)
+    static func coverData(for key: String) async -> Data? {
+        await Task.detached(priority: .utility) {
+            try? Data(contentsOf: coverFileURL(for: key), options: .mappedIfSafe)
+        }.value
     }
 
-    static func saveCoverData(_ data: Data, for key: String) {
+    static func saveCoverData(_ data: Data, for key: String) async {
         guard !data.isEmpty else { return }
-        try? data.write(to: coverFileURL(for: key), options: .atomic)
+        await Task.detached(priority: .utility) {
+            try? data.write(to: coverFileURL(for: key), options: .atomic)
+        }.value
     }
 }

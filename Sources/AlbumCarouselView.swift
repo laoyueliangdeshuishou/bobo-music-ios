@@ -155,12 +155,12 @@ final class CoverCache {
         if let image = cached(key) { return image }
         let previewKey = thumbnailURL(for: key)
         let data: Data
-        if let diskData = PersistentLibraryCache.coverData(for: previewKey) {
+        if let diskData = await PersistentLibraryCache.coverData(for: previewKey) {
             data = diskData
         } else {
             guard let downloaded = await CoverDataPool.shared.data(for: previewKey) else { return nil }
             data = downloaded
-            PersistentLibraryCache.saveCoverData(downloaded, for: previewKey)
+            await PersistentLibraryCache.saveCoverData(downloaded, for: previewKey)
         }
         let image = await Self.decode(data: data, maxPixelSize: 520)
         if let image {
@@ -195,9 +195,9 @@ final class CoverCache {
             await withTaskGroup(of: Void.self) { group in
                 for key in batch {
                     group.addTask {
-                        guard !PersistentLibraryCache.hasCoverData(for: key),
+                        guard !await PersistentLibraryCache.hasCoverData(for: key),
                               let data = await CoverDataPool.shared.data(for: key) else { return }
-                        PersistentLibraryCache.saveCoverData(data, for: key)
+                        await PersistentLibraryCache.saveCoverData(data, for: key)
                     }
                 }
             }
