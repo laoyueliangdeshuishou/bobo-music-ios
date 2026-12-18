@@ -184,7 +184,7 @@ struct NowPlayingBar: View {
     @State private var previewTime: Double = 0
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
-    private var coverSize: CGFloat { isCompactLandscape ? 43 : 56 }
+    private var coverSize: CGFloat { isCompactLandscape ? 43 : 50 }
     private var total: Double { max(player.duration, 0.01) }
     private var displayedTime: Double {
         isScrubbing ? previewTime : min(max(player.currentTime, 0), total)
@@ -201,7 +201,7 @@ struct NowPlayingBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: isCompactLandscape ? .center : .leading, spacing: isCompactLandscape ? 2 : 7) {
+            VStack(alignment: isCompactLandscape ? .center : .leading, spacing: isCompactLandscape ? 2 : 5) {
                 if isCompactLandscape {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
@@ -218,16 +218,21 @@ struct NowPlayingBar: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .offset(y: 1)
                 } else {
-                    VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .foregroundColor(.white)
+                            .layoutPriority(1)
                         Text(song.artist)
-                            .font(.caption)
+                            .font(.system(size: 10.5, weight: .regular))
                             .lineLimit(1)
-                            .foregroundColor(.white.opacity(0.62))
+                            .truncationMode(.tail)
+                            .foregroundColor(.white.opacity(0.60))
+                            .layoutPriority(0)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if isCompactLandscape {
@@ -247,17 +252,21 @@ struct NowPlayingBar: View {
                     .frame(height: 10)
                     .padding(.horizontal, 3)
                 } else {
-                    VStack(spacing: 1) {
+                    HStack(spacing: 8) {
+                        Text(Self.format(displayedTime))
+                            .font(.system(size: 9, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .fixedSize()
                         progressControl
-                        HStack {
-                            Text(Self.format(displayedTime))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(Self.format(player.duration))
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                        }
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(.white.opacity(0.58))
+                            .frame(maxWidth: .infinity)
+                        Text(Self.format(player.duration))
+                            .font(.system(size: 9, weight: .regular, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.58))
+                            .fixedSize()
                     }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 12)
+                    .padding(.horizontal, 2)
                 }
 
                 HStack(spacing: isCompactLandscape ? 22 : 30) {
@@ -290,7 +299,7 @@ struct NowPlayingBar: View {
             }
         }
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
-        .padding(.vertical, isCompactLandscape ? 0 : 11)
+        .padding(.vertical, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
@@ -302,8 +311,8 @@ struct NowPlayingBar: View {
             let progress = min(max(displayedTime / total, 0), 1)
             let thumbX = width * progress
 
-            let trackHeight: CGFloat = isCompactLandscape ? 1.6 : 2
-            let controlHeight: CGFloat = isCompactLandscape ? 8 : 18
+            let trackHeight: CGFloat = isCompactLandscape ? 1.6 : 1.8
+            let controlHeight: CGFloat = isCompactLandscape ? 8 : 10
 
             ZStack(alignment: .leading) {
                 Capsule()
@@ -317,7 +326,7 @@ struct NowPlayingBar: View {
                 Circle()
                     .fill(Color.white)
                     .frame(width: isCompactLandscape ? 6 : 8, height: isCompactLandscape ? 6 : 8)
-                    .position(x: min(max(thumbX, 3), max(width - 3, 3)), y: controlHeight / 2)
+                    .position(x: min(max(thumbX, isCompactLandscape ? 3 : 4), max(width - (isCompactLandscape ? 3 : 4), isCompactLandscape ? 3 : 4)), y: controlHeight / 2)
             }
             .frame(height: controlHeight)
             .contentShape(Rectangle())
@@ -344,7 +353,7 @@ struct NowPlayingBar: View {
             .accessibilityLabel("播放进度")
             .accessibilityValue("\(Self.format(displayedTime)) / \(Self.format(player.duration))")
         }
-        .frame(height: isCompactLandscape ? 8 : 18)
+        .frame(height: isCompactLandscape ? 8 : 10)
         .disabled(player.duration <= 0)
     }
 
