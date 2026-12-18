@@ -95,8 +95,8 @@ struct ContentView: View {
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
+                // 本地封面由可见 Cover 直接从磁盘读取；完整缺失项预加载统一在网络同步后启动。 
                 store.restoreCache(uid: store.uid)
-                if !store.albums.isEmpty { startCoverPreload(store.albums) }
             }
             refreshAvatar()
             loadLiked()

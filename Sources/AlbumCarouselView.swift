@@ -193,12 +193,25 @@ final class CoverCache {
         onProgress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async {
         var seen = Set<String>()
-        let keys = albums.map { thumbnailURL(for: $0.coverUrl) }
+        let allKeys = albums.map { thumbnailURL(for: $0.coverUrl) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
+
+        // 先检查持久化磁盘缓存，只把真正缺失的封面纳入任务与进度。
+        var missingKeys: [String] = []
+        for key in allKeys {
+            if !(await PersistentLibraryCache.hasCoverData(for: key)) {
+                missingKeys.append(key)
+            }
+        }
+        guard !Task.isCancelled else { return }
+        await onProgress(0, missingKeys.count)
+        guard !missingKeys.isEmpty else { return }
+
         var index = 0
-        while index < keys.count {
-            let end = min(index + 2, keys.count)
-            let batch = Array(keys[index..<end])
+        while index < missingKeys.count {
+            guard !Task.isCancelled else { return }
+            let end = min(index + 2, missingKeys.count)
+            let batch = Array(missingKeys[index..<end])
             index = end
             await withTaskGroup(of: Void.self) { group in
                 for key in batch {
@@ -209,7 +222,7 @@ final class CoverCache {
                     }
                 }
             }
-            await onProgress(index, keys.count)
+            await onProgress(index, missingKeys.count)
         }
     }
 

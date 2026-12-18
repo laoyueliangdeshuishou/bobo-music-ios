@@ -111,16 +111,25 @@ struct LoginView: View {
                 HStack {
                     Text("封面预加载")
                     Spacer()
-                    Text(store.coverPreloadTotal > 0
-                         ? "\(store.coverPreloadCompleted) / \(store.coverPreloadTotal)"
-                         : "等待开始")
+                    Text(store.cacheSnapshot.totalCoverCount > 0
+                         && store.cacheSnapshot.cachedCoverCount >= store.cacheSnapshot.totalCoverCount
+                         ? "已完成"
+                         : (store.coverPreloadTotal > 0
+                            ? "\(store.coverPreloadCompleted) / \(store.coverPreloadTotal)"
+                            : "等待检查"))
                         .monospacedDigit()
                 }
                 .font(.caption)
                 .foregroundColor(.white.opacity(0.78))
                 ProgressView(
-                    value: Double(store.coverPreloadCompleted),
-                    total: Double(max(store.coverPreloadTotal, 1))
+                    value: store.cacheSnapshot.totalCoverCount > 0
+                        && store.cacheSnapshot.cachedCoverCount >= store.cacheSnapshot.totalCoverCount
+                        ? 1
+                        : Double(store.coverPreloadCompleted),
+                    total: store.cacheSnapshot.totalCoverCount > 0
+                        && store.cacheSnapshot.cachedCoverCount >= store.cacheSnapshot.totalCoverCount
+                        ? 1
+                        : Double(max(store.coverPreloadTotal, 1))
                 )
                 .tint(.white)
             }
