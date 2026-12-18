@@ -400,9 +400,9 @@ struct AlbumCarouselView: View {
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
     private let reflectGap:   CGFloat = 6
-    private let spacing:      CGFloat = 88
-    private let anglePerUnit: Double  = 54
-    private let maxAngle:     Double  = 66
+    private let spacing:      CGFloat = 96
+    private let anglePerUnit: Double  = 43
+    private let maxAngle:     Double  = 68
     private let ptPerUnit:    CGFloat = 68
 
     private var pivotY: CGFloat {
@@ -418,6 +418,27 @@ struct AlbumCarouselView: View {
                     ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
                     }
+
+                    // 左右边缘柔和渐隐：只覆盖视图边缘，不影响拖动与点击。
+                    HStack(spacing: 0) {
+                        LinearGradient(
+                            colors: [.black.opacity(0.92), .black.opacity(0.58), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: min(58, geo.size.width * 0.16))
+
+                        Spacer(minLength: 0)
+
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.58), .black.opacity(0.92)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: min(58, geo.size.width * 0.16))
+                    }
+                    .frame(height: geo.size.height)
+                    .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .contentShape(Rectangle())
@@ -463,8 +484,12 @@ struct AlbumCarouselView: View {
         let xPos     = geo.size.width  / 2 + frac * spacing
         let totalH   = cardSize + reflectGap + reflectH
         let yPos     = geo.size.height / 2 - totalH * 0.08
-        let scale    = CGFloat(max(0.76, 1.0 - af * 0.1))
-        let dim      = CGFloat(min(0.6, af * 0.3))
+        let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
+        let depth    = CGFloat(min(1.0, af))
+        let vertical = depth * 9
+        // 距中心越远，封面越暗、越低饱和；中心封面保持原始色彩与亮度。
+        let dim      = CGFloat(min(0.68, af * 0.24))
+        let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
 
@@ -473,14 +498,50 @@ struct AlbumCarouselView: View {
             Cover(key: albums[i].coverUrl)
                 .frame(width: cardSize, height: cardSize)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .saturation(saturation)
+                .brightness(-Double(dim) * 0.10)
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
                         .fill(Color.black.opacity(dim))
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity(isNear ? 0.55 : 0.2),
-                        radius: isNear ? 20 : 8,
-                        y:      isNear ?  8 : 3)
+                .overlay {
+                    // 轻微纵向渐变压暗，避免两侧封面颜色过于跳脱。
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.black.opacity(dim * 0.18),
+                                    Color.clear,
+                                    Color.black.opacity(dim * 0.42)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    // 仅保留克制的中心边缘光，不形成生硬亮边框。
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(isNear ? 0.15 : 0.045), .white.opacity(0.008)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: isNear ? 0.85 : 0.55
+                        )
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(isNear ? 0.68 : 0.34),
+                        radius: isNear ? 28 : 15,
+                        x: 0,
+                        y: isNear ? 16 : 8)
+                .shadow(color: .white.opacity(isNear ? 0.075 : 0.025),
+                        radius: isNear ? 10 : 5,
+                        x: 0,
+                        y: -2)
 
             // 倒影
             Cover(key: albums[i].coverUrl)
@@ -489,11 +550,19 @@ struct AlbumCarouselView: View {
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .opacity(0.38)
+                // 增强倒影质感：中心清晰明亮，两侧仅适度收敛，不削弱整体存在感。
+                .saturation(max(0.78, saturation * 0.94))
+                .brightness(-Double(dim) * 0.045)
+                .contrast(1.06)
+                .blur(radius: 0.10 + af * 0.18)
+                .opacity(max(0.30, 0.50 - Double(af) * 0.10))
                 .mask {
                     LinearGradient(
                         stops: [
                             .init(color: .black, location: 0.0),
+                            .init(color: .black.opacity(0.88), location: 0.24),
+                            .init(color: .black.opacity(0.48), location: 0.58),
+                            .init(color: .black.opacity(0.16), location: 0.82),
                             .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .top,
@@ -507,8 +576,9 @@ struct AlbumCarouselView: View {
         .rotation3DEffect(angle,
                           axis: (x: 0, y: 1, z: 0),
                           anchor: UnitPoint(x: 0.5, y: pivotY),
-                          perspective: 0.001)
+                          perspective: 0.72)
         .scaleEffect(scale * pop)
+        .offset(y: vertical)
         // contentShape 和 onTapGesture 必须在 position 之前，保证坐标系正确
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
