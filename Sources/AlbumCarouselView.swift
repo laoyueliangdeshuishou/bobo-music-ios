@@ -195,7 +195,7 @@ final class CoverCache {
             await withTaskGroup(of: Void.self) { group in
                 for key in batch {
                     group.addTask {
-                        guard !await PersistentLibraryCache.hasCoverData(for: key),
+                        guard !(await PersistentLibraryCache.hasCoverData(for: key)),
                               let data = await CoverDataPool.shared.data(for: key) else { return }
                         await PersistentLibraryCache.saveCoverData(data, for: key)
                     }
