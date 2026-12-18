@@ -418,6 +418,27 @@ struct AlbumCarouselView: View {
                     ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
                     }
+
+                    // 左右边缘柔和渐隐：只覆盖视图边缘，不影响拖动与点击。
+                    HStack(spacing: 0) {
+                        LinearGradient(
+                            colors: [.black.opacity(0.92), .black.opacity(0.58), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: min(58, geo.size.width * 0.16))
+
+                        Spacer(minLength: 0)
+
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.58), .black.opacity(0.92)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: min(58, geo.size.width * 0.16))
+                    }
+                    .frame(height: geo.size.height)
+                    .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .contentShape(Rectangle())
@@ -466,7 +487,9 @@ struct AlbumCarouselView: View {
         let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
         let depth    = CGFloat(min(1.0, af))
         let vertical = depth * 9
-        let dim      = CGFloat(min(0.6, af * 0.3))
+        // 距中心越远，封面越暗、越低饱和；中心封面保持原始色彩与亮度。
+        let dim      = CGFloat(min(0.68, af * 0.24))
+        let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
 
@@ -475,20 +498,39 @@ struct AlbumCarouselView: View {
             Cover(key: albums[i].coverUrl)
                 .frame(width: cardSize, height: cardSize)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .saturation(saturation)
+                .brightness(-Double(dim) * 0.10)
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
                         .fill(Color.black.opacity(dim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
+                    // 轻微纵向渐变压暗，避免两侧封面颜色过于跳脱。
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.black.opacity(dim * 0.18),
+                                    Color.clear,
+                                    Color.black.opacity(dim * 0.42)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    // 仅保留克制的中心边缘光，不形成生硬亮边框。
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
-                                colors: [.white.opacity(isNear ? 0.24 : 0.10), .white.opacity(0.015)],
+                                colors: [.white.opacity(isNear ? 0.15 : 0.045), .white.opacity(0.008)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: isNear ? 1.15 : 0.7
+                            lineWidth: isNear ? 0.85 : 0.55
                         )
                         .allowsHitTesting(false)
                 }
@@ -508,12 +550,18 @@ struct AlbumCarouselView: View {
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .opacity(0.38)
+                // 倒影不参与主封面的明暗竞争：中心略清晰，两侧更暗、更柔。
+                .saturation(max(0.45, saturation * 0.78))
+                .brightness(-Double(dim) * 0.12 - 0.035)
+                .blur(radius: 0.35 + af * 0.48)
+                .opacity(max(0.075, 0.22 - Double(af) * 0.035))
                 .mask {
                     LinearGradient(
                         stops: [
-                            .init(color: .black, location: 0.0),
-                            .init(color: .clear, location: 1.0)
+                            .init(color: .black.opacity(0.82), location: 0.0),
+                            .init(color: .black.opacity(0.46), location: 0.22),
+                            .init(color: .black.opacity(0.12), location: 0.58),
+                            .init(color: .clear, location: 0.88)
                         ],
                         startPoint: .top,
                         endPoint:   .bottom
