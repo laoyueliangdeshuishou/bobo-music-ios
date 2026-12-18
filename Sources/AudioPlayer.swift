@@ -32,6 +32,12 @@ final class AudioPlayer: ObservableObject {
     var onTrackEnded: (() -> Void)?
     var onNextCommand: (() -> Void)?
     var onPreviousCommand: (() -> Void)?
+    var onTenSecondPlayback: ((Int) -> Void)?
+
+    private var trackingTrackID: Int?
+    private var accumulatedPlaybackSeconds: Double = 0
+    private var lastObservedMediaTime: Double?
+    private var didReachPlaybackThreshold = false
 
     /// 当前播放进度(秒)
     var currentSeconds: Double {
@@ -64,7 +70,34 @@ final class AudioPlayer: ObservableObject {
                     let s = time.seconds
                     if s.isFinite { self.currentTime = max(0, s) }
                 }
+                self.updatePlaybackTracking(time.seconds)
             }
+        }
+    }
+
+    private func updatePlaybackTracking(_ mediaTime: Double) {
+        guard trackingTrackID != nil,
+              !didReachPlaybackThreshold,
+              isPlaying,
+              !isSeeking,
+              mediaTime.isFinite else {
+            lastObservedMediaTime = nil
+            return
+        }
+
+        if let previous = lastObservedMediaTime {
+            let delta = mediaTime - previous
+            // 0.5 秒观察周期；只接受合理的自然前进，排除 seek、卡顿恢复和时间跳变。
+            if delta > 0, delta <= 1.5 {
+                accumulatedPlaybackSeconds += delta
+            }
+        }
+        lastObservedMediaTime = mediaTime
+
+        if accumulatedPlaybackSeconds >= 10,
+           let trackID = trackingTrackID {
+            didReachPlaybackThreshold = true
+            onTenSecondPlayback?(trackID)
         }
     }
 
@@ -112,6 +145,7 @@ final class AudioPlayer: ObservableObject {
         seekGeneration += 1
         let gen = seekGeneration
         isSeeking = true
+        lastObservedMediaTime = nil
         seekTarget = target
         currentTime = target
         // 先把目标位置写入锁屏,进度条不会跳回旧位置
@@ -122,6 +156,7 @@ final class AudioPlayer: ObservableObject {
                 guard let self, self.seekGeneration == gen else { return }
                 // 只有最后一次 seek 完成后才恢复读取真实进度
                 self.isSeeking = false
+                self.lastObservedMediaTime = self.isPlaying ? target : nil
                 self.currentTime = target
                 self.refreshNowPlayingState()
             }
@@ -214,11 +249,13 @@ final class AudioPlayer: ObservableObject {
                 guard let self else { return }
                 if type == .began {
                     self.isPlaying = false
+                    self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
                 } else if shouldResume, self.player.currentItem != nil {
                     self.activateSession()
                     self.player.play()
                     self.isPlaying = true
+                    self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
                 }
             }
@@ -278,8 +315,12 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 播放控制
 
-    func play(url: URL) {
+    func play(url: URL, trackID: Int? = nil) {
         activateSession()
+        trackingTrackID = trackID
+        accumulatedPlaybackSeconds = 0
+        lastObservedMediaTime = nil
+        didReachPlaybackThreshold = false
         // 新歌开始,丢弃上一首未完成的拖动状态
         seekGeneration += 1
         isSeeking = false
@@ -303,6 +344,7 @@ final class AudioPlayer: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        lastObservedMediaTime = nil
         refreshNowPlayingState()
     }
 
@@ -310,6 +352,7 @@ final class AudioPlayer: ObservableObject {
         activateSession()
         player.play()
         isPlaying = true
+        lastObservedMediaTime = nil
         refreshNowPlayingState()
     }
 
@@ -322,6 +365,10 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        trackingTrackID = nil
+        accumulatedPlaybackSeconds = 0
+        lastObservedMediaTime = nil
+        didReachPlaybackThreshold = false
         seekGeneration += 1
         isSeeking = false
         currentTime = 0

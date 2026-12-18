@@ -27,6 +27,10 @@ final class AppStore: ObservableObject {
     @Published var currentSong: NeteaseSong? = nil
     @Published var isLoading = false
     @Published var errorText = ""
+    @Published var autoSyncPlayHistory = UserDefaults.standard.object(forKey: "netease_auto_sync_play_history") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoSyncPlayHistory, forKey: "netease_auto_sync_play_history") }
+    }
+    @Published private(set) var playHistorySyncStatus = "等待播放满 10 秒"
 
     init() {
         // 锁屏/控制中心的“下一首”“上一首”
@@ -35,6 +39,56 @@ final class AppStore: ObservableObject {
         }
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
+        }
+        AudioPlayer.shared.onTenSecondPlayback = { [weak self] songID in
+            guard let self,
+                  self.autoSyncPlayHistory,
+                  self.isLoggedIn,
+                  self.uid > 0,
+                  NeteaseAPI.shared.savedUID == self.uid,
+                  NeteaseAPI.shared.isLoggedIn() else { return }
+            let expectedUID = self.uid
+            Task { @MainActor in
+                await self.submitPlayHistory(songID: songID, expectedUID: expectedUID)
+            }
+        }
+    }
+
+    private func submitPlayHistory(songID: Int, expectedUID: Int) async {
+        guard autoSyncPlayHistory,
+              isLoggedIn,
+              uid == expectedUID,
+              NeteaseAPI.shared.savedUID == expectedUID,
+              NeteaseAPI.shared.isLoggedIn() else { return }
+        playHistorySyncStatus = "正在同步最近播放…"
+        do {
+            try await NeteasePlayReporter.shared.enqueueAndSubmit(songID: songID, uid: expectedUID)
+            if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
+                playHistorySyncStatus = "请求已接受，待网易云官方历史验证"
+            }
+        } catch {
+            if uid == expectedUID {
+                playHistorySyncStatus = "同步失败，已保存并等待重试"
+            }
+        }
+    }
+
+    func retryPendingPlayHistory() {
+        guard autoSyncPlayHistory, isLoggedIn, uid > 0,
+              NeteaseAPI.shared.savedUID == uid,
+              NeteaseAPI.shared.isLoggedIn() else { return }
+        let expectedUID = uid
+        Task { @MainActor in
+            do {
+                try await NeteasePlayReporter.shared.retryPending(uid: expectedUID)
+                if self.uid == expectedUID {
+                    self.playHistorySyncStatus = "待重试任务已处理"
+                }
+            } catch {
+                if self.uid == expectedUID {
+                    self.playHistorySyncStatus = "同步失败，已保存并等待重试"
+                }
+            }
         }
     }
 
@@ -85,7 +139,7 @@ final class AppStore: ObservableObject {
                 return
             }
             guard currentSong?.id == song.id else { return }
-            AudioPlayer.shared.play(url: url)
+            AudioPlayer.shared.play(url: url, trackID: song.id)
         }
     }
 

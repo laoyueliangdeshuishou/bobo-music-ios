@@ -60,6 +60,22 @@ struct LoginView: View {
                 .font(.title2)
                 .fontWeight(.semibold)
                 .foregroundColor(.white)
+
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("自动同步播放历史", isOn: $store.autoSyncPlayHistory)
+                    .tint(.white)
+                    .foregroundColor(.white)
+                Text(store.autoSyncPlayHistory
+                     ? store.playHistorySyncStatus
+                     : "已关闭自动同步")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.62))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 28)
+
             Button("退出登录") { logout() }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)

@@ -78,6 +78,7 @@ struct ContentView: View {
             // 回到前台时重新同步红心歌曲
             if phase == .active && store.isLoggedIn {
                 loadLiked()
+                store.retryPendingPlayHistory()
             }
         }
         .onChange(of: store.currentSong?.id) { _ in
@@ -96,6 +97,7 @@ struct ContentView: View {
             if store.uid > 0 { store.restoreCache(uid: store.uid) }
             refreshAvatar()
             loadLiked()
+            store.retryPendingPlayHistory()
         }
     }
 
