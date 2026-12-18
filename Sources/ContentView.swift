@@ -191,7 +191,7 @@ struct NowPlayingBar: View {
     }
 
     var body: some View {
-        HStack(spacing: isCompactLandscape ? 10 : 12) {
+        HStack(spacing: isCompactLandscape ? 10 : 16) {
             Button { onLocate() } label: {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: coverSize, height: coverSize)
@@ -201,7 +201,7 @@ struct NowPlayingBar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: isCompactLandscape ? .center : .leading, spacing: isCompactLandscape ? 2 : 5) {
+            VStack(alignment: .center, spacing: isCompactLandscape ? 2 : 5) {
                 if isCompactLandscape {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
@@ -232,7 +232,7 @@ struct NowPlayingBar: View {
                             .foregroundColor(.white.opacity(0.60))
                             .layoutPriority(0)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
 
                 if isCompactLandscape {
@@ -256,38 +256,39 @@ struct NowPlayingBar: View {
                         Text(Self.format(displayedTime))
                             .font(.system(size: 9, weight: .regular, design: .monospaced))
                             .foregroundColor(.white.opacity(0.58))
-                            .fixedSize()
+                            .frame(width: 30, alignment: .leading)
                         progressControl
                             .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 3)
                         Text(Self.format(player.duration))
                             .font(.system(size: 9, weight: .regular, design: .monospaced))
                             .foregroundColor(.white.opacity(0.58))
-                            .fixedSize()
+                            .frame(width: 30, alignment: .trailing)
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 12)
                     .padding(.horizontal, 2)
                 }
 
-                HStack(spacing: isCompactLandscape ? 22 : 30) {
+                HStack(spacing: isCompactLandscape ? 22 : 34) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 18 : 15, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 24, height: isCompactLandscape ? 25 : 28)
+                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 25 : 28)
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCompactLandscape ? 22 : 17, weight: .semibold))
-                            .frame(width: isCompactLandscape ? 38 : 28, height: isCompactLandscape ? 27 : 28)
+                            .font(.system(size: isCompactLandscape ? 22 : 19, weight: .semibold))
+                            .frame(width: isCompactLandscape ? 38 : 30, height: isCompactLandscape ? 27 : 28)
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                     Button { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 18 : 15, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 26, height: isCompactLandscape ? 27 : 28)
+                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 27 : 28)
                     }
                     .accessibilityLabel("下一首")
                 }
@@ -299,7 +300,8 @@ struct NowPlayingBar: View {
             }
         }
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
-        .padding(.vertical, isCompactLandscape ? 0 : 8)
+        .padding(.top, isCompactLandscape ? 0 : 8)
+        .padding(.bottom, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
