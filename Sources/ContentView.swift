@@ -161,9 +161,9 @@ struct GlassBarBackground: View {
             shape.fill(
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(0.035),
-                        Color.black.opacity(0.10),
-                        Color.black.opacity(0.19)
+                        Color.white.opacity(0.045),
+                        Color.black.opacity(0.075),
+                        Color.black.opacity(0.16)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
@@ -184,23 +184,24 @@ struct NowPlayingBar: View {
     @State private var previewTime: Double = 0
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
-    private var coverSize: CGFloat { isCompactLandscape ? 40 : 56 }
+    private var coverSize: CGFloat { isCompactLandscape ? 43 : 56 }
     private var total: Double { max(player.duration, 0.01) }
     private var displayedTime: Double {
         isScrubbing ? previewTime : min(max(player.currentTime, 0), total)
     }
 
     var body: some View {
-        HStack(spacing: isCompactLandscape ? 11 : 12) {
+        HStack(spacing: isCompactLandscape ? 10 : 12) {
             Button { onLocate() } label: {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: coverSize, height: coverSize)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .offset(y: isCompactLandscape ? -1 : 0)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("定位当前专辑")
 
-            VStack(alignment: .leading, spacing: isCompactLandscape ? 2 : 7) {
+            VStack(alignment: .leading, spacing: isCompactLandscape ? 4 : 7) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.name)
                         .font(isCompactLandscape ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
@@ -225,7 +226,7 @@ struct NowPlayingBar: View {
                 }
                 .padding(.horizontal, isCompactLandscape ? 13 : 0)
 
-                HStack(spacing: isCompactLandscape ? 19 : 30) {
+                HStack(spacing: isCompactLandscape ? 15 : 30) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
                             .font(.system(size: isCompactLandscape ? 14 : 15, weight: .medium))
@@ -250,11 +251,12 @@ struct NowPlayingBar: View {
                 .buttonStyle(.plain)
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, isCompactLandscape ? 12 : 0)
+                .padding(.horizontal, isCompactLandscape ? 9 : 0)
             }
+            .frame(maxHeight: .infinity, alignment: .center)
         }
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
-        .padding(.vertical, isCompactLandscape ? 3 : 11)
+        .padding(.vertical, isCompactLandscape ? 1 : 11)
         .frame(maxWidth: isCompactLandscape ? 560 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
