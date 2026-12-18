@@ -94,7 +94,10 @@ struct ContentView: View {
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
-            if store.uid > 0 { store.restoreCache(uid: store.uid) }
+            if store.uid > 0 {
+                store.restoreCache(uid: store.uid)
+                if !store.albums.isEmpty { startCoverPreload(store.albums) }
+            }
             refreshAvatar()
             loadLiked()
             store.retryPendingPlayHistory()
@@ -124,12 +127,21 @@ struct ContentView: View {
                 if store.songs.map(\.id) != songs.map(\.id) {
                     store.apply(songs: songs)
                 }
+                startCoverPreload(store.albums)
             } catch {
                 // 已有缓存内容时,后台刷新失败不打扰用户
                 if store.albums.isEmpty {
                     store.errorText = "加载失败:\(error.localizedDescription)"
                 }
             }
+        }
+    }
+
+    /// 后台预加载全部喜欢歌曲的封面；磁盘中已存在的图片会自动跳过。
+    private func startCoverPreload(_ albums: [NeteaseAlbum]) {
+        guard !albums.isEmpty else { return }
+        Task(priority: .utility) {
+            await CoverCache.shared.preloadAll(albums)
         }
     }
 

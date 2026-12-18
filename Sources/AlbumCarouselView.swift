@@ -154,7 +154,14 @@ final class CoverCache {
         if let image = cachedThumbnail(key) { return image }
         if let image = cached(key) { return image }
         let previewKey = thumbnailURL(for: key)
-        guard let data = await CoverDataPool.shared.data(for: previewKey) else { return nil }
+        let data: Data
+        if let diskData = PersistentLibraryCache.coverData(for: previewKey) {
+            data = diskData
+        } else {
+            guard let downloaded = await CoverDataPool.shared.data(for: previewKey) else { return nil }
+            data = downloaded
+            PersistentLibraryCache.saveCoverData(downloaded, for: previewKey)
+        }
         let image = await Self.decode(data: data, maxPixelSize: 520)
         if let image {
             thumbnailStore.setObject(image, forKey: key as NSString,
@@ -172,6 +179,29 @@ final class CoverCache {
                                 cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
         }
         return image
+    }
+
+    /// 低优先级预加载全部喜欢歌曲的 520px 封面，最多 2 路后台并发。
+    /// 当前可见封面使用同一个下载池，仍可优先获得其余下载槽位。
+    func preloadAll(_ albums: [NeteaseAlbum]) async {
+        var seen = Set<String>()
+        let keys = albums.map { thumbnailURL(for: $0.coverUrl) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        var index = 0
+        while index < keys.count {
+            let end = min(index + 2, keys.count)
+            let batch = Array(keys[index..<end])
+            index = end
+            await withTaskGroup(of: Void.self) { group in
+                for key in batch {
+                    group.addTask {
+                        guard !PersistentLibraryCache.hasCoverData(for: key),
+                              let data = await CoverDataPool.shared.data(for: key) else { return }
+                        PersistentLibraryCache.saveCoverData(data, for: key)
+                    }
+                }
+            }
+        }
     }
 
     /// 图片解码在后台执行；缩略图限制像素尺寸，先快速完成首帧显示。

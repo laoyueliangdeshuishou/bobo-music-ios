@@ -127,11 +127,6 @@ final class AppStore: ObservableObject {
 
     // MARK: - 本地缓存(先显示缓存,再后台刷新)
 
-    private static func cacheURL(uid: Int) -> URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("liked_songs_\(uid).json")
-    }
-
     /// 把歌曲列表应用到界面(每首歌一张封面)
     func apply(songs list: [NeteaseSong]) {
         var seen = Set<Int>()
@@ -147,15 +142,13 @@ final class AppStore: ObservableObject {
     /// 读取本地缓存,成功则立即显示
     func restoreCache(uid: Int) {
         guard albums.isEmpty,
-              let data = try? Data(contentsOf: Self.cacheURL(uid: uid)),
-              let list = try? JSONDecoder().decode([NeteaseSong].self, from: data),
+              let list = PersistentLibraryCache.loadSongs(uid: uid),
               !list.isEmpty else { return }
         apply(songs: list)
     }
 
     func saveCache(uid: Int, songs list: [NeteaseSong]) {
-        guard let data = try? JSONEncoder().encode(list) else { return }
-        try? data.write(to: Self.cacheURL(uid: uid), options: .atomic)
+        PersistentLibraryCache.saveSongs(list, uid: uid)
     }
 
     func songsForAlbum(id: Int) -> [NeteaseSong] {
