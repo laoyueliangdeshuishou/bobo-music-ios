@@ -83,10 +83,17 @@ struct ContentView: View {
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            coordinatePlaybackOrientation(isPlaying: isPlaying, enabled: store.autoLandscapePlayback)
+            if isPlaying && store.autoLandscapePlayback { requestPlaybackLandscape() }
+        }
+        .onChange(of: player.isStopped) { stopped in
+            if stopped && store.autoLandscapePlayback { returnToPortrait() }
         }
         .onChange(of: store.autoLandscapePlayback) { enabled in
-            coordinatePlaybackOrientation(isPlaying: player.isPlaying, enabled: enabled)
+            if enabled {
+                if player.isPlaying { requestPlaybackLandscape() }
+            } else {
+                returnToPortrait()
+            }
         }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
@@ -98,9 +105,12 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             // 回到前台时重新同步红心歌曲
-            if phase == .active && store.isLoggedIn {
-                loadLiked()
-                store.retryPendingPlayHistory()
+            if phase == .active {
+                if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+                if store.isLoggedIn {
+                    loadLiked()
+                    store.retryPendingPlayHistory()
+                }
             }
         }
         .onChange(of: store.currentSong?.id) { _ in
@@ -108,57 +118,37 @@ struct ContentView: View {
         }
     }
 
-    /// 播放先行，方向请求与视觉阶段并行；不等待旋转完成才更新曲目或播放栏。
-    private func coordinatePlaybackOrientation(isPlaying: Bool, enabled: Bool) {
+    /// 播放先行，方向请求与视觉阶段并行；暂停时保持当前方向。
+    private func requestPlaybackLandscape() {
         transitionTask?.cancel()
-        guard enabled else {
-            if isPlaying && verticalSizeClass == .compact {
-                // 用户关闭自动横屏时，同样先收起横屏装饰，再回到竖屏。
-                transitionTask = Task { @MainActor in
-                    withAnimation(.easeInOut(duration: 0.18)) { transitionStage = .far }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    guard !Task.isCancelled else { return }
-                    withAnimation(.easeInOut(duration: 0.20)) { transitionStage = .near }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    guard !Task.isCancelled else { return }
-                    withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .center }
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    guard !Task.isCancelled else { return }
-                    PlaybackOrientation.apply(isPlaying: true, enabled: false)
-                }
-            } else {
-                withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .idle }
-                PlaybackOrientation.apply(isPlaying: isPlaying, enabled: false)
-            }
+        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) { transitionStage = .center }
+        PlaybackOrientation.apply(isPlaying: true, enabled: true)
+        if verticalSizeClass == .compact { revealLandscapeLayers() }
+    }
+
+    /// 仅真正停止播放或关闭设置时才恢复竖屏。
+    private func returnToPortrait() {
+        transitionTask?.cancel()
+        guard verticalSizeClass == .compact else {
+            withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .idle }
+            PlaybackOrientation.apply(isPlaying: false, enabled: false)
             return
         }
-
-        if isPlaying {
-            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
-                transitionStage = .center
-            }
-            // 立即请求系统旋转，绝不让音频启动等待动画。
-            PlaybackOrientation.apply(isPlaying: true, enabled: true)
-            if verticalSizeClass == .compact { revealLandscapeLayers() }
-        } else {
-            // 反向收起：先撤去倒影和远侧卡片，再收近侧卡片，最后请求竖屏。
-            transitionTask = Task { @MainActor in
-                withAnimation(.easeInOut(duration: 0.18)) { transitionStage = .far }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.20)) { transitionStage = .near }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.28)) {
-                    transitionStage = .center
-                }
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                guard !Task.isCancelled else { return }
-                PlaybackOrientation.apply(isPlaying: false, enabled: true)
-            }
+        transitionTask = Task { @MainActor in
+            withAnimation(.easeInOut(duration: 0.18)) { transitionStage = .far }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.20)) { transitionStage = .near }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.28)) { transitionStage = .center }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            PlaybackOrientation.apply(isPlaying: false, enabled: false)
         }
     }
 
+    /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
     /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
     private func revealLandscapeLayers() {
         transitionTask?.cancel()
@@ -183,6 +173,7 @@ struct ContentView: View {
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
+        if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
