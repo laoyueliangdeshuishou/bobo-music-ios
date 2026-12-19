@@ -105,12 +105,19 @@ struct ContentView: View {
             if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() }
         }
         .onChange(of: scenePhase) { phase in
-            // 回到前台时重新同步红心歌曲
             if phase == .active {
                 if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
                 if store.isLoggedIn {
                     loadLiked()
                     store.retryPendingPlayHistory()
+                }
+                // 回到前台时检测 AVPlayerItem 是否已失败。
+                // isStopped=false 表示用户有播放意图，但 item 进入 failed 状态后
+                // resume()/player.play() 对其完全无效，必须重新拉取 URL 并重建 item。
+                if !player.isStopped, player.currentItemFailed, let song = store.currentSong {
+                    // 清掉可能已过期的 URL 缓存，确保重新起播时拿到新鲜地址
+                    AudioPlayer.shared.evictAddress(for: song.id)
+                    store.play(song)
                 }
             }
         }
