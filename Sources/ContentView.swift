@@ -93,7 +93,7 @@ struct ContentView: View {
             if enabled {
                 if player.isPlaying { requestPlaybackLandscape() }
             } else {
-                returnToPortrait()
+                releaseToSystemOrientation()
             }
         }
         .onChange(of: showLogin) { shown in
@@ -134,14 +134,22 @@ struct ContentView: View {
         PlaybackOrientation.apply(isPlaying: true, enabled: true)
     }
 
-    /// 关闭自动横屏时先立即恢复完整轮播层级，再请求系统回到竖屏。
-    /// 不再经过 far / near / center 收拢阶段，避免侧边封面在竖屏中持续隐藏。
+    /// 自动横屏开启后停止播放，按功能约定恢复竖屏。
     private func returnToPortrait() {
         transitionTask?.cancel()
-        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+        withAnimation(.easeOut(duration: 0.22)) {
             transitionStage = .idle
         }
-        PlaybackOrientation.apply(isPlaying: false, enabled: false)
+        PlaybackOrientation.apply(isPlaying: false, enabled: true)
+    }
+
+    /// 关闭自动横屏后释放方向锁定，让 iOS 根据设备姿态自行决定方向。
+    private func releaseToSystemOrientation() {
+        transitionTask?.cancel()
+        withAnimation(.easeOut(duration: 0.22)) {
+            transitionStage = .idle
+        }
+        PlaybackOrientation.apply(isPlaying: player.isPlaying, enabled: false)
     }
 
     /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
@@ -256,8 +264,13 @@ enum PlaybackTransitionStage: Int {
 @MainActor
 enum PlaybackOrientation {
     static func apply(isPlaying: Bool, enabled: Bool) {
-        let mask: UIInterfaceOrientationMask =
-            enabled && isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
+        // 关闭自动横屏时允许所有常规方向，不再强制竖屏；由系统传感器决定当前方向。
+        let mask: UIInterfaceOrientationMask
+        if !enabled {
+            mask = .allButUpsideDown
+        } else {
+            mask = isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
+        }
 
         // 在前台激活回调中同步提交方向请求，不再额外 Dispatch 到下一轮主队列，
         // 尽量缩短 App 恢复后先显示旧竖屏布局的时间。
@@ -267,8 +280,14 @@ enum PlaybackOrientation {
 
         for scene in scenes {
             let current = scene.interfaceOrientation
-            let alreadyInRequestedOrientation =
-                mask == .portrait ? current.isPortrait : current.isLandscape
+            let alreadyInRequestedOrientation: Bool
+            if mask == .portrait {
+                alreadyInRequestedOrientation = current.isPortrait
+            } else if mask == .allButUpsideDown {
+                alreadyInRequestedOrientation = false
+            } else {
+                alreadyInRequestedOrientation = current.isLandscape
+            }
             guard !alreadyInRequestedOrientation else { continue }
 
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
