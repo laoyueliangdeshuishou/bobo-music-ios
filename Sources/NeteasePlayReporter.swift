@@ -24,18 +24,22 @@ final class NeteasePlayReporter {
             playedSeconds = try values.decodeIfPresent(Int.self, forKey: .playedSeconds) ?? 0
             createdAt = try values.decode(Date.self, forKey: .createdAt)
         }
-
         init(id: UUID, uid: Int, songID: Int, action: String, playedSeconds: Int, createdAt: Date) {
-            self.id = id
-            self.uid = uid
-            self.songID = songID
-            self.action = action
-            self.playedSeconds = playedSeconds
-            self.createdAt = createdAt
+            self.id = id; self.uid = uid; self.songID = songID
+            self.action = action; self.playedSeconds = playedSeconds; self.createdAt = createdAt
         }
     }
 
-    private let storageKey = "netease_pending_play_history_events"
+    // 待上报事件存储为独立 JSON 文件（原子写入），与 audio-cache-index.json 保持一致的策略。
+    // 旧版本使用 UserDefaults key "netease_pending_play_history_events"，首次启动时自动迁移。
+    private let storageURL: URL = {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = support.appendingPathComponent("BOBOMusic", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("pending-play-events.json")
+    }()
+    private let legacyDefaultsKey = "netease_pending_play_history_events"
+
     private let eapiKey = "e82ckenh8dichen8"
     private let endpoint = URL(string: "https://clientlog.music.163.com/eapi/feedback/weblog")!
     private let pathMonitor = NWPathMonitor()
@@ -46,7 +50,20 @@ final class NeteasePlayReporter {
             Task { @MainActor in self?.isWiFi = path.usesInterfaceType(.wifi) }
         }
         pathMonitor.start(queue: DispatchQueue(label: "bobo.netease.network-monitor"))
+        migrateFromUserDefaultsIfNeeded()
     }
+
+    // MARK: - 迁移旧数据
+
+    private func migrateFromUserDefaultsIfNeeded() {
+        guard !FileManager.default.fileExists(atPath: storageURL.path),
+              let data = UserDefaults.standard.data(forKey: legacyDefaultsKey),
+              !data.isEmpty else { return }
+        try? data.write(to: storageURL, options: .atomic)
+        UserDefaults.standard.removeObject(forKey: legacyDefaultsKey)
+    }
+
+    // MARK: - 公开接口
 
     func enqueueStartAndSubmit(songID: Int, uid: Int) async throws {
         try await enqueue(songID: songID, action: "startplay", playedSeconds: 0, uid: uid)
@@ -80,24 +97,27 @@ final class NeteasePlayReporter {
         }
     }
 
-    private func isCurrentAccount(_ uid: Int) -> Bool {
-        NeteaseAPI.shared.isLoggedIn() && NeteaseAPI.shared.savedUID == uid
-    }
+    // MARK: - 持久化（JSON 文件，原子写入）
 
     private func loadPending() -> [PendingEvent] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+        guard let data = try? Data(contentsOf: storageURL),
               let events = try? JSONDecoder().decode([PendingEvent].self, from: data) else { return [] }
         return events
     }
 
     private func savePending(_ events: [PendingEvent]) {
         guard let data = try? JSONEncoder().encode(events) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
+        try? data.write(to: storageURL, options: .atomic)
+    }
+
+    // MARK: - 私有辅助
+
+    private func isCurrentAccount(_ uid: Int) -> Bool {
+        NeteaseAPI.shared.isLoggedIn() && NeteaseAPI.shared.savedUID == uid
     }
 
     private func send(_ event: PendingEvent, uid: Int) async throws {
         guard isCurrentAccount(uid) else { throw APIError.failed("网易云账号已变化，已停止上报") }
-        // 当前播放上下文没有可靠的来源歌单 ID，因此留空，不伪造来源。
         let sourceID = ""
         let logsJSON: String
         if event.action == "startplay" {
