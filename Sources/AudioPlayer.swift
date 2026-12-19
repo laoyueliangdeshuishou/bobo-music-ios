@@ -17,6 +17,7 @@ final class AudioPlayer: ObservableObject {
     private var itemFailureToken: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
     private var interruptionToken: NSObjectProtocol?
+    private var routeChangeToken: NSObjectProtocol?
     private var timeToken: Any?
     private var durationTask: Task<Void, Never>?
     private var durationTimeoutTask: Task<Void, Never>?
@@ -24,8 +25,8 @@ final class AudioPlayer: ObservableObject {
     private var watchdogLastProgressAt = Date()
     private var watchdogRetryCount = 0
     private var handlingFailureItem: ObjectIdentifier?
-    private let playbackStallTimeout: TimeInterval = 6
-    private let bufferingStallTimeout: TimeInterval = 18
+    private let playbackStallTimeout: TimeInterval = 8
+    private let bufferingStallTimeout: TimeInterval = 20
     private var urls: [Int: URL] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<URL?, Never>] = [:]
@@ -36,6 +37,10 @@ final class AudioPlayer: ObservableObject {
     private var coverCache: [String: UIImage] = [:]
     private var cacheSourceURL: URL?
     private var cacheQuality = 320000
+
+    // 中断结束但系统要求不自动恢复时，记录待恢复标志
+    // App 切回前台后会检查并自动续播
+    private var pendingResumeAfterInterruption = false
 
     // 拖动进度期间,以目标位置为准,避免读到 seek 尚未完成时的旧进度而被拉回
     private var isSeeking = false
@@ -62,9 +67,11 @@ final class AudioPlayer: ObservableObject {
     }
 
     private init() {
-        player.automaticallyWaitsToMinimizeStalling = false
+        // 允许 AVPlayer 在缓冲不足时自动等待，后台弱网时不会立即停止
+        player.automaticallyWaitsToMinimizeStalling = true
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         observeInterruptions()
+        observeRouteChanges()
         setupRemoteCommands()
         setupTimeObserver()
     }
@@ -72,7 +79,7 @@ final class AudioPlayer: ObservableObject {
     private func activateSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
+        try? session.setActive(true, options: .notifyOthersOnDeactivation)
     }
 
     /// 定时发布播放进度,供播放栏进度条使用
@@ -118,6 +125,7 @@ final class AudioPlayer: ObservableObject {
 
         if watchdogRetryCount == 0 {
             watchdogRetryCount = 1
+            // 重置计时器，给足一个完整超时周期再决定是否跳歌
             watchdogLastProgressAt = now
             activateSession()
             player.play()
@@ -408,20 +416,73 @@ final class AudioPlayer: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if type == .began {
+                    // 中断开始：标记 isPlaying=false，不要在这里 pause()
+                    // AVAudioSession 中断期间 player 已被系统暂停
                     self.isPlaying = false
                     CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                     self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
-                } else if shouldResume, self.player.currentItem != nil {
-                    self.activateSession()
-                    self.resetPlaybackWatchdog()
-                    self.player.play()
-                    self.isPlaying = true
-                    CoverPreloadCoordinator.shared.setPlaybackBusy(true)
-                    self.lastObservedMediaTime = nil
-                    self.refreshNowPlayingState()
+                } else {
+                    // 中断结束
+                    if shouldResume {
+                        // 系统建议恢复：直接续播
+                        self.pendingResumeAfterInterruption = false
+                        self.activateSession()
+                        self.resetPlaybackWatchdog()
+                        self.player.play()
+                        // 用 timeControlStatus 验证 AVPlayer 是否真的开始播放
+                        // 而不是盲目把 isPlaying 设为 true
+                        let actuallyPlaying = self.player.timeControlStatus != .paused
+                        self.isPlaying = actuallyPlaying && self.player.currentItem != nil
+                        if self.isPlaying {
+                            CoverPreloadCoordinator.shared.setPlaybackBusy(true)
+                            self.lastObservedMediaTime = nil
+                            self.refreshNowPlayingState()
+                        }
+                    } else {
+                        // 系统不建议自动恢复（例如用户手动挂断来电）
+                        // 保存标志，等 App 进入前台后由 applicationDidBecomeActive 恢复
+                        self.pendingResumeAfterInterruption = self.player.currentItem != nil
+                    }
                 }
             }
+        }
+    }
+
+    /// 监听音频路由变化（耳机拔出等），拔出时暂停而不是直接停止
+    private func observeRouteChanges() {
+        routeChangeToken = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                // 耳机/蓝牙断开时暂停（系统行为：老设备会自动暂停，新设备不一定）
+                if reason == .oldDeviceUnavailable, self.isPlaying {
+                    self.pause()
+                }
+            }
+        }
+    }
+
+    /// 由 AppOrientationDelegate.applicationDidBecomeActive 调用，
+    /// 处理中断期间 shouldResume=false 时保存的待恢复标志
+    func resumeIfPendingAfterInterruption() {
+        guard pendingResumeAfterInterruption else { return }
+        pendingResumeAfterInterruption = false
+        guard player.currentItem != nil else { return }
+        activateSession()
+        resetPlaybackWatchdog()
+        player.play()
+        let actuallyPlaying = player.timeControlStatus != .paused
+        isPlaying = actuallyPlaying
+        if isPlaying {
+            CoverPreloadCoordinator.shared.setPlaybackBusy(true)
+            lastObservedMediaTime = nil
+            refreshNowPlayingState()
         }
     }
 
@@ -486,6 +547,7 @@ final class AudioPlayer: ObservableObject {
         // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
         finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
+        pendingResumeAfterInterruption = false
         trackingTrackID = trackID
         cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
         cacheQuality = quality
@@ -533,6 +595,7 @@ final class AudioPlayer: ObservableObject {
         finalizePlaybackTracking(reachedNaturalEnd: false)
         player.pause()
         isPlaying = false
+        pendingResumeAfterInterruption = false
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         lastObservedMediaTime = nil
         refreshNowPlayingState()
@@ -541,6 +604,7 @@ final class AudioPlayer: ObservableObject {
     func resume() {
         activateSession()
         resetPlaybackWatchdog()
+        pendingResumeAfterInterruption = false
         player.play()
         isStopped = false
         isPlaying = true
@@ -566,6 +630,7 @@ final class AudioPlayer: ObservableObject {
         resetPlaybackWatchdog()
         isPlaying = false
         isStopped = true
+        pendingResumeAfterInterruption = false
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         trackingTrackID = nil
         lastObservedMediaTime = nil
