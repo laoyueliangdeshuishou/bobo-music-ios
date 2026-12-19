@@ -36,10 +36,17 @@ private actor CoverDataPool {
     private var waiters: [Waiter] = []
     private var priorities: [String: Int] = [:]
     private var nextOrder = 0
-    private let maximumConcurrentDownloads = 4
+    /// 静止时 4 路，滑动时 8 路
+    private var isDragging = false
+    private var maximumConcurrentDownloads: Int { isDragging ? 8 : 4 }
 
     func setPriorities(_ values: [String: Int]) {
         priorities = values
+    }
+
+    /// 滑动开始时调用 setDragging(true) 提升并发；手势结束时调用 setDragging(false) 恢复。
+    func setDragging(_ dragging: Bool) {
+        isDragging = dragging
     }
 
     func data(for key: String) async -> Data? {
@@ -67,12 +74,19 @@ private actor CoverDataPool {
     }
 
     private func releaseDownloadSlot() {
+        // 滑动时把低优先级等待任务（预加载）直接丢弃，给可见封面让路
+        if isDragging {
+            let stale = waiters.filter { priorities[$0.key, default: 0] < 200 }
+            waiters.removeAll { priorities[$0.key, default: 0] < 200 }
+            for w in stale { w.continuation.resume() }
+        }
+
         guard !waiters.isEmpty else {
             activeDownloads = max(0, activeDownloads - 1)
             return
         }
         waiters.sort {
-            let left = priorities[$0.key, default: 0]
+            let left  = priorities[$0.key, default: 0]
             let right = priorities[$1.key, default: 0]
             return left == right ? $0.order < $1.order : left > right
         }
@@ -103,6 +117,7 @@ final class CoverPreloadCoordinator {
     private var preloadTask: Task<Void, Never>?
     private var playbackBusy = false
     private var generation = 0
+    private var lastPreloadCenter = -1
     private var progressHandler: (@MainActor @Sendable (Int, Int) -> Void)?
 
     func configure(
@@ -111,6 +126,7 @@ final class CoverPreloadCoordinator {
     ) {
         self.albums = albums
         self.progressHandler = onProgress
+        lastPreloadCenter = -1
         restartIfIdle()
     }
 
@@ -125,14 +141,28 @@ final class CoverPreloadCoordinator {
         }
     }
 
+    /// 滑动到新位置时调用；中心距上次预加载窗口中心超过阈值时重启预加载。
+    func updateCenter(_ center: Int) {
+        guard abs(center - lastPreloadCenter) > 10 else { return }
+        restartPreload(center: center)
+    }
+
     private func restartIfIdle() {
-        guard !playbackBusy, preloadTask == nil, !albums.isEmpty else { return }
+        guard !playbackBusy, !albums.isEmpty else { return }
+        let center = lastPreloadCenter < 0 ? 0 : lastPreloadCenter
+        restartPreload(center: center)
+    }
+
+    private func restartPreload(center: Int) {
+        guard !playbackBusy, !albums.isEmpty else { return }
         generation += 1
         let taskGeneration = generation
         let currentAlbums = albums
         let handler = progressHandler
-        preloadTask = Task(priority: .utility) {
-            await CoverCache.shared.preloadAll(currentAlbums) { completed, total in
+        lastPreloadCenter = center
+        preloadTask?.cancel()
+        preloadTask = Task(priority: .utility) { [center] in
+            await CoverCache.shared.preloadWindow(currentAlbums, center: center, radius: 50) { completed, total in
                 handler?(completed, total)
             }
             guard !Task.isCancelled, self.generation == taskGeneration else { return }
@@ -232,17 +262,26 @@ final class CoverCache {
         return image
     }
 
-    /// 低优先级预加载全部喜欢歌曲的 520px 封面，最多 2 路后台并发。
-    /// 当前可见封面使用同一个下载池，仍可优先获得其余下载槽位。
-    func preloadAll(
+    /// 低优先级预加载以 center 为中心 ±radius 范围内缺失的封面，2 路后台并发。
+    /// 窗口外的歌曲不预加载，避免排满等待队列影响可见封面。
+    func preloadWindow(
         _ albums: [NeteaseAlbum],
+        center: Int,
+        radius: Int,
         onProgress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async {
+        let lo = max(0, center - radius)
+        let hi = min(albums.count - 1, center + radius)
+        guard lo <= hi else { return }
+
+        // 窗口内按距中心近到远排列，优先加载最可能滑到的封面
+        let windowAlbums = Array(lo...hi).sorted { abs($0 - center) < abs($1 - center) }
+            .map { albums[$0] }
+
         var seen = Set<String>()
-        let allKeys = albums.map { thumbnailURL(for: $0.coverUrl) }
+        let allKeys = windowAlbums.map { thumbnailURL(for: $0.coverUrl) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
 
-        // 先检查持久化磁盘缓存，只把真正缺失的封面纳入任务与进度。
         var missingKeys: [String] = []
         for key in allKeys {
             if !(await PersistentLibraryCache.hasCoverData(for: key)) {
@@ -387,7 +426,7 @@ struct Cover: View {
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
     var transitionStage: PlaybackTransitionStage = .idle
-    /// 每次变化都表示“定位到当前播放歌曲”
+    /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -470,7 +509,7 @@ struct AlbumCarouselView: View {
         let hi = min(albums.count - 1, center + 5)
         guard lo <= hi else { return [] }
         return Array(lo...hi).sorted {
-            let leftDistance = abs($0 - center)
+            let leftDistance  = abs($0 - center)
             let rightDistance = abs($1 - center)
             if leftDistance != rightDistance { return leftDistance < rightDistance }
             return $0 < $1
@@ -621,23 +660,28 @@ struct AlbumCarouselView: View {
                     snapTask?.cancel()
                     dragStartPos = pos
                     SwipeFeedback.prepare()
+                    // 滑动开始：提升下载并发至 8 路，丢弃低优先级等待任务
+                    Task { await CoverDataPool.shared.setDragging(true) }
                 }
-                let raw       = dragStartPos - v.translation.width / ptPerUnit
-                let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
+                let raw          = dragStartPos - v.translation.width / ptPerUnit
+                let newPos       = max(0, min(CGFloat(albums.count - 1), raw))
                 let predictedRaw = dragStartPos - v.predictedEndTranslation.width / ptPerUnit
                 let predictedCenter = Int(max(0, min(CGFloat(albums.count - 1), predictedRaw)).rounded())
-                let newCenter = Int(newPos.rounded())
+                let newCenter    = Int(newPos.rounded())
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: predictedCenter, albums: albums)
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
                     center = newCenter
                     SwipeFeedback.tick()   // 每滑过一张:触感 + 音效
                     prefetch(around: center, direction: direction)
+                    CoverPreloadCoordinator.shared.updateCenter(newCenter)
                 }
                 pos = newPos
             }
             .onEnded { v in
                 isDragging = false
+                // 手势结束：恢复 4 路并发
+                Task { await CoverDataPool.shared.setDragging(false) }
                 let projected = pos - v.velocity.width / (ptPerUnit * 3.2)
                 let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
                 if snapped != center { SwipeFeedback.tick() }
@@ -688,6 +732,7 @@ struct AlbumCarouselView: View {
         pos    = CGFloat(idx)
         center = idx
         prefetch(around: idx)
+        CoverPreloadCoordinator.shared.updateCenter(idx)
     }
 
     /// 封面不再在这里启动后台预取；由可见 Cover 按距中心顺序自行加载。
