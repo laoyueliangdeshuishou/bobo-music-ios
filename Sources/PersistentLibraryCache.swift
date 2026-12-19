@@ -16,6 +16,14 @@ enum PersistentLibraryCache {
     private static let libraryName = "LibraryCache"
     private static let coverName = "Covers"
 
+    /// 封面磁盘上限：500 MB。超出时按文件修改时间 FIFO 淘汰最老的文件。
+    private static let coverDiskLimit: Int64 = 500 * 1024 * 1024
+
+    /// 轻量计数器：只在写入/淘汰时更新，避免每次写入都扫描全目录。
+    /// 进程启动后第一次写入时通过 measureCoverBytes() 惰性初始化。
+    private static var coverTotalBytes: Int64 = -1
+    private static let coverBytesLock = NSLock()
+
     private static var rootDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let url = base.appendingPathComponent(rootName, isDirectory: true)
@@ -107,6 +115,10 @@ enum PersistentLibraryCache {
                 .appendingPathComponent(String(uid), isDirectory: true)
             try? FileManager.default.removeItem(at: library)
             try? FileManager.default.removeItem(at: base.appendingPathComponent(coverName, isDirectory: true))
+            // 清空后重置计数器
+            coverBytesLock.lock()
+            coverTotalBytes = 0
+            coverBytesLock.unlock()
         }.value
     }
 
@@ -125,7 +137,77 @@ enum PersistentLibraryCache {
     static func saveCoverData(_ data: Data, for key: String) async {
         guard !data.isEmpty else { return }
         await Task.detached(priority: .utility) {
-            try? data.write(to: coverFileURL(for: key), options: .atomic)
+            let fileURL = coverFileURL(for: key)
+            // 文件已存在时不重复写入，也不更新计数器
+            guard !FileManager.default.fileExists(atPath: fileURL.path) else { return }
+            try? data.write(to: fileURL, options: .atomic)
+
+            let written = Int64(data.count)
+            coverBytesLock.lock()
+            if coverTotalBytes < 0 {
+                // 惰性初始化：首次写入时扫描一次目录获取真实大小
+                coverTotalBytes = measureCoverBytes()
+            } else {
+                coverTotalBytes += written
+            }
+            let needsEviction = coverTotalBytes > coverDiskLimit
+            coverBytesLock.unlock()
+
+            if needsEviction {
+                evictOldestCoverFiles()
+            }
         }.value
+    }
+
+    // MARK: - 私有辅助
+
+    /// 扫描封面目录，返回总字节数。仅在进程首次写入时调用一次。
+    private static func measureCoverBytes() -> Int64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: coverDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            total += Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        return total
+    }
+
+    /// 按修改时间升序淘汰最老的封面文件，直到总大小降至上限的 80% 以下。
+    private static func evictOldestCoverFiles() {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: coverDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        for case let url as URL in enumerator {
+            let res = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(res?.fileSize ?? 0)
+            let date = res?.contentModificationDate ?? .distantPast
+            entries.append((url, size, date))
+        }
+        // 按修改时间升序（最老的在前）
+        entries.sort { $0.date < $1.date }
+
+        let targetBytes = Int64(Double(coverDiskLimit) * 0.80)
+        coverBytesLock.lock()
+        var current = coverTotalBytes
+        coverBytesLock.unlock()
+
+        var freed: Int64 = 0
+        for entry in entries {
+            guard current - freed > targetBytes else { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                freed += entry.size
+            }
+        }
+        coverBytesLock.lock()
+        coverTotalBytes = max(0, coverTotalBytes - freed)
+        coverBytesLock.unlock()
     }
 }
