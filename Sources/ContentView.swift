@@ -121,9 +121,16 @@ struct ContentView: View {
     /// 播放先行，方向请求与视觉阶段并行；暂停时保持当前方向。
     private func requestPlaybackLandscape() {
         transitionTask?.cancel()
-        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) { transitionStage = .center }
+        // 已处于横屏时保留现有轮播层级，避免暂停后恢复播放时先隐藏侧边封面再重新显示。
+        if verticalSizeClass == .compact {
+            PlaybackOrientation.apply(isPlaying: true, enabled: true)
+            if transitionStage == .idle { revealLandscapeLayers() }
+            return
+        }
+        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+            transitionStage = .center
+        }
         PlaybackOrientation.apply(isPlaying: true, enabled: true)
-        if verticalSizeClass == .compact { revealLandscapeLayers() }
     }
 
     /// 仅真正停止播放或关闭设置时才恢复竖屏。
@@ -257,26 +264,26 @@ enum PlaybackTransitionStage: Int {
     case reflection = 4
 }
 
+@MainActor
 enum PlaybackOrientation {
     static func apply(isPlaying: Bool, enabled: Bool) {
         let mask: UIInterfaceOrientationMask =
             enabled && isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
 
-        DispatchQueue.main.async {
-            let scenes = UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .filter { $0.activationState == .foregroundActive }
+        // 在前台激活回调中同步提交方向请求，不再额外 Dispatch 到下一轮主队列，
+        // 尽量缩短 App 恢复后先显示旧竖屏布局的时间。
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }
 
-            for scene in scenes {
-                // 避免重复请求当前方向，减少播放状态连续变化时的布局抖动。
-                let current = scene.interfaceOrientation
-                let alreadyInRequestedOrientation =
-                    mask == .portrait ? current.isPortrait : current.isLandscape
-                guard !alreadyInRequestedOrientation else { continue }
+        for scene in scenes {
+            let current = scene.interfaceOrientation
+            let alreadyInRequestedOrientation =
+                mask == .portrait ? current.isPortrait : current.isLandscape
+            guard !alreadyInRequestedOrientation else { continue }
 
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
-                    print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
-                }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+                print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
             }
         }
     }
