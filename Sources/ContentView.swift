@@ -274,7 +274,7 @@ enum PlaybackOrientation {
         // 尽量缩短 App 恢复后先显示旧竖屏布局的时间。
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .filter { $0.activationState == .foregroundActive }
+            .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
 
         for scene in scenes {
             let current = scene.interfaceOrientation
