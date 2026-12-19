@@ -265,7 +265,8 @@ enum PlaybackTransitionStage: Int {
     case far = 3
     case reflection = 4
 }
-\nenum PlaybackOrientation {
+
+enum PlaybackOrientation {
     static func apply(isPlaying: Bool, enabled: Bool) {
         let mask: UIInterfaceOrientationMask =
             enabled && isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
