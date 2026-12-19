@@ -45,6 +45,10 @@ actor AudioFileCache {
     private var activePlaybackKey: String?
     private var clearRequested = false
 
+    // 维护一个增量计数器，避免每次下载前都扫全量文件大小。
+    // 仅在 reconcileFiles 时从磁盘精确初始化，之后随 records 变化而增减。
+    private var totalCachedBytes: Int64 = 0
+
     private init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         directory = support.appendingPathComponent("BOBOMusic/Audio", isDirectory: true)
@@ -75,6 +79,7 @@ actor AudioFileCache {
             for entry in entries { records[entry.key] = entry }
         }
 
+        var total: Int64 = 0
         for entry in Array(records.values) {
             let url = fileURL(for: entry)
             guard fileManager.fileExists(atPath: url.path) else {
@@ -87,7 +92,9 @@ actor AudioFileCache {
                 quality: entry.quality, fileName: entry.fileName,
                 fileSize: size, cachedAt: entry.cachedAt
             )
+            total += size
         }
+        totalCachedBytes = total
 
         let referencedFiles = Set(records.values.map(\.fileName))
         let files = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
@@ -111,6 +118,7 @@ actor AudioFileCache {
         guard let entry = records[key] else { return nil }
         let url = fileURL(for: entry)
         guard fileManager.fileExists(atPath: url.path) else {
+            totalCachedBytes -= entry.fileSize
             records[key] = nil
             saveIndex()
             notifyChanged()
@@ -118,6 +126,7 @@ actor AudioFileCache {
         }
         let size = actualSize(at: url)
         if size != entry.fileSize {
+            totalCachedBytes += (size - entry.fileSize)
             records[key] = AudioCacheEntry(
                 key: entry.key, songID: entry.songID, audioURL: entry.audioURL,
                 quality: entry.quality, fileName: entry.fileName,
@@ -155,10 +164,16 @@ actor AudioFileCache {
         guard records[key] == nil,
               !inFlight.contains(key),
               !pending.contains(where: { $0.key == key }) else { return }
-        pending.append(AudioCacheJob(
+        // 按优先级插入正确位置，保证 processQueue 取出时无需再排序。
+        let job = AudioCacheJob(
             key: key, songID: songID, audioURL: audioURL,
             quality: quality, priority: priority, enqueuedAt: Date()
-        ))
+        )
+        let insertIndex = pending.firstIndex {
+            $0.priority.rawValue < job.priority.rawValue ||
+            ($0.priority.rawValue == job.priority.rawValue && $0.enqueuedAt > job.enqueuedAt)
+        } ?? pending.endIndex
+        pending.insert(job, at: insertIndex)
         Task { await processQueue() }
     }
 
@@ -166,12 +181,6 @@ actor AudioFileCache {
         guard !workerRunning else { return }
         workerRunning = true
         while !pending.isEmpty {
-            pending.sort {
-                if $0.priority.rawValue != $1.priority.rawValue {
-                    return $0.priority.rawValue > $1.priority.rawValue
-                }
-                return $0.enqueuedAt < $1.enqueuedAt
-            }
             let job = pending.removeFirst()
             guard records[job.key] == nil, !clearRequested else { continue }
             inFlight.insert(job.key)
@@ -215,12 +224,14 @@ actor AudioFileCache {
             try fileManager.moveItem(at: staging, to: destination)
             stagingURL = nil
 
+            let finalSize = actualSize(at: destination)
             records[job.key] = AudioCacheEntry(
                 key: job.key, songID: job.songID,
                 audioURL: job.audioURL.absoluteString,
                 quality: job.quality, fileName: fileName,
-                fileSize: actualSize(at: destination), cachedAt: Date()
+                fileSize: finalSize, cachedAt: Date()
             )
+            totalCachedBytes += finalSize
             saveIndex()
             notifyChanged()
         } catch {
@@ -228,48 +239,54 @@ actor AudioFileCache {
         }
     }
 
-    /// 严格按实际文件大小核算；仅按缓存完成时间 FIFO 淘汰，绝不使用播放/访问时间。
+    /// 使用增量计数器 totalCachedBytes 快速判断是否需要淘汰，
+    /// 只有真正超限时才扫描全量文件；消除了每次下载都做全量磁盘 IO 的开销。
     private func evictOldestFilesIfNeeded(for incomingBytes: Int64, excluding key: String) -> Bool {
-        var measured: [(key: String, entry: AudioCacheEntry, size: Int64)] = []
+        guard totalCachedBytes + incomingBytes > Self.maximumBytes else { return true }
+
+        // 超限：先对 records 做一次精确校验（惰性，只在真正需要淘汰时执行）。
+        var verified: [(key: String, entry: AudioCacheEntry, size: Int64)] = []
+        var verifiedTotal: Int64 = 0
         for entry in Array(records.values) {
             let url = fileURL(for: entry)
             guard fileManager.fileExists(atPath: url.path) else {
                 records[entry.key] = nil
                 continue
             }
-            measured.append((entry.key, entry, actualSize(at: url)))
+            let size = actualSize(at: url)
+            verified.append((entry.key, entry, size))
+            verifiedTotal += size
         }
+        // 用精确值修正计数器
+        totalCachedBytes = verifiedTotal
 
-        var total = measured.reduce(Int64(0)) { $0 + $1.size }
-        if total + incomingBytes <= Self.maximumBytes {
+        guard verifiedTotal + incomingBytes > Self.maximumBytes else {
             saveIndex()
             return true
         }
 
-        let candidates = measured
+        let candidates = verified
             .filter { $0.key != key && $0.key != activePlaybackKey }
             .sorted {
-                if $0.entry.cachedAt != $1.entry.cachedAt {
-                    return $0.entry.cachedAt < $1.entry.cachedAt
-                }
+                if $0.entry.cachedAt != $1.entry.cachedAt { return $0.entry.cachedAt < $1.entry.cachedAt }
                 return $0.key < $1.key
             }
 
-        let required = total + incomingBytes - Self.maximumBytes
+        let required = verifiedTotal + incomingBytes - Self.maximumBytes
         let removable = candidates.reduce(Int64(0)) { $0 + $1.size }
         guard removable >= required else {
             saveIndex()
             return false
         }
 
-        for candidate in candidates where total + incomingBytes > Self.maximumBytes {
+        for candidate in candidates where totalCachedBytes + incomingBytes > Self.maximumBytes {
             try? fileManager.removeItem(at: fileURL(for: candidate.entry))
             records[candidate.key] = nil
-            total -= candidate.size
+            totalCachedBytes -= candidate.size
         }
         saveIndex()
         notifyChanged()
-        return total + incomingBytes <= Self.maximumBytes
+        return totalCachedBytes + incomingBytes <= Self.maximumBytes
     }
 
     func snapshot() -> AudioCacheSnapshot {
@@ -295,6 +312,7 @@ actor AudioFileCache {
 
     private func removeAllExceptActivePlayback() {
         for entry in Array(records.values) where entry.key != activePlaybackKey {
+            totalCachedBytes -= entry.fileSize
             try? fileManager.removeItem(at: fileURL(for: entry))
             records[entry.key] = nil
         }

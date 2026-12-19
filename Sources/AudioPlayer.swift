@@ -315,12 +315,16 @@ final class AudioPlayer: ObservableObject {
         return url
     }
 
+    /// LRU 淘汰：超过 400 条时移除最老的 25%，保留最近预热的地址。
     private func remember(id: Int, url: URL) {
         urls[id] = url
         stamps[id] = Date()
-        if urls.count > 400 {
-            urls.removeAll(keepingCapacity: true)
-            stamps.removeAll(keepingCapacity: true)
+        guard urls.count > 400 else { return }
+        let evictCount = urls.count / 4
+        let oldest = stamps.sorted { $0.value < $1.value }.prefix(evictCount).map(\.key)
+        for key in oldest {
+            urls.removeValue(forKey: key)
+            stamps.removeValue(forKey: key)
         }
     }
 
