@@ -390,6 +390,7 @@ struct AlbumCarouselView: View {
     /// 每次变化都表示“定位到当前播放歌曲”
     var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var pos:          CGFloat = 0
     @State private var center:       Int     = 0
@@ -496,8 +497,10 @@ struct AlbumCarouselView: View {
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
         let isCenterCard = af < 0.5
-        let sideCardVisible = transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
-        let reflectionVisible = transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
+        let isPortraitLayout = verticalSizeClass != .compact
+        // 竖屏始终显示完整 Coverflow；关闭自动横屏时即使过渡阶段仍停留在 center，也不能只剩中心封面。
+        let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
+        let reflectionVisible = isPortraitLayout || transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
 
         ZStack(alignment: .top) {
             // 主封面
