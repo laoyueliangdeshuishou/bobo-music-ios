@@ -454,7 +454,7 @@ struct NowPlayingBar: View {
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
-        .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.42), value: verticalSizeClass)
+        // 横竖屏尺寸重排由系统旋转事务协调，避免播放栏额外延迟动画。
     }
 
     private var progressControl: some View {
