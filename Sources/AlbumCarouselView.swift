@@ -443,8 +443,7 @@ struct AlbumCarouselView: View {
                     .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
-                // 方向变化只改变容器几何，不替换轮播树；让卡片位置与中心锚点连续插值。
-                .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.46), value: geo.size)
+                // 方向变化由 UIKit 原生旋转过渡协调；这里不叠加独立的尺寸动画，避免布局追赶和迟滞。
                 .contentShape(Rectangle())
                 .gesture(dragGesture)   // 改为 .gesture，让子视图 onTapGesture 优先
             }
