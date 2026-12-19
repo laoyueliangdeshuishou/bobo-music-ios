@@ -59,6 +59,13 @@ final class AudioPlayer: ObservableObject {
     private var didReportPlaybackStart = false
     private var didReportPlaybackFinished = false
 
+    /// 当前播放的 AVPlayerItem 是否处于失败状态。
+    /// 回到前台时若为 true，需重新调用 AppStore.play() 重拉 URL 并重建 item。
+    var currentItemFailed: Bool {
+        guard let item = player.currentItem else { return !isStopped }
+        return item.status == .failed
+    }
+
     /// 当前播放进度(秒)
     var currentSeconds: Double {
         if isSeeking { return seekTarget }
@@ -504,6 +511,15 @@ final class AudioPlayer: ObservableObject {
         return url
     }
 
+    /// 主动清除某首歌的 URL 缓存，下次 address(for:) 会强制重拉地址。
+    /// 在回到前台检测到 item 失败时调用，确保重播时拿到新鲜 URL。
+    func evictAddress(for id: Int) {
+        urls.removeValue(forKey: id)
+        stamps.removeValue(forKey: id)
+        inflight[id]?.cancel()
+        inflight.removeValue(forKey: id)
+    }
+
     /// LRU 淘汰：超过 400 条时移除最老的 25%，保留最近预热的地址。
     private func remember(id: Int, url: URL) {
         urls[id] = url
@@ -572,6 +588,11 @@ final class AudioPlayer: ObservableObject {
         isSeeking = false
         currentTime = 0
         duration = 0
+        // 切歌前清掉该 URL 对应的旧 asset 缓存，防止 URL 失效后复用已失效的 asset
+        if let idx = assetOrder.firstIndex(of: url) {
+            assetOrder.remove(at: idx)
+            assets.removeValue(forKey: url)
+        }
         let asset = assets[url] ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
