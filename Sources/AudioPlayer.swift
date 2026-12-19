@@ -21,9 +21,9 @@ final class AudioPlayer: ObservableObject {
     private var inflight: [Int: Task<URL?, Never>] = [:]
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
+    private let maximumCachedAssets = 12
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var nowPlayingKey = ""
-    private var coverCache: [String: UIImage] = [:]
     private var cacheSourceURL: URL?
     private var cacheQuality = 320000
 
@@ -208,22 +208,19 @@ final class AudioPlayer: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: 1.0
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
-        if let img = coverCache[coverUrl] {
+        if let img = CoverCache.shared.cached(coverUrl) {
             info[MPMediaItemPropertyArtwork] = Self.artwork(img)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
 
-        guard coverCache[coverUrl] == nil, let url = URL(string: coverUrl) else { return }
-        Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let img = UIImage(data: data) else { return }
-            self.coverCache[coverUrl] = img
-            if self.coverCache.count > 30 { self.coverCache = [coverUrl: img] }
-            // 歌已经切走就不再写入
-            guard self.nowPlayingKey == key else { return }
-            var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-            cur[MPMediaItemPropertyArtwork] = Self.artwork(img)
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = cur
+        // 锁屏封面复用轮播墙的持久化缓存与共享下载池，避免重启后重复下载。
+        guard CoverCache.shared.cached(coverUrl) == nil else { return }
+        Task { @MainActor in
+            guard let img = await CoverCache.shared.load(coverUrl),
+                  self.nowPlayingKey == key else { return }
+            var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            current[MPMediaItemPropertyArtwork] = Self.artwork(img)
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = current
         }
     }
 
@@ -336,15 +333,29 @@ final class AudioPlayer: ObservableObject {
     func warmAsset(for id: Int) {
         Task {
             guard let url = await address(for: id) else { return }
-            if assets[url] != nil { return }
-            let asset = AVURLAsset(url: url)
-            assets[url] = asset
-            assetOrder.append(url)
-            if assetOrder.count > 6 {
-                let old = assetOrder.removeFirst()
-                assets[old] = nil
+            if assets[url] != nil {
+                touchAsset(for: url)
+                return
             }
-            _ = try? await asset.load(.isPlayable)
+            let asset = AVURLAsset(url: url)
+            guard (try? await asset.load(.isPlayable)) == true else { return }
+            retainAsset(asset, for: url)
+        }
+    }
+
+    private func touchAsset(for url: URL) {
+        guard assets[url] != nil else { return }
+        assetOrder.removeAll { $0 == url }
+        assetOrder.append(url)
+    }
+
+    private func retainAsset(_ asset: AVURLAsset, for url: URL) {
+        assets[url] = asset
+        assetOrder.removeAll { $0 == url }
+        assetOrder.append(url)
+        while assetOrder.count > maximumCachedAssets {
+            let evicted = assetOrder.removeFirst()
+            assets[evicted] = nil
         }
     }
 
@@ -375,7 +386,14 @@ final class AudioPlayer: ObservableObject {
         isSeeking = false
         currentTime = 0
         duration = 0
-        let asset = assets[url] ?? AVURLAsset(url: url)
+        let asset: AVURLAsset
+        if let cached = assets[url] {
+            asset = cached
+            touchAsset(for: url)
+        } else {
+            asset = AVURLAsset(url: url)
+            retainAsset(asset, for: url)
+        }
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
         // 复用同一个播放器,只替换当前条目,保持音频输出不中断

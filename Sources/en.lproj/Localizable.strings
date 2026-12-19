@@ -1,0 +1,9 @@
+"play_history.waiting" = "Waiting for playback";
+"play_history.syncing_start" = "Syncing playback start…";
+"play_history.start_submitted" = "Playback start submitted; waiting for service verification";
+"play_history.start_failed" = "Playback start sync failed: %@";
+"play_history.syncing_duration" = "Submitting played duration…";
+"play_history.duration_submitted" = "Played duration submitted; waiting for service verification";
+"play_history.duration_failed" = "Played duration sync failed: %@";
+"play_history.retry_processed" = "Pending retry events processed";
+"play_history.retry_failed" = "Retry failed: %@";

@@ -14,12 +14,6 @@ final class NeteaseAPI {
 
     private let session: URLSession
 
-    // weapi 固定加密常量
-    private let nonce     = "0CoJUm6Qyw8W8jud"
-    private let secKey    = "TA3YiYCfY2dDJQgg"
-    private let aesIV     = "0102030405060708"
-    private let encSecKey = "84ca47bca10bad09a6b04c5c927ef077d9b9f1e37098aa3eac6ea70eb59df0aa28b691b7e75e4f1f9831754919ea784c8f74fbfadf2898b0be17849fd656060162857830e241aba44991601f137624094c114ea8d17bce815b0cd4e5b8e2fbaba978c6d1d14dc3d1faf852bdd28818031ccdaaa13a6018e1024e2aae98844210"
-
     private init() {
         let config = URLSessionConfiguration.default
         config.httpCookieAcceptPolicy = .always
@@ -50,7 +44,7 @@ final class NeteaseAPI {
         guard
             let textData = text.data(using: .utf8),
             let keyBytes  = key.data(using: .utf8),
-            let ivBytes   = aesIV.data(using: .utf8)
+            let ivBytes   = NeteaseWeAPIConfiguration.aesIV.data(using: .utf8)
         else { return "" }
 
         var out    = [UInt8](repeating: 0, count: textData.count + kCCBlockSizeAES128)
@@ -80,8 +74,8 @@ final class NeteaseAPI {
             let json = try? JSONSerialization.data(withJSONObject: body),
             let text = String(data: json, encoding: .utf8)
         else { return [:] }
-        let params = aesCBC(aesCBC(text, key: nonce), key: secKey)
-        return ["params": params, "encSecKey": encSecKey]
+        let params = aesCBC(aesCBC(text, key: NeteaseWeAPIConfiguration.nonce), key: NeteaseWeAPIConfiguration.secKey)
+        return ["params": params, "encSecKey": NeteaseWeAPIConfiguration.encSecKey]
     }
 
     // MARK: - HTTP
@@ -97,8 +91,9 @@ final class NeteaseAPI {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 20
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.setValue("https://music.163.com",             forHTTPHeaderField: "Referer")
+        req.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
         req.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
                      forHTTPHeaderField: "User-Agent")
 
@@ -110,14 +105,47 @@ final class NeteaseAPI {
         }.joined(separator: "&")
         req.httpBody = form.data(using: .utf8)
 
-        let (data, _) = try await session.data(for: req)
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            let raw = String((String(data: data, encoding: .utf8) ?? "(空)").prefix(120))
-            throw APIError.failed("无法解析响应: \(raw)")
+        let maximumAttempts = 3
+        for attempt in 1...maximumAttempts {
+            do {
+                try Task.checkCancellation()
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw APIError.failed("网易云接口未返回 HTTP 响应")
+                }
+                if (http.statusCode == 429 || (500...599).contains(http.statusCode)),
+                   attempt < maximumAttempts {
+                    try await Task.sleep(nanoseconds: UInt64(attempt) * 450_000_000)
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw APIError.failed("网易云接口返回 HTTP \(http.statusCode)")
+                }
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    let raw = String((String(data: data, encoding: .utf8) ?? "(空)").prefix(120))
+                    throw APIError.failed("无法解析响应: \(raw)")
+                }
+                return json
+            } catch {
+                guard attempt < maximumAttempts, Self.isRetryableTransportError(error) else {
+                    throw error
+                }
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 450_000_000)
+            }
         }
-        return json
+        throw APIError.failed("网易云请求重试后仍未成功")
     }
 
+    private static func isRetryableTransportError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+             .notConnectedToInternet, .dnsLookupFailed, .resourceUnavailable:
+            return true
+        default:
+            return false
+        }
+    }
     // MARK: - 用户信息
 
     func fetchCurrentUser() async throws -> (uid: Int, name: String) {
@@ -204,7 +232,6 @@ final class NeteaseAPI {
 
     /// 只读查询网易云听歌足迹。接口数据用于核验服务端是否实际累计，不会修改统计。
     func fetchListenStats(year: Int) async throws -> [String: String] {
-        var result: [String: String] = [:]
         let requests: [(String, String, [String: Any])] = [
             ("total", "/listen/data/total", [:]),
             ("week", "/listen/data/realtime/report", ["type": "week"]),
@@ -214,16 +241,38 @@ final class NeteaseAPI {
             ("yearFootprint", "/listen/data/year/report", [:]),
             ("yearReport", "/summary/annual", ["year": year])
         ]
-        for (key, path, body) in requests {
-            do {
-                let response = try await post(path: path, body: body)
-                let data = try JSONSerialization.data(withJSONObject: response, options: [.prettyPrinted, .sortedKeys])
-                result[key] = String(data: data, encoding: .utf8) ?? "无法显示响应"
-            } catch {
-                result[key] = "读取失败：\(error.localizedDescription)"
+
+        // 采用 3 路并发，减少串行等待，同时避免瞬间打满网易云接口。
+        return await withTaskGroup(of: (String, String).self) { group in
+            var pending = requests.makeIterator()
+            for _ in 0..<min(3, requests.count) {
+                if let request = pending.next() {
+                    group.addTask { await Self.fetchListenStat(request, using: self) }
+                }
             }
+            var result: [String: String] = [:]
+            while let item = await group.next() {
+                result[item.0] = item.1
+                if let request = pending.next() {
+                    group.addTask { await Self.fetchListenStat(request, using: self) }
+                }
+            }
+            return result
         }
-        return result
+    }
+
+    private static func fetchListenStat(
+        _ request: (String, String, [String: Any]),
+        using api: NeteaseAPI
+    ) async -> (String, String) {
+        let (key, path, body) = request
+        do {
+            let response = try await api.post(path: path, body: body)
+            let data = try JSONSerialization.data(withJSONObject: response, options: [.prettyPrinted, .sortedKeys])
+            return (key, String(data: data, encoding: .utf8) ?? "无法显示响应")
+        } catch {
+            return (key, "读取失败：\(error.localizedDescription)")
+        }
     }
 
     func fetchSongURL(id: Int) async throws -> URL? {

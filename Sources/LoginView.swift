@@ -76,7 +76,7 @@ struct LoginView: View {
                     .tint(.white)
                     .foregroundColor(.white)
                 Text(store.autoSyncPlayHistory
-                     ? store.playHistorySyncStatus
+                     ? store.playHistorySyncStatus.localizedDescription
                      : "已关闭自动同步")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.62))

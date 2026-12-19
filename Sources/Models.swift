@@ -16,6 +16,35 @@ struct NeteaseSong: Identifiable, Hashable, Codable {
     let albumCoverUrl: String
 }
 
+enum PlayHistorySyncStatus: Equatable {
+    case waiting
+    case syncingStart
+    case startSubmitted
+    case startFailed(String)
+    case syncingDuration
+    case durationSubmitted
+    case durationFailed(String)
+    case retryProcessed
+    case retryFailed(String)
+
+    var localizedDescription: String {
+        switch self {
+        case .waiting: return NSLocalizedString("play_history.waiting", comment: "")
+        case .syncingStart: return NSLocalizedString("play_history.syncing_start", comment: "")
+        case .startSubmitted: return NSLocalizedString("play_history.start_submitted", comment: "")
+        case .startFailed(let message):
+            return String(format: NSLocalizedString("play_history.start_failed", comment: ""), message)
+        case .syncingDuration: return NSLocalizedString("play_history.syncing_duration", comment: "")
+        case .durationSubmitted: return NSLocalizedString("play_history.duration_submitted", comment: "")
+        case .durationFailed(let message):
+            return String(format: NSLocalizedString("play_history.duration_failed", comment: ""), message)
+        case .retryProcessed: return NSLocalizedString("play_history.retry_processed", comment: "")
+        case .retryFailed(let message):
+            return String(format: NSLocalizedString("play_history.retry_failed", comment: ""), message)
+        }
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
@@ -33,7 +62,7 @@ final class AppStore: ObservableObject {
     @Published var autoLandscapePlayback = UserDefaults.standard.object(forKey: "bobo_auto_landscape_playback") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoLandscapePlayback, forKey: "bobo_auto_landscape_playback") }
     }
-    @Published private(set) var playHistorySyncStatus = "等待播放开始"
+    @Published private(set) var playHistorySyncStatus: PlayHistorySyncStatus = .waiting
     @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
         cachedSongCount: 0, likedSongCount: 0, cachedCoverCount: 0, totalCoverCount: 0, diskBytes: 0
     )
@@ -88,15 +117,15 @@ final class AppStore: ObservableObject {
               uid == expectedUID,
               NeteaseAPI.shared.savedUID == expectedUID,
               NeteaseAPI.shared.isLoggedIn() else { return }
-        playHistorySyncStatus = "正在同步最近播放…"
+        playHistorySyncStatus = .syncingStart
         do {
             try await NeteasePlayReporter.shared.enqueueStartAndSubmit(songID: songID, uid: expectedUID)
             if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
-                playHistorySyncStatus = "开始播放事件已提交，等待官方记录核验"
+                playHistorySyncStatus = .startSubmitted
             }
         } catch {
             if uid == expectedUID {
-                playHistorySyncStatus = "开始播放同步失败：\(error.localizedDescription)"
+                playHistorySyncStatus = .startFailed(error.localizedDescription)
             }
         }
     }
@@ -107,17 +136,17 @@ final class AppStore: ObservableObject {
               uid == expectedUID,
               NeteaseAPI.shared.savedUID == expectedUID,
               NeteaseAPI.shared.isLoggedIn() else { return }
-        playHistorySyncStatus = "正在提交实际播放时长…"
+        playHistorySyncStatus = .syncingDuration
         do {
             try await NeteasePlayReporter.shared.enqueuePlayAndSubmit(
                 songID: songID, playedSeconds: playedSeconds, uid: expectedUID
             )
             if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
-                playHistorySyncStatus = "播放时长事件已提交，等待网易云统计核验"
+                playHistorySyncStatus = .durationSubmitted
             }
         } catch {
             if uid == expectedUID {
-                playHistorySyncStatus = "播放时长同步失败：\(error.localizedDescription)"
+                playHistorySyncStatus = .durationFailed(error.localizedDescription)
             }
         }
     }
@@ -131,11 +160,11 @@ final class AppStore: ObservableObject {
             do {
                 try await NeteasePlayReporter.shared.retryPending(uid: expectedUID)
                 if self.uid == expectedUID {
-                    self.playHistorySyncStatus = "待重试任务已处理"
+                    self.playHistorySyncStatus = .retryProcessed
                 }
             } catch {
                 if self.uid == expectedUID {
-                    self.playHistorySyncStatus = "重试失败：\(error.localizedDescription)"
+                    self.playHistorySyncStatus = .retryFailed(error.localizedDescription)
                 }
             }
         }

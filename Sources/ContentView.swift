@@ -6,6 +6,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
+    @StateObject private var viewModel = ContentViewModel()
     @State private var locateTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
@@ -73,7 +74,10 @@ struct ContentView: View {
         .sheet(isPresented: $showLogin) {
             LoginView().environmentObject(store)
         }
-        .onAppear(perform: bootstrap)
+        .onAppear {
+            viewModel.bootstrap(store: store)
+            if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+        }
         .onChange(of: verticalSizeClass) { sizeClass in
             if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
                 revealLandscapeLayers()
@@ -98,24 +102,24 @@ struct ContentView: View {
         }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
-                loadLiked()
+                viewModel.loadLiked(store: store)
             }
         }
         .onChange(of: store.isLoggedIn) { loggedIn in
-            if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() }
+            if loggedIn && store.avatarUrl.isEmpty { viewModel.refreshAvatar(store: store) }
         }
         .onChange(of: scenePhase) { phase in
             // 回到前台时重新同步红心歌曲
             if phase == .active {
                 if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
                 if store.isLoggedIn {
-                    loadLiked()
+                    viewModel.loadLiked(store: store)
                     store.retryPendingPlayHistory()
                 }
             }
         }
         .onChange(of: store.currentSong?.id) { _ in
-            preloadNext()
+            viewModel.preloadNext(store: store)
         }
     }
 
@@ -171,85 +175,7 @@ struct ContentView: View {
         }
     }
 
-    private func bootstrap() {
-        store.isLoggedIn = NeteaseAPI.shared.isLoggedIn()
-        store.uid = NeteaseAPI.shared.savedUID ?? 0
-        store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
-        store.avatarUrl = NeteaseAPI.shared.savedAvatar
-        AudioPlayer.shared.onTrackEnded = { store.playNext() }
-        if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
-        if store.isLoggedIn {
-            // 先用本地缓存立刻显示,不用等网络
-            if store.uid > 0 {
-                // 本地封面由可见 Cover 直接从磁盘读取；完整缺失项预加载统一在网络同步后启动。 
-                store.restoreCache(uid: store.uid)
-            }
-            refreshAvatar()
-            loadLiked()
-            store.retryPendingPlayHistory()
-        }
-    }
 
-    private func refreshAvatar() {
-        Task { @MainActor in
-            let url = await NeteaseAPI.shared.fetchAvatarURL()
-            if !url.isEmpty { store.avatarUrl = url }
-        }
-    }
-
-    private func loadLiked() {
-        guard let uid = NeteaseAPI.shared.savedUID else { return }
-        guard !store.isLoading else { return }
-        store.uid = uid
-        store.isLoading = true
-        store.errorText = ""
-        Task { @MainActor in
-            defer { store.isLoading = false }
-            do {
-                let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
-                guard store.uid == uid, store.isLoggedIn else { return }
-                store.saveCache(uid: uid, songs: songs)
-                store.recordLibrarySync(uid: uid)
-                // 没有变化时不替换,避免转盘无谓刷新
-                if store.songs.map(\.id) != songs.map(\.id) {
-                    store.apply(songs: songs)
-                }
-                startCoverPreload(store.albums)
-                await store.refreshLibraryCacheStatus()
-            } catch {
-                // 已有缓存内容时,后台刷新失败不打扰用户
-                if store.albums.isEmpty {
-                    store.errorText = "加载失败:\(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    /// 后台预加载全部喜欢歌曲的封面；磁盘中已存在的图片会自动跳过。
-    private func startCoverPreload(_ albums: [NeteaseAlbum]) {
-        guard !albums.isEmpty else { return }
-        CoverPreloadCoordinator.shared.configure(albums: albums) { completed, total in
-            store.updateCoverPreloadProgress(completed: completed, total: total)
-            if completed >= total {
-                Task { await store.refreshLibraryCacheStatus() }
-            }
-        }
-    }
-
-    /// 预加载后续 3 首的播放地址,并预热下一首的音频资源与封面
-    private func preloadNext() {
-        guard let cur = store.currentSong else { return }
-        var upcoming: [NeteaseSong] = []
-        var last = cur
-        for _ in 0..<3 {
-            guard let n = store.nextSongAfter(last) else { break }
-            upcoming.append(n)
-            last = n
-        }
-        guard let first = upcoming.first else { return }
-        AudioPlayer.shared.warmAddress(upcoming.map(\.id))
-        AudioPlayer.shared.warmAsset(for: first.id)
-    }
 }
 
 /// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。

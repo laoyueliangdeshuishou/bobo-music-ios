@@ -1,0 +1,9 @@
+"play_history.waiting" = "等待播放开始";
+"play_history.syncing_start" = "正在同步最近播放…";
+"play_history.start_submitted" = "开始播放事件已提交，等待官方记录核验";
+"play_history.start_failed" = "开始播放同步失败：%@";
+"play_history.syncing_duration" = "正在提交实际播放时长…";
+"play_history.duration_submitted" = "播放时长事件已提交，等待网易云统计核验";
+"play_history.duration_failed" = "播放时长同步失败：%@";
+"play_history.retry_processed" = "待重试任务已处理";
+"play_history.retry_failed" = "重试失败：%@";

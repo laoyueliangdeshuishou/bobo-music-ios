@@ -223,7 +223,17 @@ final class CoverCache {
 
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
-        guard let data = await CoverDataPool.shared.data(for: key) else { return nil }
+        let previewKey = thumbnailURL(for: key)
+        let data: Data
+        if let diskData = await PersistentLibraryCache.coverData(for: key) {
+            data = diskData
+        } else if let previewData = await PersistentLibraryCache.coverData(for: previewKey) {
+            data = previewData
+        } else {
+            guard let downloaded = await CoverDataPool.shared.data(for: key) else { return nil }
+            data = downloaded
+            await PersistentLibraryCache.saveCoverData(downloaded, for: key)
+        }
         let image = await Self.decode(data: data, maxPixelSize: 0)
         if let image {
             fullStore.setObject(image, forKey: key as NSString,
