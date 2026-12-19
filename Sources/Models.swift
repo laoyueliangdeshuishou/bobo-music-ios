@@ -44,32 +44,23 @@ final class AppStore: ObservableObject {
     private var audioCacheObserver: NSObjectProtocol?
 
     init() {
-        // 锁屏/控制中心的“下一首”“上一首”
+        // 锁屏/控制中心的"下一首""上一首"
         AudioPlayer.shared.onNextCommand = { [weak self] in
             self?.playNext()
         }
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
         }
+        // 播放上报：回调内只做最轻量的前置检查，详细校验交由 submitPlayHistory 内部处理。
         AudioPlayer.shared.onPlaybackStarted = { [weak self] songID in
-            guard let self,
-                  self.autoSyncPlayHistory,
-                  self.isLoggedIn,
-                  self.uid > 0,
-                  NeteaseAPI.shared.savedUID == self.uid,
-                  NeteaseAPI.shared.isLoggedIn() else { return }
+            guard let self, self.autoSyncPlayHistory, self.isLoggedIn, self.uid > 0 else { return }
             let expectedUID = self.uid
             Task { @MainActor in
                 await self.submitPlayHistory(songID: songID, expectedUID: expectedUID)
             }
         }
         AudioPlayer.shared.onPlaybackFinished = { [weak self] songID, playedSeconds in
-            guard let self,
-                  self.autoSyncPlayHistory,
-                  self.isLoggedIn,
-                  self.uid > 0,
-                  NeteaseAPI.shared.savedUID == self.uid,
-                  NeteaseAPI.shared.isLoggedIn() else { return }
+            guard let self, self.autoSyncPlayHistory, self.isLoggedIn, self.uid > 0 else { return }
             let expectedUID = self.uid
             Task { @MainActor in
                 await self.submitPlayCompletion(songID: songID, playedSeconds: playedSeconds, expectedUID: expectedUID)
@@ -223,17 +214,14 @@ final class AppStore: ObservableObject {
                 return
             }
             guard currentSong?.id == song.id else { return }
-            let quality = 320000
+            // cachedFileURL 仅查询本地缓存路径，setActivePlayback 由 AudioPlayer.play 内部统一调用，此处不重复。
             let cachedURL = await AudioFileCache.shared.cachedFileURL(
-                songID: song.id, audioURL: url, quality: quality
+                songID: song.id, audioURL: url, quality: 320000
             )
             guard currentSong?.id == song.id else { return }
-            await AudioFileCache.shared.setActivePlayback(
-                songID: song.id, audioURL: url, quality: quality
-            )
             AudioPlayer.shared.play(
                 url: cachedURL ?? url, trackID: song.id,
-                cacheSourceURL: url, quality: quality
+                cacheSourceURL: url, quality: 320000
             )
         }
     }
