@@ -134,26 +134,14 @@ struct ContentView: View {
         PlaybackOrientation.apply(isPlaying: true, enabled: true)
     }
 
-    /// 仅真正停止播放或关闭设置时才恢复竖屏。
+    /// 关闭自动横屏时先立即恢复完整轮播层级，再请求系统回到竖屏。
+    /// 不再经过 far / near / center 收拢阶段，避免侧边封面在竖屏中持续隐藏。
     private func returnToPortrait() {
         transitionTask?.cancel()
-        guard verticalSizeClass == .compact else {
-            withAnimation(.easeInOut(duration: 0.24)) { transitionStage = .idle }
-            PlaybackOrientation.apply(isPlaying: false, enabled: false)
-            return
+        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+            transitionStage = .idle
         }
-        transitionTask = Task { @MainActor in
-            withAnimation(.easeInOut(duration: 0.18)) { transitionStage = .far }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.20)) { transitionStage = .near }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.28)) { transitionStage = .center }
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled else { return }
-            PlaybackOrientation.apply(isPlaying: false, enabled: false)
-        }
+        PlaybackOrientation.apply(isPlaying: false, enabled: false)
     }
 
     /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
