@@ -40,7 +40,8 @@ final class NeteasePlayReporter {
     }()
     private let legacyDefaultsKey = "netease_pending_play_history_events"
 
-    private let eapiKey = "e82ckenh8dichen8"
+    // eapi 加密密钥统一由 NeteaseAPIKeys 管理
+    private let eapiKey = NeteaseAPIKeys.eapiKey
     private let endpoint = URL(string: "https://clientlog.music.163.com/eapi/feedback/weblog")!
     private let pathMonitor = NWPathMonitor()
     private var isWiFi = false
@@ -121,10 +122,11 @@ final class NeteasePlayReporter {
         let sourceID = ""
         let logsJSON: String
         if event.action == "startplay" {
-            logsJSON = "[{\"action\":\"startplay\",\"json\":{\"id\":\(event.songID),\"type\":\"song\",\"mainsite\":\"1\",\"mainsiteWeb\":\"1\",\"content\":\"id=\(sourceID)\"}}]"
+            logsJSON = "[{\"action\":\"startplay\",\"json\":{\"id\":\(event.songID),\"type\":\"song\",\"mainsite\":\"1\",\"mainsiteWeb\":\"1\",\"content\":\"id=\(sourceID)\"}}"
         } else {
-            logsJSON = "[{\"action\":\"play\",\"json\":{\"download\":0,\"end\":\"playend\",\"id\":\(event.songID),\"sourceId\":\"\(sourceID)\",\"time\":\(event.playedSeconds),\"type\":\"song\",\"wifi\":\(isWiFi ? 0 : 1),\"source\":\"list\",\"mainsite\":\"1\",\"mainsiteWeb\":\"1\",\"content\":\"id=\(sourceID)\"}}]"
+            logsJSON = "[{\"action\":\"play\",\"json\":{\"download\":0,\"end\":\"playend\",\"id\":\(event.songID),\"sourceId\":\"\(sourceID)\",\"time\":\(event.playedSeconds),\"type\":\"song\",\"wifi\":\(isWiFi ? 0 : 1),\"source\":\"list\",\"mainsite\":\"1\",\"mainsiteWeb\":\"1\",\"content\":\"id=\(sourceID)\"}}"
         }
+        let logsJSONFull = logsJSON + "]"
 
         var header: [String: String] = [
             "osver": "15.5", "deviceId": deviceID(), "os": "osx",
@@ -137,7 +139,7 @@ final class NeteasePlayReporter {
         if let value = cookieValue("MUSIC_U"), !value.isEmpty { header["MUSIC_U"] = value }
         if let value = cookieValue("MUSIC_A"), !value.isEmpty { header["MUSIC_A"] = value }
 
-        let payload: [String: Any] = ["logs": logsJSON, "e_r": false, "header": header]
+        let payload: [String: Any] = ["logs": logsJSONFull, "e_r": false, "header": header]
         guard JSONSerialization.isValidJSONObject(payload),
               let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {

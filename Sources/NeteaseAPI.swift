@@ -14,11 +14,11 @@ final class NeteaseAPI {
 
     private let session: URLSession
 
-    // weapi 固定加密常量
-    private let nonce     = "0CoJUm6Qyw8W8jud"
-    private let secKey    = "TA3YiYCfY2dDJQgg"
-    private let aesIV     = "0102030405060708"
-    private let encSecKey = "84ca47bca10bad09a6b04c5c927ef077d9b9f1e37098aa3eac6ea70eb59df0aa28b691b7e75e4f1f9831754919ea784c8f74fbfadf2898b0be17849fd656060162857830e241aba44991601f137624094c114ea8d17bce815b0cd4e5b8e2fbaba978c6d1d14dc3d1faf852bdd28818031ccdaaa13a6018e1024e2aae98844210"
+    // weapi 加密常量统一由 NeteaseAPIKeys 管理
+    private let nonce     = NeteaseAPIKeys.nonce
+    private let secKey    = NeteaseAPIKeys.secKey
+    private let aesIV     = NeteaseAPIKeys.aesIV
+    private let encSecKey = NeteaseAPIKeys.encSecKey
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -182,7 +182,7 @@ final class NeteaseAPI {
             if let s = parseSong(t) { byId[s.id] = s }
         }
 
-        // tracks 最多返回 1000 首,超出的部分用 trackIds 分批补全
+        // tracks 最多返回 1000 首，超出的部分用 trackIds 分批补全
         let missing = trackIds.filter { byId[$0] == nil }
         var start = 0
         while start < missing.count {
@@ -195,7 +195,7 @@ final class NeteaseAPI {
             }
         }
 
-        // 按 trackIds 的顺序(新收藏在前)输出;没有 trackIds 时退回 tracks 顺序
+        // 按 trackIds 的顺序（新收藏在前）输出；没有 trackIds 时退回 tracks 顺序
         if trackIds.isEmpty {
             return tracks.compactMap(parseSong)
         }
