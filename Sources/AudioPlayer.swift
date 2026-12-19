@@ -363,9 +363,12 @@ final class AudioPlayer: ObservableObject {
                 self.durationTimeoutTask?.cancel()
                 self.durationTimeoutTask = nil
             } catch {
-                // 时长读取失败不应阻塞播放；切歌时会取消旧任务。
-                self?.durationTimeoutTask?.cancel()
-                self?.durationTimeoutTask = nil
+                // 只清理仍属于当前播放项的超时任务，避免旧任务影响新歌曲。
+                guard !Task.isCancelled,
+                      let self, let item,
+                      self.player.currentItem === item else { return }
+                self.durationTimeoutTask?.cancel()
+                self.durationTimeoutTask = nil
             }
         }
         durationTimeoutTask = Task { [weak self] in
