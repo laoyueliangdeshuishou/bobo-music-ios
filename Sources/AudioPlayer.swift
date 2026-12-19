@@ -8,6 +8,7 @@ final class AudioPlayer: ObservableObject {
     static let shared = AudioPlayer()
 
     @Published private(set) var isPlaying = false
+    @Published private(set) var isStopped = true
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
 
@@ -382,6 +383,7 @@ final class AudioPlayer: ObservableObject {
         attachEndObserver(to: item)
         player.volume = 1.0
         player.play()
+        isStopped = false
         isPlaying = true
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         refreshNowPlayingState()
@@ -402,6 +404,7 @@ final class AudioPlayer: ObservableObject {
     func resume() {
         activateSession()
         player.play()
+        isStopped = false
         isPlaying = true
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         lastObservedMediaTime = nil
@@ -418,6 +421,7 @@ final class AudioPlayer: ObservableObject {
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
         isPlaying = false
+        isStopped = true
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         trackingTrackID = nil
         lastObservedMediaTime = nil

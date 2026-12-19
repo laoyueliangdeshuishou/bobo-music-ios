@@ -1,10 +1,15 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
     @State private var locateTick = 0
+    @State private var transitionStage: PlaybackTransitionStage = .idle
+    @State private var transitionTask: Task<Void, Never>?
+    @ObservedObject private var player = AudioPlayer.shared
 
     var body: some View {
         ZStack {
@@ -24,35 +29,12 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, locateTick: locateTick)
+                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick)
                     .id(store.uid)
                     .ignoresSafeArea()
             }
 
             VStack(spacing: 0) {
-                HStack {
-                    Button { showLogin = true } label: {
-                        ZStack {
-                            Circle()
-                                .fill(.white.opacity(0.12))
-                                .frame(width: 40, height: 40)
-                            if store.isLoggedIn && !store.avatarUrl.isEmpty {
-                                Cover(key: store.avatarUrl)
-                                    .frame(width: 40, height: 40)
-                                    .clipShape(Circle())
-                            } else {
-                                Image(systemName: store.isLoggedIn
-                                      ? "person.crop.circle.fill" : "info.circle")
-                                    .font(.system(size: 22))
-                                    .foregroundColor(.white)
-                            }
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-
                 Spacer()
 
                 if let song = store.currentSong {
@@ -62,10 +44,58 @@ struct ContentView: View {
                 }
             }
         }
+        // 账号入口独立悬浮在主界面上层，不参与轮播过渡阶段的显隐与布局计算。
+        .overlay(alignment: .topLeading) {
+            Button { showLogin = true } label: {
+                ZStack {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                        .frame(width: 42, height: 42)
+                    if store.isLoggedIn && !store.avatarUrl.isEmpty {
+                        Cover(key: store.avatarUrl)
+                            .frame(width: 42, height: 42)
+                            .clipShape(Circle())
+                    } else {
+                        Image(systemName: store.isLoggedIn
+                              ? "person.crop.circle.fill" : "info.circle")
+                            .font(.system(size: 22))
+                            .foregroundColor(.white)
+                    }
+                }
+                .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 20)
+            .padding(.top, 12)
+            .zIndex(10)
+        }
         .sheet(isPresented: $showLogin) {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
+        .onChange(of: verticalSizeClass) { sizeClass in
+            if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
+                revealLandscapeLayers()
+            } else if sizeClass != .compact && (!player.isPlaying || !store.autoLandscapePlayback) {
+                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+                    transitionStage = .idle
+                }
+            }
+        }
+        .onChange(of: player.isPlaying) { isPlaying in
+            if isPlaying && store.autoLandscapePlayback { requestPlaybackLandscape() }
+        }
+        .onChange(of: player.isStopped) { stopped in
+            if stopped && store.autoLandscapePlayback { returnToPortrait() }
+        }
+        .onChange(of: store.autoLandscapePlayback) { enabled in
+            if enabled {
+                if player.isPlaying { requestPlaybackLandscape() }
+            } else {
+                releaseToSystemOrientation()
+            }
+        }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
                 loadLiked()
@@ -76,13 +106,68 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             // 回到前台时重新同步红心歌曲
-            if phase == .active && store.isLoggedIn {
-                loadLiked()
-                store.retryPendingPlayHistory()
+            if phase == .active {
+                if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+                if store.isLoggedIn {
+                    loadLiked()
+                    store.retryPendingPlayHistory()
+                }
             }
         }
         .onChange(of: store.currentSong?.id) { _ in
             preloadNext()
+        }
+    }
+
+    /// 播放先行，方向请求与视觉阶段并行；暂停时保持当前方向。
+    private func requestPlaybackLandscape() {
+        transitionTask?.cancel()
+        // 已处于横屏时保留现有轮播层级，避免暂停后恢复播放时先隐藏侧边封面再重新显示。
+        if verticalSizeClass == .compact {
+            PlaybackOrientation.apply(isPlaying: true, enabled: true)
+            if transitionStage == .idle { revealLandscapeLayers() }
+            return
+        }
+        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
+            transitionStage = .center
+        }
+        PlaybackOrientation.apply(isPlaying: true, enabled: true)
+    }
+
+    /// 自动横屏开启后停止播放，按功能约定恢复竖屏。
+    private func returnToPortrait() {
+        transitionTask?.cancel()
+        withAnimation(.easeOut(duration: 0.22)) {
+            transitionStage = .idle
+        }
+        PlaybackOrientation.apply(isPlaying: false, enabled: true)
+    }
+
+    /// 关闭自动横屏后释放方向锁定，让 iOS 根据设备姿态自行决定方向。
+    private func releaseToSystemOrientation() {
+        transitionTask?.cancel()
+        withAnimation(.easeOut(duration: 0.22)) {
+            transitionStage = .idle
+        }
+        PlaybackOrientation.apply(isPlaying: player.isPlaying, enabled: false)
+    }
+
+    /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
+    /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
+    private func revealLandscapeLayers() {
+        transitionTask?.cancel()
+        transitionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.34)) {
+                transitionStage = .near
+            }
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.38)) { transitionStage = .far }
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.46)) { transitionStage = .reflection }
         }
     }
 
@@ -92,6 +177,7 @@ struct ContentView: View {
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext() }
+        if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
@@ -163,6 +249,51 @@ struct ContentView: View {
         guard let first = upcoming.first else { return }
         AudioPlayer.shared.warmAddress(upcoming.map(\.id))
         AudioPlayer.shared.warmAsset(for: first.id)
+    }
+}
+
+/// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。
+enum PlaybackTransitionStage: Int {
+    case idle = 0
+    case center = 1
+    case near = 2
+    case far = 3
+    case reflection = 4
+}
+
+@MainActor
+enum PlaybackOrientation {
+    static func apply(isPlaying: Bool, enabled: Bool) {
+        // 关闭自动横屏时允许所有常规方向，不再强制竖屏；由系统传感器决定当前方向。
+        let mask: UIInterfaceOrientationMask
+        if !enabled {
+            mask = .allButUpsideDown
+        } else {
+            mask = isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
+        }
+
+        // 在前台激活回调中同步提交方向请求，不再额外 Dispatch 到下一轮主队列，
+        // 尽量缩短 App 恢复后先显示旧竖屏布局的时间。
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+
+        for scene in scenes {
+            let current = scene.interfaceOrientation
+            let alreadyInRequestedOrientation: Bool
+            if mask == .portrait {
+                alreadyInRequestedOrientation = current.isPortrait
+            } else if mask == .allButUpsideDown {
+                alreadyInRequestedOrientation = false
+            } else {
+                alreadyInRequestedOrientation = current.isLandscape
+            }
+            guard !alreadyInRequestedOrientation else { continue }
+
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+                print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
+            }
+        }
     }
 }
 
@@ -323,6 +454,7 @@ struct NowPlayingBar: View {
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .frame(maxWidth: .infinity, alignment: .center)
+        // 横竖屏尺寸重排由系统旋转事务协调，避免播放栏额外延迟动画。
     }
 
     private var progressControl: some View {

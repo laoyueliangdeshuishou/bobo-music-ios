@@ -386,9 +386,11 @@ struct Cover: View {
 
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
+    var transitionStage: PlaybackTransitionStage = .idle
     /// 每次变化都表示“定位到当前播放歌曲”
     var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var pos:          CGFloat = 0
     @State private var center:       Int     = 0
@@ -441,6 +443,7 @@ struct AlbumCarouselView: View {
                     .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
+                // 方向变化由 UIKit 原生旋转过渡协调；这里不叠加独立的尺寸动画，避免布局追赶和迟滞。
                 .contentShape(Rectangle())
                 .gesture(dragGesture)   // 改为 .gesture，让子视图 onTapGesture 优先
             }
@@ -492,6 +495,11 @@ struct AlbumCarouselView: View {
         let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
+        let isCenterCard = af < 0.5
+        let isPortraitLayout = verticalSizeClass != .compact
+        // 竖屏始终显示完整 Coverflow；关闭自动横屏时即使过渡阶段仍停留在 center，也不能只剩中心封面。
+        let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
+        let reflectionVisible = isPortraitLayout || transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
 
         ZStack(alignment: .top) {
             // 主封面
@@ -555,7 +563,7 @@ struct AlbumCarouselView: View {
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
                 .blur(radius: 0.10 + af * 0.18)
-                .opacity(max(0.30, 0.50 - Double(af) * 0.10))
+                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0))
                 .mask {
                     LinearGradient(
                         stops: [
@@ -583,6 +591,8 @@ struct AlbumCarouselView: View {
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
+        .opacity(isCenterCard || sideCardVisible ? 1 : 0)
+        .animation(.easeOut(duration: af < 1.5 ? 0.34 : 0.40).delay(af < 1.5 ? 0 : 0.06), value: transitionStage)
         .zIndex(Double(100) - af * 10)
     }
 
