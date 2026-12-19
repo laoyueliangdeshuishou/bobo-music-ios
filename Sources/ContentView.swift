@@ -29,7 +29,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, locateTick: locateTick, transitionStage: transitionStage)
+                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick)
                     .id(store.uid)
                     .ignoresSafeArea()
             }
