@@ -155,6 +155,11 @@ final class AudioPlayer: ObservableObject {
         guard handlingFailureItem != identifier else { return }
         handlingFailureItem = identifier
 
+        // 播放失败时清除当前歌曲的 URL 缓存，避免自动重试继续使用过期地址。
+        if let trackID = trackingTrackID {
+            evictAddress(for: trackID)
+        }
+
         beginTransition()
         finalizePlaybackTracking(reachedNaturalEnd: false)
         player.pause()
@@ -493,10 +498,12 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
-    // MARK: - 播放地址缓存（同一首歌一小时内直接命中，不再等网络）
+    // MARK: - 播放地址缓存
+    // 网易云动态签名 URL 有效期约 20 分钟，缓存时长与之对齐，避免使用过期地址。
+    private let urlCacheTTL: TimeInterval = 20 * 60
 
     func address(for id: Int) async -> URL? {
-        if let hit = urls[id], Date().timeIntervalSince(stamps[id] ?? .distantPast) < 3600 {
+        if let hit = urls[id], Date().timeIntervalSince(stamps[id] ?? .distantPast) < urlCacheTTL {
             return hit
         }
         if let job = inflight[id] { return await job.value }
