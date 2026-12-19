@@ -19,6 +19,7 @@ final class AudioPlayer: ObservableObject {
     private var interruptionToken: NSObjectProtocol?
     private var timeToken: Any?
     private var durationTask: Task<Void, Never>?
+    private var durationTimeoutTask: Task<Void, Never>?
     private var watchdogLastMediaTime: Double?
     private var watchdogLastProgressAt = Date()
     private var watchdogRetryCount = 0
@@ -345,6 +346,7 @@ final class AudioPlayer: ObservableObject {
     /// 读取总时长并写入锁屏与播放栏
     private func publishDuration(asset: AVAsset, item: AVPlayerItem) {
         durationTask?.cancel()
+        durationTimeoutTask?.cancel()
         durationTask = Task { [weak self, weak item] in
             do {
                 let loadedDuration = try await asset.load(.duration)
@@ -358,9 +360,20 @@ final class AudioPlayer: ObservableObject {
                 info[MPMediaItemPropertyPlaybackDuration] = seconds
                 info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                self.durationTimeoutTask?.cancel()
+                self.durationTimeoutTask = nil
             } catch {
                 // 时长读取失败不应阻塞播放；切歌时会取消旧任务。
+                self?.durationTimeoutTask?.cancel()
+                self?.durationTimeoutTask = nil
             }
+        }
+        durationTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.durationTask?.cancel()
+            self.durationTask = nil
+            self.durationTimeoutTask = nil
         }
     }
 
@@ -481,6 +494,7 @@ final class AudioPlayer: ObservableObject {
         lastObservedMediaTime = nil
         resetPlaybackWatchdog()
         durationTask?.cancel()
+        durationTimeoutTask?.cancel()
         didReportPlaybackStart = false
         didReportPlaybackFinished = false
         trackedPlaybackSeconds = 0
@@ -540,6 +554,8 @@ final class AudioPlayer: ObservableObject {
         clearPlaybackItemObservers()
         durationTask?.cancel()
         durationTask = nil
+        durationTimeoutTask?.cancel()
+        durationTimeoutTask = nil
         resetPlaybackWatchdog()
         isPlaying = false
         isStopped = true
