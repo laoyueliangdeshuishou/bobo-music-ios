@@ -14,8 +14,18 @@ final class AudioPlayer: ObservableObject {
 
     private let player = AVPlayer()
     private var endToken: NSObjectProtocol?
+    private var itemFailureToken: NSObjectProtocol?
+    private var itemStatusObservation: NSKeyValueObservation?
     private var interruptionToken: NSObjectProtocol?
     private var timeToken: Any?
+    private var durationTask: Task<Void, Never>?
+    private var durationTimeoutTask: Task<Void, Never>?
+    private var watchdogLastMediaTime: Double?
+    private var watchdogLastProgressAt = Date()
+    private var watchdogRetryCount = 0
+    private var handlingFailureItem: ObjectIdentifier?
+    private let playbackStallTimeout: TimeInterval = 6
+    private let bufferingStallTimeout: TimeInterval = 18
     private var urls: [Int: URL] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<URL?, Never>] = [:]
@@ -76,7 +86,101 @@ final class AudioPlayer: ObservableObject {
                     if s.isFinite { self.currentTime = max(0, s) }
                 }
                 self.updatePlaybackTracking(time.seconds)
+                self.checkPlaybackProgress(time.seconds)
             }
+        }
+    }
+
+    /// 只在播放意图仍然有效时检测卡顿；缓冲状态给予更长等待时间。
+    private func checkPlaybackProgress(_ mediaTime: Double) {
+        guard isPlaying, !isStopped, !isSeeking,
+              let item = player.currentItem,
+              item.status != .failed,
+              mediaTime.isFinite else {
+            watchdogLastMediaTime = nil
+            watchdogLastProgressAt = Date()
+            return
+        }
+
+        let now = Date()
+        if let previous = watchdogLastMediaTime {
+            if mediaTime - previous > 0.05 {
+                watchdogLastProgressAt = now
+                watchdogRetryCount = 0
+            }
+        }
+        watchdogLastMediaTime = mediaTime
+
+        let isWaitingForMedia = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || item.status == .unknown
+        let timeout = isWaitingForMedia ? bufferingStallTimeout : playbackStallTimeout
+        guard now.timeIntervalSince(watchdogLastProgressAt) >= timeout else { return }
+
+        if watchdogRetryCount == 0 {
+            watchdogRetryCount = 1
+            watchdogLastProgressAt = now
+            activateSession()
+            player.play()
+        } else {
+            advanceAfterPlaybackFailure(item)
+        }
+    }
+
+    private func resetPlaybackWatchdog() {
+        watchdogLastMediaTime = nil
+        watchdogLastProgressAt = Date()
+        watchdogRetryCount = 0
+        handlingFailureItem = nil
+    }
+
+    /// 失败通知、KVO 与看门狗可能同时到达，按当前 item 做幂等保护。
+    private func advanceAfterPlaybackFailure(_ item: AVPlayerItem) {
+        guard player.currentItem === item, isPlaying else { return }
+        let identifier = ObjectIdentifier(item)
+        guard handlingFailureItem != identifier else { return }
+        handlingFailureItem = identifier
+
+        beginTransition()
+        finalizePlaybackTracking(reachedNaturalEnd: false)
+        player.pause()
+        isPlaying = false
+        CoverPreloadCoordinator.shared.setPlaybackBusy(false)
+        lastObservedMediaTime = nil
+        refreshNowPlayingState()
+        onTrackEnded?()
+    }
+
+    private func observePlaybackFailure(of item: AVPlayerItem) {
+        clearPlaybackItemObservers()
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] observed, _ in
+            guard let item else { return }
+            let status = observed.status
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                if status == .failed {
+                    self.advanceAfterPlaybackFailure(item)
+                }
+            }
+        }
+        itemFailureToken = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+            object: item,
+            queue: .main
+        ) { [weak self, weak item] _ in
+            guard let item else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.advanceAfterPlaybackFailure(item)
+            }
+        }
+    }
+
+    private func clearPlaybackItemObservers() {
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        if let token = itemFailureToken {
+            NotificationCenter.default.removeObserver(token)
+            itemFailureToken = nil
         }
     }
 
@@ -241,15 +345,38 @@ final class AudioPlayer: ObservableObject {
 
     /// 读取总时长并写入锁屏与播放栏
     private func publishDuration(asset: AVAsset, item: AVPlayerItem) {
-        Task {
-            guard let d = try? await asset.load(.duration) else { return }
-            let s = d.seconds
-            guard s.isFinite, s > 0, self.player.currentItem === item else { return }
-            self.duration = s
-            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-            info[MPMediaItemPropertyPlaybackDuration] = s
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        durationTask?.cancel()
+        durationTimeoutTask?.cancel()
+        durationTask = Task { [weak self, weak item] in
+            do {
+                let loadedDuration = try await asset.load(.duration)
+                guard !Task.isCancelled,
+                      let self, let item,
+                      self.player.currentItem === item else { return }
+                let seconds = loadedDuration.seconds
+                guard seconds.isFinite, seconds > 0 else { return }
+                self.duration = seconds
+                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                info[MPMediaItemPropertyPlaybackDuration] = seconds
+                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                self.durationTimeoutTask?.cancel()
+                self.durationTimeoutTask = nil
+            } catch {
+                // 只清理仍属于当前播放项的超时任务，避免旧任务影响新歌曲。
+                guard !Task.isCancelled,
+                      let self, let item,
+                      self.player.currentItem === item else { return }
+                self.durationTimeoutTask?.cancel()
+                self.durationTimeoutTask = nil
+            }
+        }
+        durationTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.durationTask?.cancel()
+            self.durationTask = nil
+            self.durationTimeoutTask = nil
         }
     }
 
@@ -287,6 +414,7 @@ final class AudioPlayer: ObservableObject {
                     self.refreshNowPlayingState()
                 } else if shouldResume, self.player.currentItem != nil {
                     self.activateSession()
+                    self.resetPlaybackWatchdog()
                     self.player.play()
                     self.isPlaying = true
                     CoverPreloadCoordinator.shared.setPlaybackBusy(true)
@@ -371,6 +499,9 @@ final class AudioPlayer: ObservableObject {
             Task { await AudioFileCache.shared.clearActivePlayback() }
         }
         lastObservedMediaTime = nil
+        resetPlaybackWatchdog()
+        durationTask?.cancel()
+        durationTimeoutTask?.cancel()
         didReportPlaybackStart = false
         didReportPlaybackFinished = false
         trackedPlaybackSeconds = 0
@@ -382,8 +513,10 @@ final class AudioPlayer: ObservableObject {
         let asset = assets[url] ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
+        clearPlaybackItemObservers()
         // 复用同一个播放器,只替换当前条目,保持音频输出不中断
         player.replaceCurrentItem(with: item)
+        observePlaybackFailure(of: item)
         attachEndObserver(to: item)
         player.volume = 1.0
         player.play()
@@ -407,6 +540,7 @@ final class AudioPlayer: ObservableObject {
 
     func resume() {
         activateSession()
+        resetPlaybackWatchdog()
         player.play()
         isStopped = false
         isPlaying = true
@@ -424,6 +558,12 @@ final class AudioPlayer: ObservableObject {
         player.pause()
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
+        clearPlaybackItemObservers()
+        durationTask?.cancel()
+        durationTask = nil
+        durationTimeoutTask?.cancel()
+        durationTimeoutTask = nil
+        resetPlaybackWatchdog()
         isPlaying = false
         isStopped = true
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
