@@ -28,6 +28,7 @@ private actor CoverDataPool {
     private struct Waiter {
         let key: String
         let order: Int
+        let priority: Int
         let continuation: CheckedContinuation<Void, Never>
     }
 
@@ -36,12 +37,31 @@ private actor CoverDataPool {
     private var waiters: [Waiter] = []
     private var priorities: [String: Int] = [:]
     private var nextOrder = 0
-    private let maximumConcurrentDownloads = 4
+
+    /// 普通状态 4 路，滑动时 8 路
+    private var maximumConcurrentDownloads = 4
+
+    /// 滑动时提升并发上限，同时清除低优先级等待（后台预加载任务），
+    /// 让已占用槽位尽快释放给屏幕上的封面。
+    func setDragging(_ dragging: Bool) {
+        let newMax = dragging ? 8 : 4
+        guard newMax != maximumConcurrentDownloads else { return }
+        maximumConcurrentDownloads = newMax
+        if dragging {
+            // 把优先级 <= 100 的等待任务（后台预加载）直接丢弃，立刻腾出等待槽
+            let dropped = waiters.filter { ($0.priority) <= 100 }
+            waiters.removeAll { ($0.priority) <= 100 }
+            for w in dropped { w.continuation.resume() }
+            // 补充刚腾出来的活跃槽位给剩余等待者
+            drainWaiters()
+        }
+    }
 
     func setPriorities(_ values: [String: Int]) {
         priorities = values
     }
 
+    /// 只走网络的下载入口，不处理磁盘缓存。磁盘命中由调用方直接返回，不经过此入口。
     func data(for key: String) async -> Data? {
         if let task = inFlight[key] { return await task.value }
         guard let url = URL(string: key) else { return nil }
@@ -60,23 +80,28 @@ private actor CoverDataPool {
             activeDownloads += 1
             return
         }
+        let p = priorities[key, default: 0]
         await withCheckedContinuation { continuation in
             nextOrder += 1
-            waiters.append(Waiter(key: key, order: nextOrder, continuation: continuation))
+            waiters.append(Waiter(key: key, order: nextOrder, priority: p, continuation: continuation))
         }
     }
 
     private func releaseDownloadSlot() {
-        guard !waiters.isEmpty else {
-            activeDownloads = max(0, activeDownloads - 1)
-            return
+        activeDownloads = max(0, activeDownloads - 1)
+        drainWaiters()
+    }
+
+    /// 按优先级（高到低）→ 入队顺序（早到晚）出队，补满当前并发上限。
+    private func drainWaiters() {
+        while activeDownloads < maximumConcurrentDownloads, !waiters.isEmpty {
+            waiters.sort {
+                $0.priority != $1.priority ? $0.priority > $1.priority : $0.order < $1.order
+            }
+            let next = waiters.removeFirst()
+            activeDownloads += 1
+            next.continuation.resume()
         }
-        waiters.sort {
-            let left = priorities[$0.key, default: 0]
-            let right = priorities[$1.key, default: 0]
-            return left == right ? $0.order < $1.order : left > right
-        }
-        waiters.removeFirst().continuation.resume()
     }
 
     private func download(_ url: URL, key: String) async -> Data? {
@@ -103,6 +128,7 @@ final class CoverPreloadCoordinator {
     private var preloadTask: Task<Void, Never>?
     private var playbackBusy = false
     private var generation = 0
+    private var currentCenter = 0
     private var progressHandler: (@MainActor @Sendable (Int, Int) -> Void)?
 
     func configure(
@@ -111,7 +137,7 @@ final class CoverPreloadCoordinator {
     ) {
         self.albums = albums
         self.progressHandler = onProgress
-        restartIfIdle()
+        restartWindow()
     }
 
     func setPlaybackBusy(_ busy: Bool) {
@@ -121,23 +147,47 @@ final class CoverPreloadCoordinator {
             preloadTask?.cancel()
             preloadTask = nil
         } else {
-            restartIfIdle()
+            restartWindow()
         }
     }
 
-    private func restartIfIdle() {
+    /// 中心位置变化时更新预加载窗口，超出 5 张才重启任务，避免频繁取消重建。
+    func updateCenter(_ center: Int) {
+        guard abs(center - currentCenter) > 5 else { return }
+        currentCenter = center
+        generation += 1
+        preloadTask?.cancel()
+        preloadTask = nil
+        restartWindow()
+    }
+
+    private func restartWindow() {
         guard !playbackBusy, preloadTask == nil, !albums.isEmpty else { return }
         generation += 1
         let taskGeneration = generation
-        let currentAlbums = albums
+        let center = currentCenter
+        let windowAlbums = windowAlbums(center: center)
         let handler = progressHandler
-        preloadTask = Task(priority: .utility) {
-            await CoverCache.shared.preloadAll(currentAlbums) { completed, total in
+        preloadTask = Task(priority: .utility) { [weak self] in
+            await CoverCache.shared.preloadWindow(windowAlbums) { completed, total in
                 handler?(completed, total)
             }
-            guard !Task.isCancelled, self.generation == taskGeneration else { return }
-            self.preloadTask = nil
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.generation == taskGeneration else { return }
+                self.preloadTask = nil
+            }
         }
+    }
+
+    /// 以当前中心为基准，取 ±50 张作为预加载窗口，按距中心近到远排序。
+    private func windowAlbums(center: Int) -> [NeteaseAlbum] {
+        let lo = max(0, center - 50)
+        let hi = min(albums.count - 1, center + 50)
+        guard lo <= hi else { return [] }
+        return Array(lo...hi).sorted {
+            abs($0 - center) < abs($1 - center)
+        }.map { albums[$0] }
     }
 }
 
@@ -201,19 +251,35 @@ final class CoverCache {
         return components.url?.absoluteString ?? key
     }
 
+    /// 加载封面：磁盘命中时直接返回（不经过任何并发门），未命中时走网络下载。
+    /// 合并 hasCoverData + coverData 为一次 IO，磁盘命中不占下载槽位。
     func loadThumbnail(_ key: String) async -> UIImage? {
+        // 1. 先检查内存缓存
         if let image = cachedThumbnail(key) { return image }
         if let image = cached(key) { return image }
+
         let previewKey = thumbnailURL(for: key)
-        let data: Data
+
+        // 2. 磁盘命中：一次 IO 拿到数据，直接 decode 返回，不经过并发门
         if let diskData = await PersistentLibraryCache.coverData(for: previewKey) {
-            data = diskData
-        } else {
-            guard let downloaded = await CoverDataPool.shared.data(for: previewKey) else { return nil }
-            data = downloaded
+            let image = await Self.decode(data: diskData, maxPixelSize: 520)
+            if let image {
+                thumbnailStore.setObject(image, forKey: key as NSString,
+                                         cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+            }
+            return image
+        }
+
+        // 3. 磁盘未命中：走网络下载（经过 CoverDataPool 并发门）
+        guard let downloaded = await CoverDataPool.shared.data(for: previewKey) else { return nil }
+
+        // 4. 存入磁盘（异步，不阻塞返回）
+        Task {
             await PersistentLibraryCache.saveCoverData(downloaded, for: previewKey)
         }
-        let image = await Self.decode(data: data, maxPixelSize: 520)
+
+        // 5. 解码返回
+        let image = await Self.decode(data: downloaded, maxPixelSize: 520)
         if let image {
             thumbnailStore.setObject(image, forKey: key as NSString,
                                      cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
@@ -242,9 +308,9 @@ final class CoverCache {
         return image
     }
 
-    /// 低优先级预加载全部喜欢歌曲的 520px 封面，最多 2 路后台并发。
+    /// 窗口预加载：只预加载传入的 albums（调用方负责裁剪窗口范围），批量提升到 6 路后台并发。
     /// 当前可见封面使用同一个下载池，仍可优先获得其余下载槽位。
-    func preloadAll(
+    func preloadWindow(
         _ albums: [NeteaseAlbum],
         onProgress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async {
@@ -252,28 +318,41 @@ final class CoverCache {
         let allKeys = albums.map { thumbnailURL(for: $0.coverUrl) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
 
-        // 先检查持久化磁盘缓存，只把真正缺失的封面纳入任务与进度。
-        var missingKeys: [String] = []
-        for key in allKeys {
-            if !(await PersistentLibraryCache.hasCoverData(for: key)) {
-                missingKeys.append(key)
+        // 并行检查磁盘缺失，一次 IO 过滤掉已缓存的 key
+        let missingKeys: [String] = await withTaskGroup(of: [String].self) { group in
+            let chunkSize = 50
+            for chunkStart in stride(from: 0, to: allKeys.count, by: chunkSize) {
+                let chunk = Array(allKeys[chunkStart..<min(chunkStart + chunkSize, allKeys.count)])
+                group.addTask {
+                    var missing: [String] = []
+                    for key in chunk {
+                        if !(await PersistentLibraryCache.hasCoverData(for: key)) {
+                            missing.append(key)
+                        }
+                    }
+                    return missing
+                }
             }
+            var results: [String] = []
+            for await chunk in group { results.append(contentsOf: chunk) }
+            return results
         }
+
         guard !Task.isCancelled else { return }
         await onProgress(0, missingKeys.count)
         guard !missingKeys.isEmpty else { return }
 
+        // 批量 6 路并发下载
         var index = 0
         while index < missingKeys.count {
             guard !Task.isCancelled else { return }
-            let end = min(index + 2, missingKeys.count)
+            let end = min(index + 6, missingKeys.count)
             let batch = Array(missingKeys[index..<end])
             index = end
             await withTaskGroup(of: Void.self) { group in
                 for key in batch {
                     group.addTask {
                         guard !Task.isCancelled,
-                              !(await PersistentLibraryCache.hasCoverData(for: key)),
                               let data = await Self.downloadPreloadData(for: key),
                               !Task.isCancelled else { return }
                         await PersistentLibraryCache.saveCoverData(data, for: key)
@@ -324,10 +403,6 @@ final class CoverCache {
             return UIImage(cgImage: cgImage)
         }.value
     }
-
-    // 不在滑动过程中主动创建后台封面下载任务。
-    // 所有封面请求由当前渲染范围内的 Cover 按可见优先顺序发起，
-    // 避免远距离预取占满 FIFO 等待队列，使屏幕上的封面反而排队。
 }
 
 // MARK: - 封面组件
@@ -349,7 +424,6 @@ struct Cover: View {
                     .scaledToFill()
                     .transition(.opacity)
             } else {
-                // 低对比柔和占位，避免深灰底上突兀的大音符。
                 Rectangle()
                     .fill(
                         LinearGradient(colors: [
@@ -397,7 +471,7 @@ struct Cover: View {
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
     var transitionStage: PlaybackTransitionStage = .idle
-    /// 每次变化都表示“定位到当前播放歌曲”
+    /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
     @EnvironmentObject private var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -431,7 +505,6 @@ struct AlbumCarouselView: View {
                         cardView(i: i, geo: geo)
                     }
 
-                    // 左右边缘柔和渐隐：只覆盖视图边缘，不影响拖动与点击。
                     HStack(spacing: 0) {
                         LinearGradient(
                             colors: [.black.opacity(0.92), .black.opacity(0.58), .clear],
@@ -453,9 +526,8 @@ struct AlbumCarouselView: View {
                     .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
-                // 方向变化由 UIKit 原生旋转过渡协调；这里不叠加独立的尺寸动画，避免布局追赶和迟滞。
                 .contentShape(Rectangle())
-                .gesture(dragGesture)   // 改为 .gesture，让子视图 onTapGesture 优先
+                .gesture(dragGesture)
             }
             .clipped()
             .onAppear {
@@ -473,8 +545,7 @@ struct AlbumCarouselView: View {
         }
     }
 
-    /// 维持原有 ±5 张渲染范围，但按距中心由近到远创建视图。
-    /// Cover 的异步加载因此先启动当前封面，再启动相邻封面。
+    /// 维持 ±5 张渲染范围，按距中心由近到远创建视图。
     private var visibleIndices: [Int] {
         let lo = max(0, center - 5)
         let hi = min(albums.count - 1, center + 5)
@@ -500,14 +571,12 @@ struct AlbumCarouselView: View {
         let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
         let depth    = CGFloat(min(1.0, af))
         let vertical = depth * 9
-        // 距中心越远，封面越暗、越低饱和；中心封面保持原始色彩与亮度。
         let dim      = CGFloat(min(0.68, af * 0.24))
         let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
         let isCenterCard = af < 0.5
         let isPortraitLayout = verticalSizeClass != .compact
-        // 竖屏始终显示完整 Coverflow；关闭自动横屏时即使过渡阶段仍停留在 center，也不能只剩中心封面。
         let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
         let reflectionVisible = isPortraitLayout || transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
 
@@ -524,7 +593,6 @@ struct AlbumCarouselView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    // 轻微纵向渐变压暗，避免两侧封面颜色过于跳脱。
                     RoundedRectangle(cornerRadius: 12)
                         .fill(
                             LinearGradient(
@@ -540,7 +608,6 @@ struct AlbumCarouselView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    // 仅保留克制的中心边缘光，不形成生硬亮边框。
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
@@ -568,7 +635,6 @@ struct AlbumCarouselView: View {
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                // 增强倒影质感：中心清晰明亮，两侧仅适度收敛，不削弱整体存在感。
                 .saturation(max(0.78, saturation * 0.94))
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
@@ -597,7 +663,6 @@ struct AlbumCarouselView: View {
                           perspective: 0.72)
         .scaleEffect(scale * pop)
         .offset(y: vertical)
-        // contentShape 和 onTapGesture 必须在 position 之前，保证坐标系正确
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
@@ -613,7 +678,6 @@ struct AlbumCarouselView: View {
         let af   = abs(Double(frac))
         if af >= 0.5 { animateTo(i) }
         guard let song = store.songs.first(where: { $0.id == albums[i].id }) else { return }
-        // 点击的是正在播放的歌曲封面:暂停/继续;否则播放该歌曲
         if af < 0.5, store.currentSong?.id == song.id {
             AudioPlayer.shared.toggle()
         } else {
@@ -631,6 +695,8 @@ struct AlbumCarouselView: View {
                     snapTask?.cancel()
                     dragStartPos = pos
                     SwipeFeedback.prepare()
+                    // 进入拖动：并发从 4 提到 8，丢弃后台预加载等待
+                    Task { await CoverDataPool.shared.setDragging(true) }
                 }
                 let raw       = dragStartPos - v.translation.width / ptPerUnit
                 let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
@@ -641,13 +707,15 @@ struct AlbumCarouselView: View {
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
                     center = newCenter
-                    SwipeFeedback.tick()   // 每滑过一张:触感 + 音效
+                    SwipeFeedback.tick()
                     prefetch(around: center, direction: direction)
                 }
                 pos = newPos
             }
             .onEnded { v in
                 isDragging = false
+                // 拖动结束：恢复 4 路并发
+                Task { await CoverDataPool.shared.setDragging(false) }
                 let projected = pos - v.velocity.width / (ptPerUnit * 3.2)
                 let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
                 if snapped != center { SwipeFeedback.tick() }
@@ -656,6 +724,8 @@ struct AlbumCarouselView: View {
                     center = snapped
                 }
                 prefetch(around: snapped)
+                // 拖动结束后，以落点为中心更新预加载窗口
+                CoverPreloadCoordinator.shared.updateCenter(snapped)
             }
     }
 
@@ -698,10 +768,9 @@ struct AlbumCarouselView: View {
         pos    = CGFloat(idx)
         center = idx
         prefetch(around: idx)
+        CoverPreloadCoordinator.shared.updateCenter(idx)
     }
 
-    /// 封面不再在这里启动后台预取；由可见 Cover 按距中心顺序自行加载。
-    /// 这里只预热中心附近歌曲的播放地址，避免封面请求队列被滑动预取污染。
     private func prefetch(around i: Int, direction: Int = 1) {
         guard albums.indices.contains(i) else { return }
         var ids: [Int] = []
