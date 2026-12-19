@@ -94,7 +94,7 @@ final class AudioPlayer: ObservableObject {
     private func checkPlaybackProgress(_ mediaTime: Double) {
         guard isPlaying, !isStopped, !isSeeking,
               let item = player.currentItem,
-              item.status == .readyToPlay,
+              item.status != .failed,
               mediaTime.isFinite else {
             watchdogLastMediaTime = nil
             watchdogLastProgressAt = Date()
@@ -110,9 +110,9 @@ final class AudioPlayer: ObservableObject {
         }
         watchdogLastMediaTime = mediaTime
 
-        let timeout = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-            ? bufferingStallTimeout
-            : playbackStallTimeout
+        let isWaitingForMedia = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            || item.status == .unknown
+        let timeout = isWaitingForMedia ? bufferingStallTimeout : playbackStallTimeout
         guard now.timeIntervalSince(watchdogLastProgressAt) >= timeout else { return }
 
         if watchdogRetryCount == 0 {
