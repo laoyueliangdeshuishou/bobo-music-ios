@@ -35,31 +35,6 @@ struct ContentView: View {
             }
 
             VStack(spacing: 0) {
-                HStack {
-                    Button { showLogin = true } label: {
-                        ZStack {
-                            Circle()
-                                .fill(.white.opacity(0.12))
-                                .frame(width: 40, height: 40)
-                            if store.isLoggedIn && !store.avatarUrl.isEmpty {
-                                Cover(key: store.avatarUrl)
-                                    .frame(width: 40, height: 40)
-                                    .clipShape(Circle())
-                            } else {
-                                Image(systemName: store.isLoggedIn
-                                      ? "person.crop.circle.fill" : "info.circle")
-                                    .font(.system(size: 22))
-                                    .foregroundColor(.white)
-                            }
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-                .opacity(transitionStage == .idle ? 1 : 0)
-                .animation(.easeInOut(duration: 0.28), value: transitionStage)
-
                 Spacer()
 
                 if let song = store.currentSong {
@@ -68,6 +43,32 @@ struct ContentView: View {
                         .padding(.bottom, 14)
                 }
             }
+        }
+        // 账号入口独立悬浮在主界面上层，不参与轮播过渡阶段的显隐与布局计算。
+        .overlay(alignment: .topLeading) {
+            Button { showLogin = true } label: {
+                ZStack {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                        .frame(width: 42, height: 42)
+                    if store.isLoggedIn && !store.avatarUrl.isEmpty {
+                        Cover(key: store.avatarUrl)
+                            .frame(width: 42, height: 42)
+                            .clipShape(Circle())
+                    } else {
+                        Image(systemName: store.isLoggedIn
+                              ? "person.crop.circle.fill" : "info.circle")
+                            .font(.system(size: 22))
+                            .foregroundColor(.white)
+                    }
+                }
+                .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 20)
+            .padding(.top, 12)
+            .zIndex(10)
         }
         .sheet(isPresented: $showLogin) {
             LoginView().environmentObject(store)
