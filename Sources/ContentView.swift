@@ -32,7 +32,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, onUserInteraction: { scheduleImmersiveHide() })
+                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, isGravityEnabled: gravityCarouselIsActive, onUserInteraction: { scheduleImmersiveHide() })
                     .id(store.uid)
                     .ignoresSafeArea()
             }
@@ -177,6 +177,11 @@ struct ContentView: View {
                  scene.activationState == .foregroundInactive) &&
                 scene.interfaceOrientation.isLandscape
             }
+    }
+
+    private var gravityCarouselIsActive: Bool {
+        store.gravityCarouselEnabled && scenePhase == .active &&
+        verticalSizeClass == .compact && !store.albums.isEmpty
     }
 
     private var canUseImmersiveMode: Bool {

@@ -35,6 +35,9 @@ final class AppStore: ObservableObject {
     @Published var autoHideLandscapeUI = UserDefaults.standard.object(forKey: "bobo_auto_hide_landscape_ui") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoHideLandscapeUI, forKey: "bobo_auto_hide_landscape_ui") }
     }
+    @Published var gravityCarouselEnabled = UserDefaults.standard.object(forKey: "bobo_gravity_carousel_enabled") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(gravityCarouselEnabled, forKey: "bobo_gravity_carousel_enabled") }
+    }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
     enum TrackChangeOrigin { case manual, automatic }

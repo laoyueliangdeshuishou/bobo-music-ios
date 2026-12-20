@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import AudioToolbox
 import ImageIO
+import CoreMotion
 
 // MARK: - 滑动触感与音效
 
@@ -458,12 +459,64 @@ struct Cover: View {
 
 // MARK: - Coverflow 封面墙(每张封面 = 一首歌,albums 中的 id 为歌曲 id)
 
+ // MARK: - 重力感应驱动
+
+@MainActor
+final class GravityCarouselMotion: ObservableObject {
+    @Published private(set) var sampleIndex = 0
+    private(set) var drive: CGFloat = 0
+
+    private let manager = CMMotionManager()
+    private var filteredValue: Double = 0
+
+    func start() {
+        guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
+        manager.deviceMotionUpdateInterval = 1.0 / 30.0
+        manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, error in
+            guard let self else { return }
+            guard error == nil, let gravity = motion?.gravity else {
+                self.stop()
+                return
+            }
+            let orientation = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })?
+                .interfaceOrientation
+
+            // 横屏时设备纵轴对应屏幕左右轴；按界面旋转方向校正左右符号。
+            let direction = orientation == .landscapeLeft ? 1.0 : -1.0
+            let raw = gravity.y * direction
+            filteredValue += (raw - filteredValue) * 0.18
+
+            let deadZone = 0.075
+            let magnitude = abs(filteredValue)
+            let mapped = magnitude <= deadZone
+                ? 0
+                : min(1.0, (magnitude - deadZone) / 0.52) * (filteredValue >= 0 ? 1 : -1)
+            drive = CGFloat(mapped)
+            sampleIndex += 1
+        }
+    }
+
+    func stop() {
+        if manager.isDeviceMotionActive { manager.stopDeviceMotionUpdates() }
+        filteredValue = 0
+        drive = 0
+    }
+
+    deinit {
+        manager.stopDeviceMotionUpdates()
+    }
+}
+
+
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
     var transitionStage: PlaybackTransitionStage = .idle
     /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
     var isImmersive: Bool = false
+    var isGravityEnabled: Bool = false
     var onUserInteraction: () -> Void = {}
     @EnvironmentObject private var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -474,6 +527,7 @@ struct AlbumCarouselView: View {
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var snapTask: Task<Void, Never>?
+    @StateObject private var gravityMotion = GravityCarouselMotion()
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
@@ -527,9 +581,17 @@ struct AlbumCarouselView: View {
             .onAppear {
                 syncPos()
                 SwipeFeedback.prepare()
+                updateGravityAvailability()
             }
-            .onDisappear { snapTask?.cancel() }
+            .onDisappear {
+                snapTask?.cancel()
+                gravityMotion.stop()
+            }
+            .onChange(of: isGravityEnabled) { _ in updateGravityAvailability() }
+            .onChange(of: verticalSizeClass) { _ in updateGravityAvailability() }
+            .onChange(of: gravityMotion.sampleIndex) { _ in applyGravityDrive(gravityMotion.drive) }
             .onChange(of: store.currentSong?.id) { newId in
+                suspendGravityBriefly()
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
                 // 不仅比较整数 center，也校正连续 pos，避免拖动余量导致切歌后索引回弹。
@@ -676,6 +738,7 @@ struct AlbumCarouselView: View {
     // MARK: 点击处理
 
     private func handleTap(i: Int) {
+        suspendGravityBriefly()
         onUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
@@ -718,6 +781,7 @@ struct AlbumCarouselView: View {
             }
             .onEnded { v in
                 isDragging = false
+                updateGravityAvailability()
                 // 拖动结束：恢复 4 路并发
                 Task { await CoverDataPool.shared.setDragging(false) }
                 let projected = pos - v.velocity.width / (ptPerUnit * 3.2)
@@ -731,6 +795,56 @@ struct AlbumCarouselView: View {
                 // 拖动结束后，以落点为中心更新预加载窗口
                 CoverPreloadCoordinator.shared.updateCenter(snapped)
             }
+    }
+
+    // MARK: 重力控制
+
+    private func suspendGravityBriefly() {
+        gravityMotion.stop()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            updateGravityAvailability()
+        }
+    }
+
+    private func updateGravityAvailability() {
+        guard isGravityEnabled, verticalSizeClass == .compact, !isDragging else {
+            gravityMotion.stop()
+            return
+        }
+        gravityMotion.start()
+    }
+
+    private func applyGravityDrive(_ value: CGFloat) {
+        guard isGravityEnabled, verticalSizeClass == .compact, !isDragging,
+              albums.count > 1 else { return }
+
+        if abs(value) < 0.001 {
+            let snapped = min(max(Int(pos.rounded()), 0), albums.count - 1)
+            guard abs(pos - CGFloat(snapped)) > 0.001 else { return }
+            withAnimation(.easeOut(duration: 0.32)) {
+                pos = CGFloat(snapped)
+                center = snapped
+            }
+            prefetch(around: snapped)
+            CoverPreloadCoordinator.shared.updateCenter(snapped)
+            return
+        }
+
+        // 倾斜角度映射为连续速度；每次传感器采样只推进少量进度。
+        let delta = value * 0.032
+        let next = min(max(pos + delta, 0), CGFloat(albums.count - 1))
+        guard abs(next - pos) > 0.0001 else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            pos = next
+            let nextCenter = Int(next.rounded())
+            if nextCenter != center {
+                center = nextCenter
+                prefetch(around: nextCenter, direction: value > 0 ? 1 : -1)
+            }
+        }
     }
 
     // MARK: 辅助
