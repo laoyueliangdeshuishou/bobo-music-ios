@@ -38,14 +38,23 @@ jobs:
           sudo xcode-select -s /Applications/$XCODE
           xcodebuild -version
 
-      - name: Install XcodeGen and SVG renderer
-        run: brew install xcodegen librsvg
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
-      - name: Generate App Icon asset
+      - name: Install confirmed App Icon asset
         run: |
+          ICON_SOURCE="bobo_icon_gray8.png"
+          ICON_TARGET="Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          test -s "$ICON_SOURCE" || { echo "::error::缺少已确认的 PNG 图标 $ICON_SOURCE"; exit 1; }
           mkdir -p Assets.xcassets/AppIcon.appiconset
-          rsvg-convert --width 1024 --height 1024 AppIcon.svg \
-            --output Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          cp "$ICON_SOURCE" "$ICON_TARGET"
+          sips -g pixelWidth -g pixelHeight "$ICON_TARGET"
+          WIDTH=$(sips -g pixelWidth "$ICON_TARGET" | awk '/pixelWidth/ {print $2}')
+          HEIGHT=$(sips -g pixelHeight "$ICON_TARGET" | awk '/pixelHeight/ {print $2}')
+          test "$WIDTH" = "1024" && test "$HEIGHT" = "1024" || {
+            echo "::error::AppIcon 必须为 1024x1024，实际为 ${WIDTH}x${HEIGHT}"
+            exit 1
+          }
           cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
           {
             "images": [
