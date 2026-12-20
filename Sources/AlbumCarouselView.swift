@@ -486,13 +486,14 @@ final class GravityCarouselMotion: ObservableObject {
             // 横屏时设备纵轴对应屏幕左右轴；按界面旋转方向校正左右符号。
             let direction = orientation == .landscapeLeft ? 1.0 : -1.0
             let raw = gravity.y * direction
-            filteredValue += (raw - filteredValue) * 0.18
+            filteredValue += (raw - filteredValue) * 0.28
 
-            let deadZone = 0.075
+            // 更早响应轻微倾斜，并扩大有效角度区间的速度输出。
+            let deadZone = 0.035
             let magnitude = abs(filteredValue)
             let mapped = magnitude <= deadZone
                 ? 0
-                : min(1.0, (magnitude - deadZone) / 0.52) * (filteredValue >= 0 ? 1 : -1)
+                : min(1.0, (magnitude - deadZone) / 0.36) * (filteredValue >= 0 ? 1 : -1)
             drive = CGFloat(mapped)
             sampleIndex += 1
         }
@@ -807,8 +808,18 @@ struct AlbumCarouselView: View {
         }
     }
 
+    private var isLandscapeInterfaceActive: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .contains { scene in
+                (scene.activationState == .foregroundActive ||
+                 scene.activationState == .foregroundInactive) &&
+                scene.interfaceOrientation.isLandscape
+            }
+    }
+
     private func updateGravityAvailability() {
-        guard isGravityEnabled, verticalSizeClass == .compact, !isDragging else {
+        guard isGravityEnabled, isLandscapeInterfaceActive, !isDragging else {
             gravityMotion.stop()
             return
         }
@@ -816,7 +827,7 @@ struct AlbumCarouselView: View {
     }
 
     private func applyGravityDrive(_ value: CGFloat) {
-        guard isGravityEnabled, verticalSizeClass == .compact, !isDragging,
+        guard isGravityEnabled, isLandscapeInterfaceActive, !isDragging,
               albums.count > 1 else { return }
 
         if abs(value) < 0.001 {
@@ -832,7 +843,7 @@ struct AlbumCarouselView: View {
         }
 
         // 倾斜角度映射为连续速度；每次传感器采样只推进少量进度。
-        let delta = value * 0.10
+        let delta = value * 0.24
         let next = min(max(pos + delta, 0), CGFloat(albums.count - 1))
         guard abs(next - pos) > 0.0001 else { return }
         var transaction = Transaction()
