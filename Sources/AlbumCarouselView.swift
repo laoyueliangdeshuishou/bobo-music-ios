@@ -864,13 +864,14 @@ struct AlbumCarouselView: View {
             let projected = pos + gravityVelocity / 3.2
             let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
             gravityVelocity = 0
-            guard abs(pos - CGFloat(snapped)) > 0.001 || center != snapped else { return }
-            if snapped != center { SwipeFeedback.tick() }
+            let previousCenter = center
+            guard abs(pos - CGFloat(snapped)) > 0.001 || previousCenter != snapped else { return }
+            if snapped != previousCenter { SwipeFeedback.tick() }
             withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.86, blendDuration: 0.12)) {
                 pos = CGFloat(snapped)
                 center = snapped
             }
-            prefetch(around: snapped, direction: snapped >= center ? 1 : -1)
+            prefetch(around: snapped, direction: snapped >= previousCenter ? 1 : -1)
             CoverPreloadCoordinator.shared.updateCenter(snapped)
             return
         }
