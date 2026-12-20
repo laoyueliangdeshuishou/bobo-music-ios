@@ -230,7 +230,7 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(configuration.label)
+            .accessibilityLabel("设置开关")
             .accessibilityValue(configuration.isOn ? "开启" : "关闭")
             .accessibilityAddTraits(.isButton)
         }
