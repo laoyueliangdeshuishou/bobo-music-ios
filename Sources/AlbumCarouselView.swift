@@ -463,6 +463,7 @@ struct AlbumCarouselView: View {
     var transitionStage: PlaybackTransitionStage = .idle
     /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
+    var isImmersive: Bool = false
     @EnvironmentObject private var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -516,6 +517,9 @@ struct AlbumCarouselView: View {
                     .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(isImmersive ? 1.18 : 1.0)
+                .offset(y: isImmersive ? -22 : 0)
+                .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55), value: isImmersive)
                 .contentShape(Rectangle())
                 .gesture(dragGesture)
             }
@@ -527,8 +531,9 @@ struct AlbumCarouselView: View {
             .onDisappear { snapTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
-                      let idx = albums.firstIndex(where: { $0.id == newId }),
-                      idx != center else { return }
+                      let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
+                // 不仅比较整数 center，也校正连续 pos，避免拖动余量导致切歌后索引回弹。
+                guard abs(pos - CGFloat(idx)) > 0.001 || center != idx else { return }
                 animateTo(idx)
             }
             .onChange(of: locateTick) { _ in locateCurrent() }
