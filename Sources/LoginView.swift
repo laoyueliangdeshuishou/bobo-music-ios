@@ -69,13 +69,18 @@ struct LoginView: View {
                     .foregroundColor(.white)
             }
 
-            Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
-                .tint(.white)
-                .foregroundColor(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-                .padding(.horizontal, 28)
+            VStack(spacing: 8) {
+                Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
+                    .tint(.white)
+                    .foregroundColor(.white)
+                Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+                    .tint(.white)
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 28)
 
             Button("退出登录") { showLogoutConfirmation = true }
                 .padding(.horizontal, 24)

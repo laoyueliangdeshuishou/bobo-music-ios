@@ -32,6 +32,12 @@ final class AppStore: ObservableObject {
     @Published var autoLandscapePlayback = UserDefaults.standard.object(forKey: "bobo_auto_landscape_playback") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoLandscapePlayback, forKey: "bobo_auto_landscape_playback") }
     }
+    @Published var autoHideLandscapeUI = UserDefaults.standard.object(forKey: "bobo_auto_hide_landscape_ui") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(autoHideLandscapeUI, forKey: "bobo_auto_hide_landscape_ui") }
+    }
+    /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
+    @Published private(set) var manualTrackChangeToken = 0
+    enum TrackChangeOrigin { case manual, automatic }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
     @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
         cachedSongCount: 0, likedSongCount: 0, cachedCoverCount: 0, totalCoverCount: 0, diskBytes: 0
@@ -201,7 +207,8 @@ final class AppStore: ObservableObject {
         songs.filter { $0.albumId == id }
     }
 
-    func play(_ song: NeteaseSong) {
+    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {
+        if origin == .manual { manualTrackChangeToken += 1 }
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         currentSong = song
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
@@ -226,14 +233,14 @@ final class AppStore: ObservableObject {
     }
 
     // 播完一首自动接下一首（按喜欢列表的顺序）
-    func playNext() {
+    func playNext(origin: TrackChangeOrigin = .manual) {
         guard let cur = currentSong,
               let i = songs.firstIndex(where: { $0.id == cur.id }) else { return }
         guard i + 1 < songs.count else {
             AudioPlayer.shared.stop()
             return
         }
-        play(songs[i + 1])
+        play(songs[i + 1], origin: origin)
     }
 
     // 上一首:已播放超过 3 秒,或已经是第一首时,回到本曲开头

@@ -9,6 +9,9 @@ struct ContentView: View {
     @State private var locateTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
+    @State private var immersiveTask: Task<Void, Never>?
+    @State private var isImmersiveHidden = false
+    @State private var immersiveUIHeldUntilDoubleTap = false
     @ObservedObject private var player = AudioPlayer.shared
 
     var body: some View {
@@ -29,7 +32,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick)
+                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, onUserInteraction: { scheduleImmersiveHide() })
                     .id(store.uid)
                     .ignoresSafeArea()
             }
@@ -41,6 +44,9 @@ struct ContentView: View {
                     NowPlayingBar(song: song, onLocate: { locateTick += 1 })
                         .padding(.horizontal, 16)
                         .padding(.bottom, 14)
+                        .opacity(isImmersiveHidden ? 0 : 1)
+                        .allowsHitTesting(!isImmersiveHidden)
+                        .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
                 }
             }
         }
@@ -69,30 +75,65 @@ struct ContentView: View {
             .padding(.leading, 20)
             .padding(.top, 12)
             .zIndex(10)
+            .opacity(isImmersiveHidden ? 0 : 1)
+            .allowsHitTesting(!isImmersiveHidden)
+            .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
         }
+        .statusBarHidden(isImmersiveHidden)
+        .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            if isImmersiveHidden {
+                revealImmersiveUI(reschedule: false)
+                immersiveUIHeldUntilDoubleTap = true
+            } else if immersiveUIHeldUntilDoubleTap {
+                immersiveUIHeldUntilDoubleTap = false
+                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
+                    isImmersiveHidden = true
+                }
+            }
+        })
         .sheet(isPresented: $showLogin) {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
+        .onDisappear { immersiveTask?.cancel() }
         .onChange(of: verticalSizeClass) { sizeClass in
             if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
                 revealLandscapeLayers()
-            } else if sizeClass != .compact && (!player.isPlaying || !store.autoLandscapePlayback) {
+                scheduleImmersiveHide()
+            } else {
+                restoreImmersiveUI()
                 withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
                     transitionStage = .idle
                 }
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            if isPlaying && store.autoLandscapePlayback { requestPlaybackLandscape() }
+            if isPlaying && store.autoLandscapePlayback {
+                requestPlaybackLandscape()
+                scheduleImmersiveHide()
+            } else {
+                restoreImmersiveUI()
+            }
+        }
+        .onChange(of: store.autoHideLandscapeUI) { enabled in
+            if enabled { scheduleImmersiveHide() } else { restoreImmersiveUI() }
+        }
+        .onChange(of: store.manualTrackChangeToken) { _ in
+            // 只响应用户主动切歌；自然播放结束的自动连播不会唤醒 UI。
+            revealImmersiveUI(reschedule: true)
         }
         .onChange(of: player.isStopped) { stopped in
             if stopped && store.autoLandscapePlayback { returnToPortrait() }
         }
         .onChange(of: store.autoLandscapePlayback) { enabled in
             if enabled {
-                if player.isPlaying { requestPlaybackLandscape() }
+                if player.isPlaying {
+                    requestPlaybackLandscape()
+                    scheduleImmersiveHide()
+                }
             } else {
+                restoreImmersiveUI()
                 releaseToSystemOrientation()
             }
         }
@@ -126,11 +167,73 @@ struct ContentView: View {
         }
     }
 
+    /// 以 UIKit 窗口场景的实际方向为准，避免首次自动旋转时
+    /// SwiftUI 的 verticalSizeClass 更新晚于方向请求，导致隐藏任务错过时机。
+    private var isLandscapeInterfaceActive: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .contains { scene in
+                (scene.activationState == .foregroundActive ||
+                 scene.activationState == .foregroundInactive) &&
+                scene.interfaceOrientation.isLandscape
+            }
+    }
+
+    private var canUseImmersiveMode: Bool {
+        isLandscapeInterfaceActive && player.isPlaying &&
+        store.autoLandscapePlayback && store.autoHideLandscapeUI
+    }
+
+    private func scheduleImmersiveHide() {
+        immersiveTask?.cancel()
+        guard !immersiveUIHeldUntilDoubleTap else { return }
+        guard player.isPlaying,
+              store.autoLandscapePlayback,
+              store.autoHideLandscapeUI else {
+            restoreImmersiveUI()
+            return
+        }
+        immersiveTask = Task { @MainActor in
+            // 首次播放时方向请求是异步的；轮询实际窗口方向，等待系统完成横屏切换。
+            var attempts = 0
+            while !Task.isCancelled && !canUseImmersiveMode && attempts < 60 {
+                guard player.isPlaying,
+                      store.autoLandscapePlayback,
+                      store.autoHideLandscapeUI else { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                attempts += 1
+            }
+            guard !Task.isCancelled, canUseImmersiveMode else { return }
+
+            // 实际窗口进入横屏后，稳定等待 2 秒再隐藏界面。
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, canUseImmersiveMode else { return }
+            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
+                isImmersiveHidden = true
+            }
+        }
+    }
+
+    private func restoreImmersiveUI() {
+        immersiveUIHeldUntilDoubleTap = false
+        immersiveTask?.cancel()
+        immersiveTask = nil
+        guard isImmersiveHidden else { return }
+        withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.42)) {
+            isImmersiveHidden = false
+        }
+    }
+
+    private func revealImmersiveUI(reschedule: Bool) {
+        restoreImmersiveUI()
+        if reschedule { scheduleImmersiveHide() }
+    }
+
     /// 播放先行，方向请求与视觉阶段并行；暂停时保持当前方向。
     private func requestPlaybackLandscape() {
         transitionTask?.cancel()
         // 已处于横屏时保留现有轮播层级，避免暂停后恢复播放时先隐藏侧边封面再重新显示。
-        if verticalSizeClass == .compact {
+        if isLandscapeInterfaceActive {
             PlaybackOrientation.apply(isPlaying: true, enabled: true)
             if transitionStage == .idle { revealLandscapeLayers() }
             return
@@ -183,8 +286,11 @@ struct ContentView: View {
         store.uid = NeteaseAPI.shared.savedUID ?? 0
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
-        AudioPlayer.shared.onTrackEnded = { store.playNext() }
-        if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+        AudioPlayer.shared.onTrackEnded = { store.playNext(origin: .automatic) }
+        if store.autoLandscapePlayback && player.isPlaying {
+            requestPlaybackLandscape()
+            scheduleImmersiveHide()
+        }
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
