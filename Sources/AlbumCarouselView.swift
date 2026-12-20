@@ -529,6 +529,9 @@ struct AlbumCarouselView: View {
     @State private var bounce:       Bool    = false
     @State private var snapTask: Task<Void, Never>?
     @State private var gravityWatchTask: Task<Void, Never>?
+    @State private var gravityResumeTask: Task<Void, Never>?
+    @State private var gravityTemporarilySuspended = false
+    @State private var gravityVelocity: CGFloat = 0
     @StateObject private var gravityMotion = GravityCarouselMotion()
 
     private let cardSize:     CGFloat = 240
@@ -590,6 +593,8 @@ struct AlbumCarouselView: View {
                 snapTask?.cancel()
                 gravityWatchTask?.cancel()
                 gravityWatchTask = nil
+                gravityResumeTask?.cancel()
+                gravityResumeTask = nil
                 gravityMotion.stop()
             }
             .onChange(of: isGravityEnabled) { _ in updateGravityAvailability() }
@@ -805,9 +810,15 @@ struct AlbumCarouselView: View {
     // MARK: 重力控制
 
     private func suspendGravityBriefly() {
+        // 暂停期间监测器不得重新启动传感器；否则 150ms 轮询会抢先打断手动操作。
+        gravityTemporarilySuspended = true
+        gravityVelocity = 0
         gravityMotion.stop()
-        Task { @MainActor in
+        gravityResumeTask?.cancel()
+        gravityResumeTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            gravityTemporarilySuspended = false
             updateGravityAvailability()
         }
     }
@@ -835,8 +846,10 @@ struct AlbumCarouselView: View {
     }
 
     private func updateGravityAvailability() {
-        guard isGravityEnabled, isLandscapeInterfaceActive, !isDragging else {
+        guard isGravityEnabled, isLandscapeInterfaceActive, !isDragging,
+              !gravityTemporarilySuspended else {
             gravityMotion.stop()
+            gravityVelocity = 0
             return
         }
         gravityMotion.start()
@@ -844,34 +857,42 @@ struct AlbumCarouselView: View {
 
     private func applyGravityDrive(_ value: CGFloat) {
         guard isGravityEnabled, isLandscapeInterfaceActive, !isDragging,
-              albums.count > 1 else { return }
+              !gravityTemporarilySuspended, albums.count > 1 else { return }
 
         if abs(value) < 0.001 {
-            let snapped = min(max(Int(pos.rounded()), 0), albums.count - 1)
-            guard abs(pos - CGFloat(snapped)) > 0.001 else { return }
-            withAnimation(.easeOut(duration: 0.32)) {
+            // 按手动快速滑动的结束逻辑估算惯性落点，再使用同一套弹性吸附动画。
+            let projected = pos + gravityVelocity / 3.2
+            let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
+            gravityVelocity = 0
+            guard abs(pos - CGFloat(snapped)) > 0.001 || center != snapped else { return }
+            if snapped != center { SwipeFeedback.tick() }
+            withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.86, blendDuration: 0.12)) {
                 pos = CGFloat(snapped)
                 center = snapped
             }
-            prefetch(around: snapped)
+            prefetch(around: snapped, direction: snapped >= center ? 1 : -1)
             CoverPreloadCoordinator.shared.updateCenter(snapped)
             return
         }
 
-        // 倾斜角度映射为连续速度；每次传感器采样只推进少量进度。
+        // 重力输入直接驱动与手指拖动相同的连续 pos，不改变封面布局、透视或倒影参数。
+        // 30Hz 下的推进系数保留快速滑动速度，并用于估算松开时的惯性投射。
+        let previous = pos
         let delta = value * 0.32
-        let next = min(max(pos + delta, 0), CGFloat(albums.count - 1))
-        guard abs(next - pos) > 0.0001 else { return }
+        let next = min(max(previous + delta, 0), CGFloat(albums.count - 1))
+        guard abs(next - previous) > 0.0001 else { return }
+        gravityVelocity = (next - previous) * 30.0
+
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             pos = next
             let nextCenter = Int(next.rounded())
             if nextCenter != center {
+                let direction = nextCenter > center ? 1 : -1
                 center = nextCenter
-                // 重力滑动跨过每张封面时保留与手指滑动一致的触感和轻微点击音。
                 SwipeFeedback.tick()
-                prefetch(around: nextCenter, direction: value > 0 ? 1 : -1)
+                prefetch(around: nextCenter, direction: direction)
             }
         }
     }
