@@ -166,12 +166,26 @@ struct ContentView: View {
 
     private func scheduleImmersiveHide() {
         immersiveTask?.cancel()
-        guard canUseImmersiveMode else {
+        guard player.isPlaying,
+              store.autoLandscapePlayback,
+              store.autoHideLandscapeUI else {
             restoreImmersiveUI()
             return
         }
         immersiveTask = Task { @MainActor in
-            // 进入横屏或手动唤醒后，留出短暂交互窗口再淡出。
+            // 首次播放时，系统方向切换是异步的。先等待 SwiftUI 真正进入横屏，
+            // 避免在 verticalSizeClass 仍为 regular 时提前判定不可隐藏并丢失计时。
+            var attempts = 0
+            while !Task.isCancelled && !canUseImmersiveMode && attempts < 40 {
+                guard player.isPlaying,
+                      store.autoLandscapePlayback,
+                      store.autoHideLandscapeUI else { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                attempts += 1
+            }
+            guard !Task.isCancelled, canUseImmersiveMode else { return }
+
+            // 横屏布局稳定后再给用户完整的交互等待时间。
             try? await Task.sleep(nanoseconds: 2_800_000_000)
             guard !Task.isCancelled, canUseImmersiveMode else { return }
             withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
@@ -252,7 +266,10 @@ struct ContentView: View {
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext(origin: .automatic) }
-        if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+        if store.autoLandscapePlayback && player.isPlaying {
+            requestPlaybackLandscape()
+            scheduleImmersiveHide()
+        }
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
