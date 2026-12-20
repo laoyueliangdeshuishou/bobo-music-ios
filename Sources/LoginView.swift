@@ -69,17 +69,15 @@ struct LoginView: View {
                     .foregroundColor(.white)
             }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 12) {
                 Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
-                    .tint(.white)
-                    .foregroundColor(.white)
                 Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
-                    .tint(.white)
-                    .foregroundColor(.white)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .toggleStyle(LiquidGlassToggleStyle())
+            .foregroundColor(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
             .padding(.horizontal, 28)
 
             Button("退出登录") { showLogoutConfirmation = true }
@@ -153,6 +151,91 @@ struct LoginView: View {
         store.albums = []
         store.songs = []
         model.start(onSuccess: success)
+    }
+}
+
+/// Compact liquid-glass switch used by the account settings panel.
+private struct LiquidGlassToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 16) {
+            configuration.label
+                .font(.system(size: 15, weight: .medium))
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button {
+                withAnimation(.interpolatingSpring(stiffness: 190, damping: 17)) {
+                    configuration.isOn.toggle()
+                }
+            } label: {
+                ZStack {
+                    Capsule()
+                        .fill(configuration.isOn
+                              ? Color(red: 0.18, green: 0.72, blue: 0.68).opacity(0.42)
+                              : Color(red: 0.18, green: 0.20, blue: 0.24).opacity(0.62))
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.42), .white.opacity(0.08)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 0.8
+                                )
+                        }
+                        .overlay {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.12), .clear, .black.opacity(0.12)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .padding(1)
+                        }
+
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [.white.opacity(0.98), Color(red: 0.88, green: 0.93, blue: 0.95).opacity(0.88)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay(alignment: .top) {
+                            Capsule()
+                                .fill(.white.opacity(0.72))
+                                .frame(width: 11, height: 3)
+                                .padding(.top, 4)
+                        }
+                        .overlay {
+                            Circle().strokeBorder(.white.opacity(0.8), lineWidth: 0.6)
+                        }
+                        .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 2)
+                        .frame(width: 22, height: 22)
+                        .scaleEffect(x: configuration.isOn ? 1.08 : 1, y: 1)
+                        .offset(x: configuration.isOn ? 11 : -11)
+                }
+                .frame(width: 54, height: 32)
+                .shadow(
+                    color: configuration.isOn ? Color.teal.opacity(0.22) : .black.opacity(0.16),
+                    radius: configuration.isOn ? 7 : 4,
+                    x: 0,
+                    y: 2
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(configuration.label)
+            .accessibilityValue(configuration.isOn ? "开启" : "关闭")
+            .accessibilityAddTraits(.isButton)
+        }
+        .frame(minHeight: 42)
+        .animation(.interpolatingSpring(stiffness: 190, damping: 17), value: configuration.isOn)
     }
 }
 
