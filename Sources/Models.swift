@@ -37,7 +37,7 @@ final class AppStore: ObservableObject {
     }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
-    @Published private(set) var isAutomaticTrackTransition = false
+    @Published var isAutomaticTrackTransition = false
     enum TrackChangeOrigin { case manual, automatic }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
     @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
