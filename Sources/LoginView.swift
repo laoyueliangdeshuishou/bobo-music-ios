@@ -76,7 +76,6 @@ struct LoginView: View {
                 Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
                     .tint(.white)
                     .foregroundColor(.white)
-                    .disabled(!store.autoLandscapePlayback)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
