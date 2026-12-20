@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var transitionTask: Task<Void, Never>?
     @State private var immersiveTask: Task<Void, Never>?
     @State private var isImmersiveHidden = false
+    @State private var immersiveUIHeldUntilDoubleTap = false
     @ObservedObject private var player = AudioPlayer.shared
 
     var body: some View {
@@ -81,8 +82,15 @@ struct ContentView: View {
         .statusBarHidden(isImmersiveHidden)
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
         .simultaneousGesture(TapGesture(count: 2).onEnded {
-            guard isImmersiveHidden else { return }
-            revealImmersiveUI(reschedule: true)
+            if isImmersiveHidden {
+                immersiveUIHeldUntilDoubleTap = true
+                revealImmersiveUI(reschedule: false)
+            } else if immersiveUIHeldUntilDoubleTap {
+                immersiveUIHeldUntilDoubleTap = false
+                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
+                    isImmersiveHidden = true
+                }
+            }
         })
         .sheet(isPresented: $showLogin) {
             LoginView().environmentObject(store)
@@ -178,6 +186,7 @@ struct ContentView: View {
 
     private func scheduleImmersiveHide() {
         immersiveTask?.cancel()
+        guard !immersiveUIHeldUntilDoubleTap else { return }
         guard player.isPlaying,
               store.autoLandscapePlayback,
               store.autoHideLandscapeUI else {
@@ -196,8 +205,8 @@ struct ContentView: View {
             }
             guard !Task.isCancelled, canUseImmersiveMode else { return }
 
-            // 实际窗口进入横屏后，稳定等待 1 秒再隐藏界面。
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // 实际窗口进入横屏后，稳定等待 2 秒再隐藏界面。
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, canUseImmersiveMode else { return }
             withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
                 isImmersiveHidden = true
