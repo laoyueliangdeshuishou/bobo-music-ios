@@ -159,8 +159,20 @@ struct ContentView: View {
         }
     }
 
+    /// 以 UIKit 窗口场景的实际方向为准，避免首次自动旋转时
+    /// SwiftUI 的 verticalSizeClass 更新晚于方向请求，导致隐藏任务错过时机。
+    private var isLandscapeInterfaceActive: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .contains { scene in
+                (scene.activationState == .foregroundActive ||
+                 scene.activationState == .foregroundInactive) &&
+                scene.interfaceOrientation.isLandscape
+            }
+    }
+
     private var canUseImmersiveMode: Bool {
-        verticalSizeClass == .compact && player.isPlaying &&
+        isLandscapeInterfaceActive && player.isPlaying &&
         store.autoLandscapePlayback && store.autoHideLandscapeUI
     }
 
@@ -173,10 +185,9 @@ struct ContentView: View {
             return
         }
         immersiveTask = Task { @MainActor in
-            // 首次播放时，系统方向切换是异步的。先等待 SwiftUI 真正进入横屏，
-            // 避免在 verticalSizeClass 仍为 regular 时提前判定不可隐藏并丢失计时。
+            // 首次播放时方向请求是异步的；轮询实际窗口方向，等待系统完成横屏切换。
             var attempts = 0
-            while !Task.isCancelled && !canUseImmersiveMode && attempts < 40 {
+            while !Task.isCancelled && !canUseImmersiveMode && attempts < 60 {
                 guard player.isPlaying,
                       store.autoLandscapePlayback,
                       store.autoHideLandscapeUI else { return }
@@ -185,8 +196,8 @@ struct ContentView: View {
             }
             guard !Task.isCancelled, canUseImmersiveMode else { return }
 
-            // 横屏布局稳定后再给用户完整的交互等待时间。
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            // 实际窗口进入横屏后，稳定等待 1 秒再隐藏界面。
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled, canUseImmersiveMode else { return }
             withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
                 isImmersiveHidden = true
@@ -212,7 +223,7 @@ struct ContentView: View {
     private func requestPlaybackLandscape() {
         transitionTask?.cancel()
         // 已处于横屏时保留现有轮播层级，避免暂停后恢复播放时先隐藏侧边封面再重新显示。
-        if verticalSizeClass == .compact {
+        if isLandscapeInterfaceActive {
             PlaybackOrientation.apply(isPlaying: true, enabled: true)
             if transitionStage == .idle { revealLandscapeLayers() }
             return
