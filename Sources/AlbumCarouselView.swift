@@ -518,8 +518,7 @@ struct AlbumCarouselView: View {
                     .allowsHitTesting(false)
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
-                .scaleEffect(isImmersive ? 1.18 : 1.0)
-                .offset(y: isImmersive ? -22 : 0)
+                // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
                 .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55), value: isImmersive)
                 .contentShape(Rectangle())
                 .gesture(dragGesture)
@@ -561,9 +560,15 @@ struct AlbumCarouselView: View {
         let frac     = CGFloat(i) - pos
         let af       = abs(Double(frac))
         let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
-        let xPos     = geo.size.width  / 2 + frac * spacing
         let totalH   = cardSize + reflectGap + reflectH
-        let yPos     = geo.size.height / 2 - totalH * 0.08
+        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        let immersiveScale = isImmersive
+            ? immersiveFitScale * (af < 0.5 ? 1.0 : 0.94)
+            : 1.0
+        let xSpacing = isImmersive ? spacing * 0.92 : spacing
+        let xPos     = geo.size.width / 2 + frac * xSpacing
+        // 沉浸时以“封面 + 倒影”的完整高度作为定位基准，整体垂直居中。
+        let yPos     = geo.size.height / 2 + (isImmersive ? 0 : -totalH * 0.08)
         let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
         let depth    = CGFloat(min(1.0, af))
         let vertical = depth * 9
@@ -657,8 +662,8 @@ struct AlbumCarouselView: View {
                           axis: (x: 0, y: 1, z: 0),
                           anchor: UnitPoint(x: 0.5, y: pivotY),
                           perspective: 0.72)
-        .scaleEffect(scale * pop)
-        .offset(y: vertical)
+        .scaleEffect(scale * pop * immersiveScale)
+        .offset(y: isImmersive ? vertical * 0.72 : vertical)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
