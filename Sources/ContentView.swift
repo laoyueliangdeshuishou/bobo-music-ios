@@ -181,7 +181,7 @@ struct ContentView: View {
 
     private var gravityCarouselIsActive: Bool {
         store.gravityCarouselEnabled && scenePhase == .active &&
-        verticalSizeClass == .compact && !store.albums.isEmpty
+        isLandscapeInterfaceActive && !store.albums.isEmpty
     }
 
     private var canUseImmersiveMode: Bool {
