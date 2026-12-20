@@ -474,6 +474,7 @@ struct AlbumCarouselView: View {
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var snapTask: Task<Void, Never>?
+    @State private var floatPhase = false
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
@@ -527,6 +528,9 @@ struct AlbumCarouselView: View {
             .onAppear {
                 syncPos()
                 SwipeFeedback.prepare()
+                withAnimation(.easeInOut(duration: 4.2).repeatForever(autoreverses: true)) {
+                    floatPhase = true
+                }
             }
             .onDisappear { snapTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
@@ -559,22 +563,28 @@ struct AlbumCarouselView: View {
     private func cardView(i: Int, geo: GeometryProxy) -> some View {
         let frac     = CGFloat(i) - pos
         let af       = abs(Double(frac))
-        let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
-        let totalH   = cardSize + reflectGap + reflectH
+        let effectiveAnglePerUnit = isImmersive ? 54.0 : anglePerUnit
+        let effectiveMaxAngle = isImmersive ? 76.0 : maxAngle
+        let angle    = Angle(degrees: min(af * effectiveAnglePerUnit, effectiveMaxAngle) * (frac > 0 ? -1 : 1))
+        let effectiveReflectGap = isImmersive ? 10.0 : reflectGap
+        let totalH   = cardSize + CGFloat(effectiveReflectGap) + reflectH
         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        let immersiveDepthScale = af < 0.5 ? 1.0 : max(0.70, 1.0 - af * 0.14)
         let immersiveScale = isImmersive
-            ? immersiveFitScale * (af < 0.5 ? 1.0 : 0.94)
+            ? immersiveFitScale * immersiveDepthScale
             : 1.0
-        let xSpacing = isImmersive ? spacing * 0.92 : spacing
+        let xSpacing = isImmersive ? spacing * 0.96 : spacing
         let xPos     = geo.size.width / 2 + frac * xSpacing
         // 沉浸时以“封面 + 倒影”的完整高度作为定位基准，整体垂直居中。
         // 仅将沉浸模式的封面与倒影整体轻微下移，其他尺寸与透视参数保持不变。
         let yPos     = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
-        let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
+        let scale    = CGFloat(max(isImmersive ? 0.54 : 0.68, 1.0 - af * (isImmersive ? 0.17 : 0.13)))
         let depth    = CGFloat(min(1.0, af))
-        let vertical = depth * 9
-        let dim      = CGFloat(min(0.68, af * 0.24))
-        let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
+        let vertical = depth * (isImmersive ? 12 : 9)
+        let dim      = CGFloat(min(isImmersive ? 0.78 : 0.68, af * (isImmersive ? 0.30 : 0.24)))
+        let saturation = CGFloat(max(0.42, 1.0 - af * (isImmersive ? 0.17 : 0.12)))
+        let depthBlur = isImmersive ? min(1.35, max(0, af - 0.65) * 0.62) : 0
+        let centerFloat = isImmersive && af < 0.5 && floatPhase ? CGFloat(1) : CGFloat(0)
         let isNear   = af < 0.5
         let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
         let isCenterCard = af < 0.5
@@ -621,12 +631,12 @@ struct AlbumCarouselView: View {
                         )
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity(isNear ? 0.68 : 0.34),
-                        radius: isNear ? 28 : 15,
+                .shadow(color: .black.opacity(isNear ? (isImmersive ? 0.82 : 0.68) : 0.42),
+                        radius: isNear ? (isImmersive ? 36 : 28) : 18,
                         x: 0,
-                        y: isNear ? 16 : 8)
-                .shadow(color: .white.opacity(isNear ? 0.075 : 0.025),
-                        radius: isNear ? 10 : 5,
+                        y: isNear ? (isImmersive ? 22 : 16) : 10)
+                .shadow(color: .white.opacity(isNear ? (isImmersive ? 0.11 : 0.075) : 0.018),
+                        radius: isNear ? (isImmersive ? 14 : 10) : 4,
                         x: 0,
                         y: -2)
 
@@ -640,7 +650,7 @@ struct AlbumCarouselView: View {
                 .saturation(max(0.78, saturation * 0.94))
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
-                .blur(radius: 0.10 + af * 0.18)
+                .blur(radius: 0.16 + af * (isImmersive ? 0.34 : 0.18))
                 .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0))
                 .mask {
                     LinearGradient(
@@ -655,16 +665,18 @@ struct AlbumCarouselView: View {
                         endPoint:   .bottom
                     )
                 }
-                .padding(.top, cardSize + reflectGap)
+                .padding(.top, cardSize + CGFloat(effectiveReflectGap))
                 .allowsHitTesting(false)
         }
         .frame(width: cardSize, height: totalH)
         .rotation3DEffect(angle,
                           axis: (x: 0, y: 1, z: 0),
                           anchor: UnitPoint(x: 0.5, y: pivotY),
-                          perspective: 0.72)
-        .scaleEffect(scale * pop * immersiveScale)
-        .offset(y: isImmersive ? vertical * 0.72 : vertical)
+                          anchorZ: isImmersive ? -CGFloat(af) * 92 : 0,
+                          perspective: isImmersive ? 0.40 : 0.72)
+        .scaleEffect(scale * pop * immersiveScale * (centerFloat > 0 ? 1.004 : 1.0))
+        .offset(y: (isImmersive ? vertical * 0.72 : vertical) - centerFloat * 1.2)
+        .blur(radius: depthBlur)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
