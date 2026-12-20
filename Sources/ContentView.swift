@@ -120,8 +120,12 @@ struct ContentView: View {
         }
         .onChange(of: store.autoLandscapePlayback) { enabled in
             if enabled {
-                if player.isPlaying { requestPlaybackLandscape() }
+                if player.isPlaying {
+                    requestPlaybackLandscape()
+                    scheduleImmersiveHide()
+                }
             } else {
+                restoreImmersiveUI()
                 releaseToSystemOrientation()
             }
         }
