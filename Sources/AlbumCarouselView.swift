@@ -528,6 +528,7 @@ struct AlbumCarouselView: View {
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var snapTask: Task<Void, Never>?
+    @State private var gravityWatchTask: Task<Void, Never>?
     @StateObject private var gravityMotion = GravityCarouselMotion()
 
     private let cardSize:     CGFloat = 240
@@ -583,9 +584,12 @@ struct AlbumCarouselView: View {
                 syncPos()
                 SwipeFeedback.prepare()
                 updateGravityAvailability()
+                startGravityAvailabilityMonitor()
             }
             .onDisappear {
                 snapTask?.cancel()
+                gravityWatchTask?.cancel()
+                gravityWatchTask = nil
                 gravityMotion.stop()
             }
             .onChange(of: isGravityEnabled) { _ in updateGravityAvailability() }
@@ -818,6 +822,18 @@ struct AlbumCarouselView: View {
             }
     }
 
+    /// 持续观察真实窗口方向，而不是依赖 SwiftUI 尺寸类别回调。
+    /// 自动播放首次从竖屏切换横屏时，即使视图没有重建，也能及时启动传感器。
+    private func startGravityAvailabilityMonitor() {
+        gravityWatchTask?.cancel()
+        gravityWatchTask = Task { @MainActor in
+            while !Task.isCancelled {
+                updateGravityAvailability()
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+    }
+
     private func updateGravityAvailability() {
         guard isGravityEnabled, isLandscapeInterfaceActive, !isDragging else {
             gravityMotion.stop()
@@ -843,7 +859,7 @@ struct AlbumCarouselView: View {
         }
 
         // 倾斜角度映射为连续速度；每次传感器采样只推进少量进度。
-        let delta = value * 0.24
+        let delta = value * 0.32
         let next = min(max(pos + delta, 0), CGFloat(albums.count - 1))
         guard abs(next - pos) > 0.0001 else { return }
         var transaction = Transaction()
