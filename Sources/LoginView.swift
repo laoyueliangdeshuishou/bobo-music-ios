@@ -154,7 +154,7 @@ struct LoginView: View {
     }
 }
 
-/// Compact liquid-glass switch used by the account settings panel.
+/// Neutral liquid-glass switch used by the account settings panel.
 private struct LiquidGlassToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 16) {
@@ -165,68 +165,73 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
             Spacer(minLength: 8)
 
             Button {
-                withAnimation(.interpolatingSpring(stiffness: 190, damping: 17)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.68)) {
                     configuration.isOn.toggle()
                 }
             } label: {
                 ZStack {
                     Capsule()
                         .fill(configuration.isOn
-                              ? Color(red: 0.18, green: 0.72, blue: 0.68).opacity(0.42)
-                              : Color(red: 0.18, green: 0.20, blue: 0.24).opacity(0.62))
+                              ? Color.white.opacity(0.24)
+                              : Color(red: 0.12, green: 0.13, blue: 0.15).opacity(0.72))
                         .background(.ultraThinMaterial, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.42), .white.opacity(0.08)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    ),
-                                    lineWidth: 0.8
-                                )
-                        }
                         .overlay {
                             Capsule()
                                 .fill(
                                     LinearGradient(
-                                        colors: [.white.opacity(0.12), .clear, .black.opacity(0.12)],
+                                        colors: configuration.isOn
+                                            ? [.white.opacity(0.48), .white.opacity(0.12), .black.opacity(0.07)]
+                                            : [.white.opacity(0.19), .white.opacity(0.035), .black.opacity(0.20)],
                                         startPoint: .top,
                                         endPoint: .bottom
                                     )
                                 )
-                                .padding(1)
+                                .padding(0.8)
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [.white.opacity(configuration.isOn ? 0.62 : 0.28),
+                                                 .white.opacity(0.08),
+                                                 .black.opacity(0.16)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.7
+                                )
                         }
 
                     Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [.white.opacity(0.98), Color(red: 0.88, green: 0.93, blue: 0.95).opacity(0.88)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        .fill(.regularMaterial)
+                        .overlay {
+                            Circle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.96), .white.opacity(0.56), .white.opacity(0.22)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                        }
                         .overlay(alignment: .top) {
-                            Capsule()
-                                .fill(.white.opacity(0.72))
-                                .frame(width: 11, height: 3)
+                            Ellipse()
+                                .fill(.white.opacity(0.76))
+                                .frame(width: 13, height: 4)
+                                .blur(radius: 1.1)
                                 .padding(.top, 4)
                         }
                         .overlay {
-                            Circle().strokeBorder(.white.opacity(0.8), lineWidth: 0.6)
+                            Circle()
+                                .strokeBorder(.white.opacity(0.76), lineWidth: 0.65)
                         }
-                        .shadow(color: .black.opacity(0.32), radius: 3, x: 0, y: 2)
-                        .frame(width: 22, height: 22)
-                        .scaleEffect(x: configuration.isOn ? 1.08 : 1, y: 1)
-                        .offset(x: configuration.isOn ? 11 : -11)
+                        .shadow(color: .black.opacity(0.28), radius: 3.5, x: 0, y: 2)
+                        .frame(width: 24, height: 24)
+                        .scaleEffect(x: configuration.isOn ? 1.16 : 1.0, y: 1.0)
+                        .offset(x: configuration.isOn ? 16 : -16)
                 }
-                .frame(width: 54, height: 32)
-                .shadow(
-                    color: configuration.isOn ? Color.teal.opacity(0.22) : .black.opacity(0.16),
-                    radius: configuration.isOn ? 7 : 4,
-                    x: 0,
-                    y: 2
-                )
+                .frame(width: 62, height: 32)
+                .shadow(color: .black.opacity(0.18), radius: 3, x: 0, y: 2)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -235,7 +240,7 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
             .accessibilityAddTraits(.isButton)
         }
         .frame(minHeight: 42)
-        .animation(.interpolatingSpring(stiffness: 190, damping: 17), value: configuration.isOn)
+        .animation(.spring(response: 0.34, dampingFraction: 0.68), value: configuration.isOn)
     }
 }
 
