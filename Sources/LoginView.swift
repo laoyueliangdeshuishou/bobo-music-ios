@@ -6,10 +6,7 @@ struct LoginView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = QRLoginModel()
-    @State private var showClearCacheConfirmation = false
-    @State private var pendingClearAudioOnly = false
-    @State private var isClearingCache = false
-    @State private var isClearingAudioCache = false
+    @State private var showLogoutConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -17,7 +14,7 @@ struct LoginView: View {
             Color(red: 0.08, green: 0.06, blue: 0.1).ignoresSafeArea()
             VStack(spacing: 20) {
                 HStack {
-                    Text(store.isLoggedIn ? "账号信息" : "扫码登录网易云音乐")
+                    Text(store.isLoggedIn ? "设置" : "扫码登录网易云音乐")
                         .font(.headline)
                         .foregroundColor(.white)
                     Spacer()
@@ -30,7 +27,8 @@ struct LoginView: View {
                 if store.isLoggedIn {
                     ScrollView(.vertical) {
                         accountView
-                            .padding(.vertical, 22)
+                            .padding(.top, 18)
+                            .padding(.bottom, 24)
                     }
                 } else {
                     Spacer()
@@ -48,171 +46,49 @@ struct LoginView: View {
         }
         .onDisappear { model.stop() }
         }
+        .presentationDetents(store.isLoggedIn ? [.height(400), .large] : [.large])
     }
 
     private var accountView: some View {
-        VStack(spacing: 16) {
-            Group {
-                if store.avatarUrl.isEmpty {
-                    Image(systemName: "person.crop.circle.fill")
-                        .font(.system(size: 88))
-                        .foregroundColor(.white.opacity(0.9))
-                } else {
-                    Cover(key: store.avatarUrl)
-                        .frame(width: 88, height: 88)
-                        .clipShape(Circle())
+        VStack(spacing: 24) {
+            VStack(spacing: 12) {
+                Group {
+                    if store.avatarUrl.isEmpty {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 88))
+                            .foregroundColor(.white.opacity(0.9))
+                    } else {
+                        Cover(key: store.avatarUrl)
+                            .frame(width: 88, height: 88)
+                            .clipShape(Circle())
+                    }
                 }
+                Text(store.username.isEmpty ? "用户" : store.username)
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.white)
             }
-            Text(store.username.isEmpty ? "用户" : store.username)
-                .font(.title2)
-                .fontWeight(.semibold)
+
+            Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
+                .tint(.white)
                 .foregroundColor(.white)
-
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("自动同步播放历史", isOn: $store.autoSyncPlayHistory)
-                    .tint(.white)
-                    .foregroundColor(.white)
-                Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
-                    .tint(.white)
-                    .foregroundColor(.white)
-                Text(store.autoSyncPlayHistory
-                     ? store.playHistorySyncStatus
-                     : "已关闭自动同步")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.62))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(14)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-            .padding(.horizontal, 28)
-
-            cacheStatusView
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
                 .padding(.horizontal, 28)
 
-            Button("退出登录") { logout() }
+            Button("退出登录") { showLogoutConfirmation = true }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
                 .background(Color.red.opacity(0.3), in: Capsule())
                 .foregroundColor(.white)
-                .padding(.top, 8)
         }
-    }
-
-    private var cacheStatusView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("本地缓存")
-                .font(.headline)
-                .foregroundColor(.white)
-            cacheRow("歌曲资料", value: "\(store.cacheSnapshot.cachedSongCount) / \(store.cacheSnapshot.likedSongCount)")
-            cacheRow("专辑封面", value: "\(store.cacheSnapshot.cachedCoverCount) / \(store.cacheSnapshot.totalCoverCount)")
-            cacheRow("占用空间", value: Self.formattedBytes(store.cacheSnapshot.diskBytes))
-            cacheRow("已缓存音频", value: "\(store.audioCacheSnapshot.fileCount) 首")
-            cacheRow("音频缓存大小", value: Self.formattedBytes(store.audioCacheSnapshot.diskBytes))
-            cacheRow("最近同步", value: store.lastLibrarySyncDate?.formatted(date: .abbreviated, time: .shortened) ?? "暂无记录")
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("封面预加载")
-                    Spacer()
-                    Text(store.cacheSnapshot.totalCoverCount > 0
-                         && store.cacheSnapshot.cachedCoverCount >= store.cacheSnapshot.totalCoverCount
-                         ? "已完成"
-                         : (store.coverPreloadTotal > 0
-                            ? "\(store.coverPreloadCompleted) / \(store.coverPreloadTotal)"
-                            : "等待检查"))
-                        .monospacedDigit()
-                }
-                .font(.caption)
-                .foregroundColor(.white.opacity(0.78))
-                ProgressView(
-                    value: store.cacheSnapshot.totalCoverCount > 0
-                        && store.cacheSnapshot.cachedCoverCount >= store.cacheSnapshot.totalCoverCount
-                        ? 1
-                        : Double(store.coverPreloadCompleted),
-                    total: store.cacheSnapshot.totalCoverCount > 0
-                        && store.cacheSnapshot.cachedCoverCount >= store.cacheSnapshot.totalCoverCount
-                        ? 1
-                        : Double(max(store.coverPreloadTotal, 1))
-                )
-                .tint(.white)
-            }
-
-            Button {
-                pendingClearAudioOnly = true
-                showClearCacheConfirmation = true
-            } label: {
-                HStack {
-                    if isClearingAudioCache { ProgressView().tint(.white) }
-                    Text(isClearingAudioCache ? "正在清理音频…" : "清理音频缓存")
-                    Spacer()
-                    Image(systemName: "waveform.badge.minus")
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundColor(.red.opacity(0.95))
-                .padding(.top, 4)
-            }
-            .disabled(isClearingAudioCache)
-
-            Button {
-                pendingClearAudioOnly = false
-                showClearCacheConfirmation = true
-            } label: {
-                HStack {
-                    if isClearingCache { ProgressView().tint(.white) }
-                    Text(isClearingCache ? "正在清理…" : "清理歌曲资料与封面")
-                    Spacer()
-                    Image(systemName: "trash")
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundColor(.red.opacity(0.95))
-                .padding(.top, 4)
-            }
-            .disabled(isClearingCache)
-        }
-        .padding(14)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-        .onAppear {
-            Task {
-                await store.refreshLibraryCacheStatus()
-                await store.refreshAudioCacheStatus()
-            }
-        }
-        .alert(pendingClearAudioOnly ? "清理音频缓存？" : "清理歌曲资料与封面？",
-               isPresented: $showClearCacheConfirmation) {
+        .alert("退出登录？", isPresented: $showLogoutConfirmation) {
             Button("取消", role: .cancel) {}
-            Button("确认清理", role: .destructive) {
-                if pendingClearAudioOnly {
-                    isClearingAudioCache = true
-                    Task {
-                        await store.clearAudioCache()
-                        isClearingAudioCache = false
-                    }
-                } else {
-                    isClearingCache = true
-                    Task {
-                        await store.clearLibraryCache()
-                        isClearingCache = false
-                    }
-                }
-            }
+            Button("退出登录", role: .destructive) { logout() }
         } message: {
-            Text(pendingClearAudioOnly
-                 ? "将清理已缓存的歌曲音频。当前正在播放的音频文件会暂时保留，切歌或停止后释放。"
-                 : "将删除当前账号保存的歌曲资料和本地封面，不会取消网易云收藏。下次同步时会重新建立缓存。")
+            Text("退出后需要重新扫码登录。")
         }
-    }
-
-    private func cacheRow(_ title: String, value: String) -> some View {
-        HStack {
-            Text(title).foregroundColor(.white.opacity(0.68))
-            Spacer()
-            Text(value).foregroundColor(.white).monospacedDigit()
-        }
-        .font(.caption)
-    }
-
-    private static func formattedBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private var qrView: some View {
