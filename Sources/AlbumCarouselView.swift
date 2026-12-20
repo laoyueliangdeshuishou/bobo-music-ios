@@ -464,6 +464,7 @@ struct AlbumCarouselView: View {
     /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
     var isImmersive: Bool = false
+    var onUserInteraction: () -> Void = {}
     @EnvironmentObject private var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -669,6 +670,7 @@ struct AlbumCarouselView: View {
     // MARK: 点击处理
 
     private func handleTap(i: Int) {
+        onUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
         if af >= 0.5 { animateTo(i) }
@@ -686,6 +688,7 @@ struct AlbumCarouselView: View {
         DragGesture(minimumDistance: 8)
             .onChanged { v in
                 if !isDragging {
+                    onUserInteraction()
                     isDragging   = true
                     snapTask?.cancel()
                     dragStartPos = pos
