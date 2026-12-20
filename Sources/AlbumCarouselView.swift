@@ -568,7 +568,8 @@ struct AlbumCarouselView: View {
         let xSpacing = isImmersive ? spacing * 0.92 : spacing
         let xPos     = geo.size.width / 2 + frac * xSpacing
         // 沉浸时以“封面 + 倒影”的完整高度作为定位基准，整体垂直居中。
-        let yPos     = geo.size.height / 2 + (isImmersive ? 0 : -totalH * 0.08)
+        // 仅将沉浸模式的封面与倒影整体轻微下移，其他尺寸与透视参数保持不变。
+        let yPos     = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
         let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
         let depth    = CGFloat(min(1.0, af))
         let vertical = depth * 9
