@@ -832,7 +832,7 @@ struct AlbumCarouselView: View {
         }
 
         // 倾斜角度映射为连续速度；每次传感器采样只推进少量进度。
-        let delta = value * 0.032
+        let delta = value * 0.10
         let next = min(max(pos + delta, 0), CGFloat(albums.count - 1))
         guard abs(next - pos) > 0.0001 else { return }
         var transaction = Transaction()
@@ -842,6 +842,8 @@ struct AlbumCarouselView: View {
             let nextCenter = Int(next.rounded())
             if nextCenter != center {
                 center = nextCenter
+                // 重力滑动跨过每张封面时保留与手指滑动一致的触感和轻微点击音。
+                SwipeFeedback.tick()
                 prefetch(around: nextCenter, direction: value > 0 ? 1 : -1)
             }
         }
