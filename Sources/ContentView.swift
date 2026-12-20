@@ -83,8 +83,8 @@ struct ContentView: View {
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
         .simultaneousGesture(TapGesture(count: 2).onEnded {
             if isImmersiveHidden {
-                immersiveUIHeldUntilDoubleTap = true
                 revealImmersiveUI(reschedule: false)
+                immersiveUIHeldUntilDoubleTap = true
             } else if immersiveUIHeldUntilDoubleTap {
                 immersiveUIHeldUntilDoubleTap = false
                 withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
@@ -215,6 +215,7 @@ struct ContentView: View {
     }
 
     private func restoreImmersiveUI() {
+        immersiveUIHeldUntilDoubleTap = false
         immersiveTask?.cancel()
         immersiveTask = nil
         guard isImmersiveHidden else { return }
