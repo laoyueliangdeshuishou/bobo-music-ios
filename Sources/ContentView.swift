@@ -180,8 +180,9 @@ struct ContentView: View {
     }
 
     private var gravityCarouselIsActive: Bool {
-        store.gravityCarouselEnabled && scenePhase == .active &&
-        isLandscapeInterfaceActive && !store.albums.isEmpty
+        // 先把“功能已开启且 App 在前台”传给轮播；实际横屏状态由轮播内的
+        // 方向监测器持续判断，避免首次自动旋转时错过启动时机。
+        store.gravityCarouselEnabled && scenePhase == .active && !store.albums.isEmpty
     }
 
     private var canUseImmersiveMode: Bool {
