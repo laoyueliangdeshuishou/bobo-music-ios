@@ -27,9 +27,8 @@ final class AppStore: ObservableObject {
     @Published var currentSong: NeteaseSong? = nil
     @Published var isLoading = false
     @Published var errorText = ""
-    @Published var autoSyncPlayHistory = UserDefaults.standard.object(forKey: "netease_auto_sync_play_history") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(autoSyncPlayHistory, forKey: "netease_auto_sync_play_history") }
-    }
+    /// 播放历史自动同步在后台始终开启，不提供界面开关，也不读取旧的关闭状态。
+    let autoSyncPlayHistory = true
     @Published var autoLandscapePlayback = UserDefaults.standard.object(forKey: "bobo_auto_landscape_playback") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoLandscapePlayback, forKey: "bobo_auto_landscape_playback") }
     }
