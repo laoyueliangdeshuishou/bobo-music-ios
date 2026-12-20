@@ -101,12 +101,18 @@ struct ContentView: View {
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            if isPlaying && store.autoLandscapePlayback {
-                requestPlaybackLandscape()
-                scheduleImmersiveHide()
-            } else {
+            if isPlaying {
+                store.isAutomaticTrackTransition = false
+                if store.autoLandscapePlayback {
+                    requestPlaybackLandscape()
+                    scheduleImmersiveHide()
+                }
+            } else if !store.isAutomaticTrackTransition {
                 restoreImmersiveUI()
             }
+        }
+        .onChange(of: store.isAutomaticTrackTransition) { transitioning in
+            if !transitioning && !player.isPlaying { restoreImmersiveUI() }
         }
         .onChange(of: store.autoHideLandscapeUI) { enabled in
             if enabled { scheduleImmersiveHide() } else { restoreImmersiveUI() }

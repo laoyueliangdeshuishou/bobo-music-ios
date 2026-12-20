@@ -37,6 +37,7 @@ final class AppStore: ObservableObject {
     }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
+    @Published private(set) var isAutomaticTrackTransition = false
     enum TrackChangeOrigin { case manual, automatic }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
     @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
@@ -208,7 +209,12 @@ final class AppStore: ObservableObject {
     }
 
     func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {
-        if origin == .manual { manualTrackChangeToken += 1 }
+        if origin == .manual {
+            manualTrackChangeToken += 1
+            isAutomaticTrackTransition = false
+        } else {
+            isAutomaticTrackTransition = true
+        }
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         currentSong = song
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
@@ -216,6 +222,7 @@ final class AppStore: ObservableObject {
         Task { @MainActor in
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
                 errorText = "暂时无法播放这首歌"
+                isAutomaticTrackTransition = false
                 CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                 return
             }
