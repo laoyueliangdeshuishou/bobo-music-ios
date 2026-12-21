@@ -232,31 +232,6 @@ final class NeteaseAPI {
         return trackIds.compactMap { byId[$0] }
     }
 
-    /// 只读查询网易云听歌足迹。接口数据用于核验服务端是否实际累计，不会修改统计。
-    func fetchListenStats(year: Int) async throws -> [String: String] {
-        var result: [String: String] = [:]
-        let requests: [(String, String, [String: Any])] = [
-            ("total", "/listen/data/total", [:]),
-            ("week", "/listen/data/realtime/report", ["type": "week"]),
-            ("month", "/listen/data/realtime/report", ["type": "month"]),
-            ("monthRank", "/listen/data/song/play/rank", ["type": "month"]),
-            ("monthReport", "/listen/data/report", ["type": "month"]),
-            ("yearFootprint", "/listen/data/year/report", [:]),
-            ("yearReport", "/summary/annual", ["year": year])
-        ]
-        for (key, path, body) in requests {
-            do {
-                // 诊断查询保留原始响应（含非 200 code），不走统一业务校验。
-                let response = try await post(path: path, body: body, allowNon200Code: true)
-                let data = try JSONSerialization.data(withJSONObject: response, options: [.prettyPrinted, .sortedKeys])
-                result[key] = String(data: data, encoding: .utf8) ?? "无法显示响应"
-            } catch {
-                result[key] = "读取失败：\(error.localizedDescription)"
-            }
-        }
-        return result
-    }
-
     func fetchSongURL(id: Int) async throws -> URL? {
         let res = try await post(path: "/song/enhance/player/url",
                                  body: ["ids": [id], "br": 320000])

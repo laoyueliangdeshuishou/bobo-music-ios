@@ -40,15 +40,6 @@ final class AppStore: ObservableObject {
     /// 自动连播连续跳过无法播放歌曲的次数，成功起播或手动切歌清零；设上限防快速连跳失控。
     private var consecutiveAutoSkipFailures = 0
     enum TrackChangeOrigin { case manual, automatic }
-    @Published private(set) var playHistorySyncStatus = "等待播放开始"
-    @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
-        cachedSongCount: 0, likedSongCount: 0, cachedCoverCount: 0, totalCoverCount: 0, diskBytes: 0
-    )
-    @Published private(set) var coverPreloadCompleted = 0
-    @Published private(set) var coverPreloadTotal = 0
-    @Published private(set) var lastLibrarySyncDate: Date?
-    @Published private(set) var audioCacheSnapshot = AudioCacheSnapshot(fileCount: 0, diskBytes: 0)
-    private var audioCacheObserver: NSObjectProtocol?
 
     init() {
         // 锁屏/控制中心的"下一首""上一首"
@@ -79,11 +70,6 @@ final class AppStore: ObservableObject {
                 await self.submitPlayCompletion(songID: songID, playedSeconds: playedSeconds, expectedUID: expectedUID)
             }
         }
-        audioCacheObserver = NotificationCenter.default.addObserver(
-            forName: .boboAudioCacheDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in await self?.refreshAudioCacheStatus() }
-        }
     }
 
     private func submitPlayHistory(songID: Int, expectedUID: Int) async {
@@ -92,17 +78,8 @@ final class AppStore: ObservableObject {
               uid == expectedUID,
               NeteaseAPI.shared.savedUID == expectedUID,
               NeteaseAPI.shared.isLoggedIn() else { return }
-        playHistorySyncStatus = "正在同步最近播放…"
-        do {
-            try await NeteasePlayReporter.shared.enqueueStartAndSubmit(songID: songID, uid: expectedUID)
-            if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
-                playHistorySyncStatus = "开始播放事件已提交，等待官方记录核验"
-            }
-        } catch {
-            if uid == expectedUID {
-                playHistorySyncStatus = "开始播放同步失败：\(error.localizedDescription)"
-            }
-        }
+        // 失败不打扰用户：任务已入队，由 retryPendingPlayHistory 后续重试。
+        try? await NeteasePlayReporter.shared.enqueueStartAndSubmit(songID: songID, uid: expectedUID)
     }
 
     private func submitPlayCompletion(songID: Int, playedSeconds: Int, expectedUID: Int) async {
@@ -111,19 +88,9 @@ final class AppStore: ObservableObject {
               uid == expectedUID,
               NeteaseAPI.shared.savedUID == expectedUID,
               NeteaseAPI.shared.isLoggedIn() else { return }
-        playHistorySyncStatus = "正在提交实际播放时长…"
-        do {
-            try await NeteasePlayReporter.shared.enqueuePlayAndSubmit(
-                songID: songID, playedSeconds: playedSeconds, uid: expectedUID
-            )
-            if uid == expectedUID, NeteaseAPI.shared.savedUID == expectedUID {
-                playHistorySyncStatus = "播放时长事件已提交，等待网易云统计核验"
-            }
-        } catch {
-            if uid == expectedUID {
-                playHistorySyncStatus = "播放时长同步失败：\(error.localizedDescription)"
-            }
-        }
+        try? await NeteasePlayReporter.shared.enqueuePlayAndSubmit(
+            songID: songID, playedSeconds: playedSeconds, uid: expectedUID
+        )
     }
 
     func retryPendingPlayHistory() {
@@ -132,16 +99,7 @@ final class AppStore: ObservableObject {
               NeteaseAPI.shared.isLoggedIn() else { return }
         let expectedUID = uid
         Task { @MainActor in
-            do {
-                try await NeteasePlayReporter.shared.retryPending(uid: expectedUID)
-                if self.uid == expectedUID {
-                    self.playHistorySyncStatus = "待重试任务已处理"
-                }
-            } catch {
-                if self.uid == expectedUID {
-                    self.playHistorySyncStatus = "重试失败：\(error.localizedDescription)"
-                }
-            }
+            try? await NeteasePlayReporter.shared.retryPending(uid: expectedUID)
         }
     }
 
@@ -169,50 +127,6 @@ final class AppStore: ObservableObject {
 
     func saveCache(uid: Int, songs list: [NeteaseSong]) {
         PersistentLibraryCache.saveSongs(list, uid: uid)
-    }
-
-    func recordLibrarySync(uid: Int) {
-        guard self.uid == uid else { return }
-        let date = Date()
-        UserDefaults.standard.set(date, forKey: "bobo_library_last_sync_\(uid)")
-        lastLibrarySyncDate = date
-    }
-
-    func updateCoverPreloadProgress(completed: Int, total: Int) {
-        coverPreloadCompleted = completed
-        coverPreloadTotal = total
-    }
-
-    func refreshLibraryCacheStatus() async {
-        let expectedUID = uid
-        guard expectedUID > 0 else { return }
-        let snapshot = await PersistentLibraryCache.snapshot(uid: expectedUID, songs: songs, albums: albums)
-        guard uid == expectedUID else { return }
-        cacheSnapshot = snapshot
-        lastLibrarySyncDate = UserDefaults.standard.object(forKey: "bobo_library_last_sync_\(expectedUID)") as? Date
-    }
-
-    func clearLibraryCache() async {
-        let expectedUID = uid
-        guard expectedUID > 0 else { return }
-        await PersistentLibraryCache.clear(uid: expectedUID)
-        CoverCache.shared.clearMemoryCache()
-        guard uid == expectedUID else { return }
-        coverPreloadCompleted = 0
-        await refreshLibraryCacheStatus()
-    }
-
-    func refreshAudioCacheStatus() async {
-        audioCacheSnapshot = await AudioFileCache.shared.snapshot()
-    }
-
-    func clearAudioCache() async {
-        await AudioFileCache.shared.clear()
-        await refreshAudioCacheStatus()
-    }
-
-    func songsForAlbum(id: Int) -> [NeteaseSong] {
-        songs.filter { $0.albumId == id }
     }
 
     func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {

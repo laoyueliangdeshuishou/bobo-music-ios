@@ -1,11 +1,6 @@
 import Foundation
 import CryptoKit
 
-struct AudioCacheSnapshot: Equatable {
-    let fileCount: Int
-    let diskBytes: Int64
-}
-
 enum AudioCachePriority: Int, Sendable {
     case background = 0
     case playing = 10
@@ -146,7 +141,6 @@ actor AudioFileCache {
             totalCachedBytes -= entry.fileSize
             records[key] = nil
             saveIndex()
-            notifyChanged()
             return nil
         }
         let size = actualSize(at: url)
@@ -158,7 +152,6 @@ actor AudioFileCache {
                 fileSize: size, cachedAt: entry.cachedAt
             )
             saveIndex()
-            notifyChanged()
         }
         return url
     }
@@ -259,7 +252,6 @@ actor AudioFileCache {
             )
             totalCachedBytes += finalSize
             saveIndex()
-            notifyChanged()
         } catch {
             if let stagingURL { try? fileManager.removeItem(at: stagingURL) }
         }
@@ -311,20 +303,7 @@ actor AudioFileCache {
             totalCachedBytes -= candidate.size
         }
         saveIndex()
-        notifyChanged()
         return totalCachedBytes + incomingBytes <= Self.maximumBytes
-    }
-
-    func snapshot() -> AudioCacheSnapshot {
-        var total: Int64 = 0
-        var count = 0
-        for entry in records.values {
-            let url = fileURL(for: entry)
-            guard fileManager.fileExists(atPath: url.path) else { continue }
-            total += actualSize(at: url)
-            count += 1
-        }
-        return AudioCacheSnapshot(fileCount: count, diskBytes: total)
     }
 
     /// 清理时保留当前正在播放的文件；该曲切走/停止后再释放受保护文件。
@@ -333,7 +312,6 @@ actor AudioFileCache {
         clearRequested = true
         removeAllExceptActivePlayback()
         saveIndex()
-        notifyChanged()
     }
 
     private func removeAllExceptActivePlayback() {
@@ -343,14 +321,6 @@ actor AudioFileCache {
             records[entry.key] = nil
         }
         saveIndex()
-        notifyChanged()
     }
 
-    private func notifyChanged() {
-        NotificationCenter.default.post(name: .boboAudioCacheDidChange, object: nil)
-    }
-}
-
-extension Notification.Name {
-    static let boboAudioCacheDidChange = Notification.Name("BOBOMusicAudioCacheDidChange")
 }
