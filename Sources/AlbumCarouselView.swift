@@ -397,19 +397,15 @@ final class CoverCache {
 
 // MARK: - 封面组件
 
-struct Cover: View {
-    let key: String
-    var placeholderTint: Color = .white.opacity(0.5)
-    @State private var thumbnail: UIImage?
-    @State private var image: UIImage?
-
-    private var displayedImage: UIImage? { image ?? thumbnail }
+/// 纯展示的封面图（占位底 + 图片），不持有加载任务，供主封面与倒影共用同一 UIImage。
+private struct CoverImage: View {
+    let image: UIImage?
 
     var body: some View {
         ZStack {
             Rectangle().fill(Color(white: 0.13).opacity(0.32))
-            if let displayedImage {
-                Image(uiImage: displayedImage)
+            if let image {
+                Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
                     .transition(.opacity)
@@ -425,6 +421,90 @@ struct Cover: View {
             }
         }
         .clipped()
+    }
+}
+
+/// 轮播单卡的封面加载容器：一份加载任务同时供给主封面与倒影，避免重复下载/解码。
+/// 侧卡只加载 520px 缩略图；仅中心卡在停留约 150ms 后才升级原图，
+/// 快速甩过中心不停留的卡不触发原图下载，不与音频流抢带宽。
+/// 已缓存/已加载的原图直接显示，离开中心不降级，避免闪烁。
+private struct CardCover<Content: View>: View {
+    let key: String
+    let isCenter: Bool
+    @ViewBuilder let content: (UIImage?) -> Content
+    @State private var thumbnail: UIImage?
+    @State private var image: UIImage?
+    /// 当前 thumbnail/image 对应的 key；key 变化（换歌单）时清掉旧图，避免串图。
+    @State private var loadedKey: String?
+
+    private var displayedImage: UIImage? { image ?? thumbnail }
+
+    var body: some View {
+        content(displayedImage)
+            .task(id: "\(isCenter)-\(key)") {
+                let startedAt = Date()
+                let cache = CoverCache.shared
+                if loadedKey != key {
+                    loadedKey = key
+                    thumbnail = nil
+                    image = nil
+                }
+                // 已缓存原图直接显示（不产生新流量），侧卡也不例外。
+                if let cached = cache.cached(key) {
+                    if image !== cached {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            image = cached
+                            thumbnail = cached
+                        }
+                    }
+                    return
+                }
+                if thumbnail == nil, let cachedThumbnail = cache.cachedThumbnail(key) {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        thumbnail = cachedThumbnail
+                    }
+                }
+                if thumbnail == nil, let quick = await cache.loadThumbnail(key) {
+                    guard !Task.isCancelled, loadedKey == key else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        thumbnail = quick
+                    }
+                }
+                // 侧卡到此为止，只用缩略图；已加载的原图保留不降级。
+                guard isCenter, image == nil, !Task.isCancelled else { return }
+                // 升原图前等满约 150ms（从成为中心卡算起），甩过不停留则任务被取消。
+                let elapsed = Date().timeIntervalSince(startedAt)
+                if elapsed < 0.15 {
+                    try? await Task.sleep(nanoseconds: UInt64((0.15 - elapsed) * 1_000_000_000))
+                }
+                guard !Task.isCancelled, loadedKey == key else { return }
+                if let cached = cache.cached(key) {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        image = cached
+                        thumbnail = cached
+                    }
+                    return
+                }
+                if let highResolution = await cache.load(key) {
+                    guard !Task.isCancelled, loadedKey == key else { return }
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        image = highResolution
+                    }
+                }
+            }
+    }
+}
+
+struct Cover: View {
+    let key: String
+    var placeholderTint: Color = .white.opacity(0.5)
+    @State private var thumbnail: UIImage?
+    @State private var image: UIImage?
+
+    private var displayedImage: UIImage? { image ?? thumbnail }
+
+    var body: some View {
+        CoverImage(image: displayedImage)
         .task(id: key) {
             let cache = CoverCache.shared
             if let cached = cache.cached(key) {
@@ -582,9 +662,10 @@ struct AlbumCarouselView: View {
         let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
         let reflectionVisible = isPortraitLayout || transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
 
+        CardCover(key: albums[i].coverUrl, isCenter: isCenterCard) { coverImage in
         ZStack(alignment: .top) {
             // 主封面
-            Cover(key: albums[i].coverUrl)
+            CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .saturation(saturation)
@@ -630,8 +711,8 @@ struct AlbumCarouselView: View {
                         x: 0,
                         y: -2)
 
-            // 倒影
-            Cover(key: albums[i].coverUrl)
+            // 倒影（复用主封面同一 UIImage，不再单独挂加载任务）
+            CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
                 .scaleEffect(y: -1)
                 .frame(height: reflectH, alignment: .top)
@@ -657,6 +738,7 @@ struct AlbumCarouselView: View {
                 }
                 .padding(.top, cardSize + reflectGap)
                 .allowsHitTesting(false)
+        }
         }
         .frame(width: cardSize, height: totalH)
         .rotation3DEffect(angle,
