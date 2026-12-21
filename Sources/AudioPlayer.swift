@@ -33,6 +33,7 @@ final class AudioPlayer: ObservableObject {
     private var inflight: [Int: Task<URL?, Never>] = [:]
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
+    private var assetStamps: [URL: Date] = [:]
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var nowPlayingKey = ""
     private var cacheSourceURL: URL?
@@ -642,6 +643,8 @@ final class AudioPlayer: ObservableObject {
     /// 主动清除某首歌的 URL 缓存，下次 address(for:) 会强制重拉地址。
     /// 在回到前台检测到 item 失败时调用，确保重播时拿到新鲜 URL。
     func evictAddress(for id: Int) {
+        // 地址失效时对应预热 asset 一并淘汰，避免 play() 复用到过期签名地址。
+        if let url = urls[id] { evictAsset(for: url) }
         urls.removeValue(forKey: id)
         stamps.removeValue(forKey: id)
         inflight[id]?.cancel()
@@ -669,19 +672,38 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 音频资源预热（提前建立连接、读取头部信息）
 
+    // 预热 asset 的新鲜度上限：留出余量小于签名 URL 的 urlCacheTTL（20 分钟），
+    // 超过则视为可能过期，play() 时丢弃新建。
+    private let warmedAssetTTL: TimeInterval = 15 * 60
+
+    private func evictAsset(for url: URL) {
+        assets.removeValue(forKey: url)
+        assetStamps.removeValue(forKey: url)
+        assetOrder.removeAll { $0 == url }
+    }
+
     /// 解析地址后,为该歌曲预热 AVURLAsset,切歌时可更快起播
     func warmAsset(for id: Int) {
         Task {
             guard let url = await address(for: id) else { return }
-            if assets[url] != nil { return }
+            if assets[url] != nil {
+                // 已有新鲜预热直接复用；过期则淘汰后重新预热。
+                if Date().timeIntervalSince(assetStamps[url] ?? .distantPast) < warmedAssetTTL { return }
+                evictAsset(for: url)
+            }
             let asset = AVURLAsset(url: url)
             assets[url] = asset
+            assetStamps[url] = Date()
             assetOrder.append(url)
             if assetOrder.count > 6 {
-                let old = assetOrder.removeFirst()
-                assets[old] = nil
+                evictAsset(for: assetOrder[0])
             }
-            _ = try? await asset.load(.isPlayable)
+            // 预热失败或不可播时淘汰，别把坏 asset 留给 play() 复用；
+            // 仅当缓存里仍是本次 asset 时才删，避免误删期间新建的。
+            let playable = (try? await asset.load(.isPlayable)) ?? false
+            if !playable, assets[url] === asset {
+                evictAsset(for: url)
+            }
         }
     }
 
@@ -722,12 +744,18 @@ final class AudioPlayer: ObservableObject {
         isSeeking = false
         currentTime = 0
         duration = 0
-        // 切歌前清掉该 URL 对应的旧 asset 缓存，防止 URL 失效后复用已失效的 asset
-        if let idx = assetOrder.firstIndex(of: url) {
-            assetOrder.remove(at: idx)
-            assets.removeValue(forKey: url)
+        // 取出即消费预热 asset：从缓存移除的同时直接用于起播，复用预热的
+        // 连接与头部信息；一次性消费避免同一 asset 被后续重播反复复用。
+        // 超过新鲜度上限则丢弃新建，防止复用已失效的签名地址。
+        let warmed = assets.removeValue(forKey: url)
+        let warmedAt = assetStamps.removeValue(forKey: url)
+        assetOrder.removeAll { $0 == url }
+        let asset: AVURLAsset
+        if let warmed, Date().timeIntervalSince(warmedAt ?? .distantPast) < warmedAssetTTL {
+            asset = warmed
+        } else {
+            asset = AVURLAsset(url: url)
         }
-        let asset = assets[url] ?? AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20
         clearPlaybackItemObservers()
