@@ -24,6 +24,7 @@ final class AudioPlayer: ObservableObject {
     private var watchdogLastMediaTime: Double?
     private var watchdogLastProgressAt = Date()
     private var watchdogRetryCount = 0
+    private var watchdogTimer: Timer?
     private var handlingFailureItem: ObjectIdentifier?
     private let playbackStallTimeout: TimeInterval = 8
     private let bufferingStallTimeout: TimeInterval = 20
@@ -100,30 +101,53 @@ final class AudioPlayer: ObservableObject {
                     if s.isFinite { self.currentTime = max(0, s) }
                 }
                 self.updatePlaybackTracking(time.seconds)
-                self.checkPlaybackProgress(time.seconds)
             }
         }
     }
 
+    /// 墙钟看门狗：独立于媒体时间推进的 Timer。
+    /// 周期时间观察者随媒体时间触发，缓冲卡死/首帧未到时可能停来，
+    /// 故看门狗改由约 2 秒的墙钟 Timer 驱动；阈值与重试/跳歌逻辑不变。
+    private func startWatchdogTimer() {
+        guard watchdogTimer == nil else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.checkPlaybackProgress(self.player.currentTime().seconds)
+            }
+        }
+        // .common 模式保证滚动等 RunLoop 模式切换时仍能触发
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogTimer = timer
+    }
+
+    private func stopWatchdogTimer() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+    }
+
     /// 只在播放意图仍然有效时检测卡顿；缓冲状态给予更长等待时间。
     private func checkPlaybackProgress(_ mediaTime: Double) {
-        guard isPlaying, !isStopped, !isSeeking,
-              let item = player.currentItem,
-              item.status != .failed,
-              mediaTime.isFinite else {
+        guard isPlaying, !isStopped,
+              let item = player.currentItem else {
             watchdogLastMediaTime = nil
             watchdogLastProgressAt = Date()
             return
         }
 
         let now = Date()
-        if let previous = watchdogLastMediaTime {
-            if mediaTime - previous > 0.05 {
-                watchdogLastProgressAt = now
-                watchdogRetryCount = 0
+        // seek 中、媒体时间非有限或 item 已失败时不刷新「有进展」计时，
+        // 但仍走下面的超时判定：否则 seek 回调不回、首帧未到时
+        // 看门狗会被无限推迟，正是要防的无声卡死。
+        if !isSeeking, mediaTime.isFinite, item.status != .failed {
+            if let previous = watchdogLastMediaTime {
+                if mediaTime - previous > 0.05 {
+                    watchdogLastProgressAt = now
+                    watchdogRetryCount = 0
+                }
             }
+            watchdogLastMediaTime = mediaTime
         }
-        watchdogLastMediaTime = mediaTime
 
         let isWaitingForMedia = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             || item.status == .unknown
@@ -154,6 +178,7 @@ final class AudioPlayer: ObservableObject {
         let identifier = ObjectIdentifier(item)
         guard handlingFailureItem != identifier else { return }
         handlingFailureItem = identifier
+        stopWatchdogTimer()
 
         // 播放失败时清除当前歌曲的 URL 缓存，避免自动重试继续使用过期地址。
         if let trackID = trackingTrackID {
@@ -302,6 +327,9 @@ final class AudioPlayer: ObservableObject {
         seekGeneration += 1
         let gen = seekGeneration
         isSeeking = true
+        // seek 开始时重置看门狗计时，给 seek 一个完整超时周期；
+        // seek 挂死超过阈值仍会被墙钟看门狗判定。
+        resetPlaybackWatchdog()
         lastObservedMediaTime = nil
         seekTarget = target
         currentTime = target
@@ -313,6 +341,7 @@ final class AudioPlayer: ObservableObject {
                 guard let self, self.seekGeneration == gen else { return }
                 // 只有最后一次 seek 完成后才恢复读取真实进度
                 self.isSeeking = false
+                self.resetPlaybackWatchdog()
                 self.lastObservedMediaTime = self.isPlaying ? target : nil
                 self.currentTime = target
                 self.refreshNowPlayingState()
@@ -431,6 +460,7 @@ final class AudioPlayer: ObservableObject {
                     // 中断开始：标记 isPlaying=false，不要在这里 pause()
                     // AVAudioSession 中断期间 player 已被系统暂停
                     self.isPlaying = false
+                    self.stopWatchdogTimer()
                     CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                     self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
@@ -447,6 +477,7 @@ final class AudioPlayer: ObservableObject {
                         let actuallyPlaying = self.player.timeControlStatus != .paused
                         self.isPlaying = actuallyPlaying && self.player.currentItem != nil
                         if self.isPlaying {
+                            self.startWatchdogTimer()
                             CoverPreloadCoordinator.shared.setPlaybackBusy(true)
                             self.lastObservedMediaTime = nil
                             self.refreshNowPlayingState()
@@ -492,6 +523,7 @@ final class AudioPlayer: ObservableObject {
         let actuallyPlaying = player.timeControlStatus != .paused
         isPlaying = actuallyPlaying
         if isPlaying {
+            startWatchdogTimer()
             CoverPreloadCoordinator.shared.setPlaybackBusy(true)
             lastObservedMediaTime = nil
             refreshNowPlayingState()
@@ -615,6 +647,7 @@ final class AudioPlayer: ObservableObject {
         player.play()
         isStopped = false
         isPlaying = true
+        startWatchdogTimer()
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         refreshNowPlayingState()
         publishDuration(asset: asset, item: item)
@@ -624,6 +657,7 @@ final class AudioPlayer: ObservableObject {
 
     func pause() {
         finalizePlaybackTracking(reachedNaturalEnd: false)
+        stopWatchdogTimer()
         player.pause()
         isPlaying = false
         pendingResumeAfterInterruption = false
@@ -639,6 +673,7 @@ final class AudioPlayer: ObservableObject {
         player.play()
         isStopped = false
         isPlaying = true
+        startWatchdogTimer()
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         lastObservedMediaTime = nil
         refreshNowPlayingState()
@@ -650,6 +685,7 @@ final class AudioPlayer: ObservableObject {
 
     func stop() {
         finalizePlaybackTracking(reachedNaturalEnd: false)
+        stopWatchdogTimer()
         player.pause()
         player.replaceCurrentItem(with: nil)
         clearEndObserver()
@@ -694,6 +730,7 @@ final class AudioPlayer: ObservableObject {
                 // 先申请后台时间,再去取下一首的地址并起播
                 self.beginTransition()
                 self.finalizePlaybackTracking(reachedNaturalEnd: true)
+                self.stopWatchdogTimer()
                 self.isPlaying = false
                 self.onTrackEnded?()
             }
