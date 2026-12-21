@@ -33,6 +33,9 @@ final class NeteaseAPI {
 
     private init() {
         let config = URLSessionConfiguration.default
+        // 主接口默认 15 秒超时兜底：此前未设时单请求最长可挂约 60 秒，
+        // 锁屏自动连播的后台任务窗口（约 30 秒）内等不到地址就会被挂起。
+        config.timeoutIntervalForRequest = 15
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies    = true
         config.httpCookieStorage       = .shared
@@ -105,9 +108,13 @@ final class NeteaseAPI {
 
     /// - Parameter allowNon200Code: 为 true 时跳过 HTTP 状态与业务 code 校验，
     ///   原样返回响应。仅用于靠 code 区分状态的接口（二维码轮询）与诊断查询（听歌统计）。
-    func post(path: String, body: [String: Any], allowNon200Code: Bool = false) async throws -> [String: Any] {
+    /// - Parameter timeout: 单请求超时（秒），默认 15；取播放地址传更短，
+    ///   喜欢列表详情等大/慢请求传更长，避免误杀。
+    func post(path: String, body: [String: Any], allowNon200Code: Bool = false,
+              timeout: TimeInterval = 15) async throws -> [String: Any] {
         let url = URL(string: "https://music.163.com/weapi\(path)?csrf_token=\(csrfToken())")!
         var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
         req.httpMethod = "POST"
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -197,8 +204,9 @@ final class NeteaseAPI {
             let lid   = lists.first?["id"] as? Int
         else { throw APIError.failed("喜欢歌单列表缺失") }
 
+        // 详情一次拉 1000 首，响应大、弱网慢，给 30 秒避免误杀。
         let r2 = try await post(path: "/v3/playlist/detail",
-                                body: ["id": lid, "n": 1000, "s": 0])
+                                body: ["id": lid, "n": 1000, "s": 0], timeout: 30)
         guard let playlist = r2["playlist"] as? [String: Any] else {
             throw APIError.failed("喜欢歌单详情缺失")
         }
@@ -219,7 +227,7 @@ final class NeteaseAPI {
             let chunk = Array(missing[start..<min(start + 500, missing.count)])
             start += 500
             let c = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
-            let r = try await post(path: "/v3/song/detail", body: ["c": c])
+            let r = try await post(path: "/v3/song/detail", body: ["c": c], timeout: 30)
             for t in (r["songs"] as? [[String: Any]] ?? []) {
                 if let s = parseSong(t) { byId[s.id] = s }
             }
@@ -247,7 +255,7 @@ final class NeteaseAPI {
         for (key, path, body) in requests {
             do {
                 // 诊断查询保留原始响应（含非 200 code），不走统一业务校验。
-                let response = try await post(path: path, body: body, allowNon200Code: true)
+                let response = try await post(path: path, body: body, allowNon200Code: true, timeout: 30)
                 let data = try JSONSerialization.data(withJSONObject: response, options: [.prettyPrinted, .sortedKeys])
                 result[key] = String(data: data, encoding: .utf8) ?? "无法显示响应"
             } catch {
@@ -258,8 +266,21 @@ final class NeteaseAPI {
     }
 
     func fetchSongURL(id: Int) async throws -> URL? {
+        do {
+            return try await requestSongURL(id: id)
+        } catch let error as URLError
+            where error.code == .timedOut || error.code == .networkConnectionLost {
+            // 仅超时/断连重试一次：8 秒 × 2 总耗时约 16 秒，仍落在锁屏
+            // 自动连播的后台窗口内。业务错误与登录过期不重试，避免加重风控。
+            // 预热与正式切歌共用此逻辑；失败抛错由上层处理，不写地址缓存。
+            return try await requestSongURL(id: id)
+        }
+    }
+
+    private func requestSongURL(id: Int) async throws -> URL? {
+        // 取播放地址用 8 秒短超时：锁屏连播等不起默认的长挂起。
         let res = try await post(path: "/song/enhance/player/url",
-                                 body: ["ids": [id], "br": 320000])
+                                 body: ["ids": [id], "br": 320000], timeout: 8)
         guard
             let data   = res["data"] as? [[String: Any]],
             let urlStr = data.first?["url"] as? String, !urlStr.isEmpty,
