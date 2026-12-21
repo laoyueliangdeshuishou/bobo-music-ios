@@ -204,18 +204,19 @@ final class CoverPreloadCoordinator {
 final class CoverCache {
     static let shared = CoverCache()
 
-    private let fullStore = NSCache<NSString, UIImage>()
+    /// 800px 展示图（中心卡 / 锁屏共用同一份），按原始 coverUrl 索引。
+    private let displayStore = NSCache<NSString, UIImage>()
     private let thumbnailStore = NSCache<NSString, UIImage>()
 
     private init() {
-        fullStore.totalCostLimit = 128 * 1024 * 1024
+        displayStore.totalCostLimit = 128 * 1024 * 1024
         thumbnailStore.totalCostLimit = 48 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
         URLCache.shared.diskCapacity = 600 * 1024 * 1024
     }
 
     func cached(_ key: String) -> UIImage? {
-        fullStore.object(forKey: key as NSString)
+        displayStore.object(forKey: key as NSString)
     }
 
     func cachedThumbnail(_ key: String) -> UIImage? {
@@ -223,11 +224,11 @@ final class CoverCache {
     }
 
     func clearMemoryCache() {
-        fullStore.removeAllObjects()
+        displayStore.removeAllObjects()
         thumbnailStore.removeAllObjects()
     }
 
-    func thumbnailRequestURL(_ key: String) -> String { thumbnailURL(for: key) }
+    func thumbnailRequestURL(_ key: String) -> String { sizedCoverURL(for: key, pixelSize: 520) }
 
     /// 让当前中心、屏幕可见和滑动方向即将进入视野的封面拥有不同下载优先级。
     func updatePriorities(center: Int, predictedCenter: Int, albums: [NeteaseAlbum]) {
@@ -235,10 +236,11 @@ final class CoverCache {
         func assign(_ index: Int, _ priority: Int) {
             guard albums.indices.contains(index) else { return }
             let key = albums[index].coverUrl
-            values[key] = max(values[key, default: 0], priority)
-            // 缩略图下载用的是带 param 的 previewKey，必须一并写入，
-            // 否则可见缩略图查不到优先级（恒为 0），拖动时会被误丢弃。
-            let previewKey = thumbnailURL(for: key)
+            // 实际下载的是带 param 的 800px 展示图与 520px 缩略图 URL，
+            // 两者都必须登记，否则下载池查不到优先级（恒为 0），拖动时会被误丢弃。
+            let displayKey = sizedCoverURL(for: key, pixelSize: 800)
+            values[displayKey] = max(values[displayKey, default: 0], priority)
+            let previewKey = sizedCoverURL(for: key, pixelSize: 520)
             values[previewKey] = max(values[previewKey, default: 0], priority)
         }
         assign(center, 1000)
@@ -253,14 +255,15 @@ final class CoverCache {
         Task { await CoverDataPool.shared.setPriorities(values) }
     }
 
-    /// 网易云 CDN 支持 param=宽y高；独立下载 520px 预览，不再等待原图完整传输。
-    private func thumbnailURL(for key: String) -> String {
+    /// 网易云 CDN 支持 param=宽y高，按目标像素尺寸限流下载，不再传原图；
+    /// 非网易云域名无法限流，回退原始 URL（仅靠解码上限省内存）。
+    private func sizedCoverURL(for key: String, pixelSize: Int) -> String {
         guard var components = URLComponents(string: key),
               let host = components.host?.lowercased(),
               host.hasSuffix("music.126.net") else { return key }
         var items = components.queryItems ?? []
         items.removeAll { $0.name == "param" }
-        items.append(URLQueryItem(name: "param", value: "520y520"))
+        items.append(URLQueryItem(name: "param", value: "\(pixelSize)y\(pixelSize)"))
         components.queryItems = items
         return components.url?.absoluteString ?? key
     }
@@ -272,7 +275,7 @@ final class CoverCache {
         if let image = cachedThumbnail(key) { return image }
         if let image = cached(key) { return image }
 
-        let previewKey = thumbnailURL(for: key)
+        let previewKey = sizedCoverURL(for: key, pixelSize: 520)
 
         // 2. 磁盘命中：一次 IO 拿到数据，直接 decode 返回，不经过并发门
         if let diskData = await PersistentLibraryCache.coverData(for: previewKey) {
@@ -301,13 +304,16 @@ final class CoverCache {
         return image
     }
 
+    /// 加载 800px 展示图：中心卡（240pt@3x≈720px）、沉浸放大与锁屏共用同一份，
+    /// 经下载池去重、后台解码，不再下载/解码原图。
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
-        guard let data = await CoverDataPool.shared.data(for: key) else { return nil }
-        let image = await Self.decode(data: data, maxPixelSize: 0)
+        let displayKey = sizedCoverURL(for: key, pixelSize: 800)
+        guard let data = await CoverDataPool.shared.data(for: displayKey) else { return nil }
+        let image = await Self.decode(data: data, maxPixelSize: 800)
         if let image {
-            fullStore.setObject(image, forKey: key as NSString,
-                                cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+            displayStore.setObject(image, forKey: key as NSString,
+                                   cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
         }
         return image
     }
@@ -319,7 +325,7 @@ final class CoverCache {
         onProgress: @MainActor @Sendable (Int, Int) -> Void = { _, _ in }
     ) async {
         var seen = Set<String>()
-        let allKeys = albums.map { thumbnailURL(for: $0.coverUrl) }
+        let allKeys = albums.map { sizedCoverURL(for: $0.coverUrl, pixelSize: 520) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
 
         // 并行检查磁盘缺失，一次 IO 过滤掉已缓存的 key
@@ -439,9 +445,9 @@ private struct CoverImage: View {
 }
 
 /// 轮播单卡的封面加载容器：一份加载任务同时供给主封面与倒影，避免重复下载/解码。
-/// 侧卡只加载 520px 缩略图；仅中心卡在停留约 150ms 后才升级原图，
-/// 快速甩过中心不停留的卡不触发原图下载，不与音频流抢带宽。
-/// 已缓存/已加载的原图直接显示，离开中心不降级，避免闪烁。
+/// 侧卡只加载 520px 缩略图；仅中心卡在停留约 150ms 后才升级 800px 展示图，
+/// 快速甩过中心不停留的卡不触发展示图下载，不与音频流抢带宽。
+/// 已缓存/已加载的展示图直接显示，离开中心不降级，避免闪烁。
 private struct CardCover<Content: View>: View {
     let key: String
     let isCenter: Bool
@@ -463,7 +469,7 @@ private struct CardCover<Content: View>: View {
                     thumbnail = nil
                     image = nil
                 }
-                // 已缓存原图直接显示（不产生新流量），侧卡也不例外。
+                // 已缓存展示图直接显示（不产生新流量），侧卡也不例外。
                 if let cached = cache.cached(key) {
                     if image !== cached {
                         withAnimation(.easeOut(duration: 0.16)) {
@@ -484,9 +490,9 @@ private struct CardCover<Content: View>: View {
                         thumbnail = quick
                     }
                 }
-                // 侧卡到此为止，只用缩略图；已加载的原图保留不降级。
+                // 侧卡到此为止，只用缩略图；已加载的展示图保留不降级。
                 guard isCenter, image == nil, !Task.isCancelled else { return }
-                // 升原图前等满约 150ms（从成为中心卡算起），甩过不停留则任务被取消。
+                // 升展示图前等满约 150ms（从成为中心卡算起），甩过不停留则任务被取消。
                 let elapsed = Date().timeIntervalSince(startedAt)
                 if elapsed < 0.15 {
                     try? await Task.sleep(nanoseconds: UInt64((0.15 - elapsed) * 1_000_000_000))
@@ -499,31 +505,29 @@ private struct CardCover<Content: View>: View {
                     }
                     return
                 }
-                if let highResolution = await cache.load(key) {
+                if let display = await cache.load(key) {
                     guard !Task.isCancelled, loadedKey == key else { return }
                     withAnimation(.easeOut(duration: 0.2)) {
-                        image = highResolution
+                        image = display
                     }
                 }
             }
     }
 }
 
+/// 小尺寸封面（播放栏 50pt、头像 42~88pt）：520px 缩略图已远超 @3x 所需，
+/// 不再升级下载展示图；仅当展示图已在缓存中时直接复用（不产生新流量）。
 struct Cover: View {
     let key: String
     var placeholderTint: Color = .white.opacity(0.5)
     @State private var thumbnail: UIImage?
-    @State private var image: UIImage?
-
-    private var displayedImage: UIImage? { image ?? thumbnail }
 
     var body: some View {
-        CoverImage(image: displayedImage)
+        CoverImage(image: thumbnail)
         .task(id: key) {
             let cache = CoverCache.shared
             if let cached = cache.cached(key) {
                 withAnimation(.easeOut(duration: 0.16)) {
-                    image = cached
                     thumbnail = cached
                 }
                 return
@@ -537,13 +541,6 @@ struct Cover: View {
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeOut(duration: 0.16)) {
                     thumbnail = quick
-                }
-            }
-            guard !Task.isCancelled else { return }
-            if let highResolution = await cache.load(key) {
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    image = highResolution
                 }
             }
         }
