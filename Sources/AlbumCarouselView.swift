@@ -228,8 +228,6 @@ final class CoverCache {
         thumbnailStore.removeAllObjects()
     }
 
-    func thumbnailRequestURL(_ key: String) -> String { sizedCoverURL(for: key, pixelSize: 520) }
-
     /// 让当前中心、屏幕可见和滑动方向即将进入视野的封面拥有不同下载优先级。
     func updatePriorities(center: Int, predictedCenter: Int, albums: [NeteaseAlbum]) {
         var values: [String: Int] = [:]

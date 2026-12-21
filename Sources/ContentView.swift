@@ -355,13 +355,11 @@ struct ContentView: View {
                     return
                 }
                 store.saveCache(uid: uid, songs: songs)
-                store.recordLibrarySync(uid: uid)
                 // 没有变化时不替换,避免转盘无谓刷新
                 if store.songs.map(\.id) != songs.map(\.id) {
                     store.apply(songs: songs)
                 }
                 startCoverPreload(store.albums)
-                await store.refreshLibraryCacheStatus()
             } catch APIError.sessionExpired {
                 // 登录过期：保留现有列表与缓存，引导重新登录（左上角账号入口）。
                 guard store.uid == uid else { return }
@@ -378,12 +376,8 @@ struct ContentView: View {
     /// 后台预加载全部喜欢歌曲的封面；磁盘中已存在的图片会自动跳过。
     private func startCoverPreload(_ albums: [NeteaseAlbum]) {
         guard !albums.isEmpty else { return }
-        CoverPreloadCoordinator.shared.configure(albums: albums) { completed, total in
-            store.updateCoverPreloadProgress(completed: completed, total: total)
-            if completed >= total {
-                Task { await store.refreshLibraryCacheStatus() }
-            }
-        }
+        // 预加载进度没有界面展示，不回写状态，避免每张封面完成都触发界面失效。
+        CoverPreloadCoordinator.shared.configure(albums: albums) { _, _ in }
     }
 
     /// 预加载后续 3 首的播放地址,并预热下一首的音频资源与封面
