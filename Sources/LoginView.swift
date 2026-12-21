@@ -89,8 +89,9 @@ struct LoginView: View {
         .alert("退出登录？", isPresented: $showLogoutConfirmation) {
             Button("取消", role: .cancel) {}
             Button("退出登录", role: .destructive) { logout() }
+            Button("退出并清除缓存", role: .destructive) { logout(clearCache: true) }
         } message: {
-            Text("退出后需要重新扫码登录。")
+            Text("退出后需要重新扫码登录，正在播放的音乐会停止。清除缓存会一并删除已下载的音频与封面。")
         }
     }
 
@@ -134,7 +135,13 @@ struct LoginView: View {
         // 留在页面上显示账号信息,由用户点"完成"关闭
     }
 
-    private func logout() {
+    private func logout(clearCache: Bool = false) {
+        // 先停播并清当前歌曲(须在清账号前:stop 的播放上报守卫要求仍登录),
+        // 否则已登出状态下声音、播放栏与锁屏信息都会残留。
+        // 清 currentSong 还能让进行中的异步 play() 因 id 守卫自动放弃。
+        AudioPlayer.shared.stop()
+        store.currentSong = nil
+        let oldUID = store.uid
         let storage = HTTPCookieStorage.shared
         for c in storage.cookies ?? [] where c.domain.contains("163.com") {
             storage.deleteCookie(c)
@@ -150,6 +157,15 @@ struct LoginView: View {
         store.avatarUrl = ""
         store.albums = []
         store.songs = []
+        if clearCache {
+            // stop() 后再清:AudioFileCache.clear() 会保留正在播放的文件,
+            // 而 stop 异步释放当前文件时 clearRequested 机制会兜底删掉它。
+            CoverCache.shared.clearMemoryCache()
+            Task {
+                await AudioFileCache.shared.clear()
+                await PersistentLibraryCache.clear(uid: oldUID)
+            }
+        }
         model.start(onSuccess: success)
     }
 }
