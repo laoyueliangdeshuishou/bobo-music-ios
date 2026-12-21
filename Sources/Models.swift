@@ -58,6 +58,12 @@ final class AppStore: ObservableObject {
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
         }
+        // stop 后点播放（已无 currentItem）：有当前歌曲就重拉地址、
+        // 重建 item 从头播；无当前歌曲则保持停止。
+        AudioPlayer.shared.onResumeWithoutItem = { [weak self] in
+            guard let self, let song = self.currentSong else { return }
+            self.play(song)
+        }
         // 播放上报：回调内只做最轻量的前置检查，详细校验交由 submitPlayHistory 内部处理。
         AudioPlayer.shared.onPlaybackStarted = { [weak self] songID in
             guard let self, self.autoSyncPlayHistory, self.isLoggedIn, self.uid > 0 else { return }

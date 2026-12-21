@@ -43,12 +43,19 @@ final class AudioPlayer: ObservableObject {
     // App 切回前台后会检查并自动续播
     private var pendingResumeAfterInterruption = false
 
+    // 中断开始前是否正在播放的快照。只有此前在播，中断结束才允许
+    // 自动续播或置待恢复标志；手动暂停后接电话，挂断不能自己响起来。
+    private var wasPlayingBeforeInterruption = false
+
     // 拖动进度期间,以目标位置为准,避免读到 seek 尚未完成时的旧进度而被拉回
     private var isSeeking = false
     private var seekTarget: Double = 0
     private var seekGeneration = 0
 
     var onTrackEnded: (() -> Void)?
+    /// resume() 时已无 currentItem（如播到列表末尾 stop 后点播放）：
+    /// 由 AppStore 重拉地址、重建 item 从头播，避免无声假播。
+    var onResumeWithoutItem: (() -> Void)?
     var onNextCommand: (() -> Void)?
     var onPreviousCommand: (() -> Void)?
     var onPlaybackStarted: ((Int) -> Void)?
@@ -457,6 +464,12 @@ final class AudioPlayer: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if type == .began {
+                    // 先快照中断前是否在播，再清状态；中断结束只恢复此前在播的。
+                    // 连续两次 began 时 isPlaying 已被首次清掉，不能覆盖首次快照。
+                    if !self.wasPlayingBeforeInterruption {
+                        self.wasPlayingBeforeInterruption =
+                            self.isPlaying && !self.isStopped && self.player.currentItem != nil
+                    }
                     // 中断开始：标记 isPlaying=false，不要在这里 pause()
                     // AVAudioSession 中断期间 player 已被系统暂停
                     self.isPlaying = false
@@ -465,7 +478,14 @@ final class AudioPlayer: ObservableObject {
                     self.lastObservedMediaTime = nil
                     self.refreshNowPlayingState()
                 } else {
-                    // 中断结束
+                    // 中断结束：取出并复位快照，此前没在播（手动暂停/已停止）
+                    // 就不自动续播，也不置待恢复标志。
+                    let wasPlaying = self.wasPlayingBeforeInterruption
+                    self.wasPlayingBeforeInterruption = false
+                    guard wasPlaying else {
+                        self.pendingResumeAfterInterruption = false
+                        return
+                    }
                     if shouldResume {
                         // 系统建议恢复：直接续播
                         self.pendingResumeAfterInterruption = false
@@ -603,6 +623,7 @@ final class AudioPlayer: ObservableObject {
         finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
         pendingResumeAfterInterruption = false
+        wasPlayingBeforeInterruption = false
         trackingTrackID = trackID
         cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
         cacheQuality = quality
@@ -661,12 +682,25 @@ final class AudioPlayer: ObservableObject {
         player.pause()
         isPlaying = false
         pendingResumeAfterInterruption = false
+        wasPlayingBeforeInterruption = false
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         lastObservedMediaTime = nil
         refreshNowPlayingState()
     }
 
     func resume() {
+        // 已无 currentItem（stop 后 item 已销毁）时不能假装在播：
+        // 保持停止状态，回调 AppStore 重建 item 从头播。
+        // 播放栏 toggle、锁屏 playCommand、playPrevious 共用此入口。
+        guard player.currentItem != nil else {
+            isPlaying = false
+            isStopped = true
+            pendingResumeAfterInterruption = false
+            wasPlayingBeforeInterruption = false
+            CoverPreloadCoordinator.shared.setPlaybackBusy(false)
+            onResumeWithoutItem?()
+            return
+        }
         activateSession()
         resetPlaybackWatchdog()
         pendingResumeAfterInterruption = false
@@ -698,6 +732,7 @@ final class AudioPlayer: ObservableObject {
         isPlaying = false
         isStopped = true
         pendingResumeAfterInterruption = false
+        wasPlayingBeforeInterruption = false
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         trackingTrackID = nil
         lastObservedMediaTime = nil
