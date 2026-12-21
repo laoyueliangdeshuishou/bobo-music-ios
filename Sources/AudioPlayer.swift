@@ -53,6 +53,9 @@ final class AudioPlayer: ObservableObject {
     private var seekGeneration = 0
 
     var onTrackEnded: (() -> Void)?
+    /// 起播后失败（item 失败/播到一半失败/看门狗超时）：与自然播完分开，
+    /// 由 AppStore 计入自动连播失败上限后再决定跳歌或停播。
+    var onPlaybackFailed: (() -> Void)?
     /// resume() 时已无 currentItem（如播到列表末尾 stop 后点播放）：
     /// 由 AppStore 重拉地址、重建 item 从头播，避免无声假播。
     var onResumeWithoutItem: (() -> Void)?
@@ -199,7 +202,7 @@ final class AudioPlayer: ObservableObject {
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         lastObservedMediaTime = nil
         refreshNowPlayingState()
-        onTrackEnded?()
+        onPlaybackFailed?()
     }
 
     private func observePlaybackFailure(of item: AVPlayerItem) {
