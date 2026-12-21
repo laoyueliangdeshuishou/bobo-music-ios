@@ -77,6 +77,21 @@ final class AudioPlayer: ObservableObject {
         return item.status == .failed
     }
 
+    /// 当前 AVPlayerItem 实际对应的歌曲 id（在播或暂停中）。
+    /// 已停止、item 失败或已自然播完时为 nil：这些状态下切歌取址失败
+    /// 不能回滚到这首歌，应明确停播。快速连切时以此为准，避免回滚到
+    /// 中间点选、从未真正播放过的歌曲。
+    var currentItemTrackID: Int? {
+        guard !isStopped, let item = player.currentItem,
+              item.status != .failed else { return nil }
+        let itemDuration = item.duration.seconds
+        if itemDuration.isFinite, itemDuration > 0,
+           currentSeconds >= itemDuration - 0.5 {
+            return nil
+        }
+        return trackingTrackID
+    }
+
     /// 当前播放进度(秒)
     var currentSeconds: Double {
         if isSeeking { return seekTarget }
@@ -425,6 +440,20 @@ final class AudioPlayer: ObservableObject {
             cur[MPMediaItemPropertyArtwork] = Self.artwork(img)
             MPNowPlayingInfoCenter.default().nowPlayingInfo = cur
         }
+    }
+
+    /// 切歌取址失败回滚时恢复旧歌的锁屏信息。
+    /// setNowPlaying 把进度写成 0、速率写成 1.0（为新歌起播准备），
+    /// 直接用它回滚会让锁屏进度跳回开头、暂停中的旧歌也显示为播放中，
+    /// 故补回总时长并按实际进度/播放状态刷新一次。
+    func restoreNowPlaying(title: String, artist: String, album: String, coverUrl: String) {
+        setNowPlaying(title: title, artist: artist, album: album, coverUrl: coverUrl)
+        if duration.isFinite, duration > 0 {
+            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
+        refreshNowPlayingState()
     }
 
     private static func artwork(_ img: UIImage) -> MPMediaItemArtwork {

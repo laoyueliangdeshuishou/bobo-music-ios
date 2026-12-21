@@ -220,6 +220,11 @@ final class AppStore: ObservableObject {
             manualTrackChangeToken += 1
             consecutiveAutoSkipFailures = 0
         }
+        // 快照切歌前的歌曲：手动切歌取址失败时回滚到它（仍在播/暂停中），
+        // 避免界面与锁屏已是新歌、实际却还在播旧歌。token 防快速连切时
+        // 旧任务的失败处理覆盖用户最新选择。
+        let previousSong = currentSong
+        let trackChangeToken = manualTrackChangeToken
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         currentSong = song
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
@@ -239,7 +244,9 @@ final class AppStore: ObservableObject {
             }
             guard currentSong?.id == song.id else { return }
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
-                guard currentSong?.id == song.id else { return }
+                // 已被更新的切歌取代时不做任何回滚/停播，交给新任务处理。
+                guard currentSong?.id == song.id,
+                      trackChangeToken == manualTrackChangeToken else { return }
                 CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                 // 自动连播到无版权/失效歌曲时跳过继续，避免静默停住；
                 // 手动点播只提示不跳歌。连续跳过设上限，防整列失效时快速连跳。
@@ -250,9 +257,32 @@ final class AppStore: ObservableObject {
                         playNext(origin: .automatic)
                     } else {
                         errorText = "连续多首无法播放，已停止自动连播"
+                        // 明确停播：结束切歌后台任务并清锁屏播放状态，
+                        // 不再等系统过期回收（锁屏无声挂起）。
+                        AudioPlayer.shared.stop()
                     }
                 } else {
                     errorText = "暂时无法播放这首歌"
+                    // 回滚目标以播放器当前 item 实际对应的歌曲为准：
+                    // 快速连切时 previousSong 可能只是中间点选、从未播放，
+                    // 此时应回到真正在播的那首；旧歌已停止/播完/失败或
+                    // 无旧歌时明确停播，清掉新歌的锁屏信息。
+                    var rollbackSong: NeteaseSong?
+                    if let playingID = AudioPlayer.shared.currentItemTrackID {
+                        rollbackSong = (previousSong?.id == playingID)
+                            ? previousSong
+                            : songs.first { $0.id == playingID }
+                    }
+                    if let rollbackSong {
+                        currentSong = rollbackSong
+                        AudioPlayer.shared.restoreNowPlaying(
+                            title: rollbackSong.name, artist: rollbackSong.artist,
+                            album: rollbackSong.albumName, coverUrl: rollbackSong.albumCoverUrl
+                        )
+                        CoverPreloadCoordinator.shared.setPlaybackBusy(AudioPlayer.shared.isPlaying)
+                    } else {
+                        AudioPlayer.shared.stop()
+                    }
                 }
                 return
             }
