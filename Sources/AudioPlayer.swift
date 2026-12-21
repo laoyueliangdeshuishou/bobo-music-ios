@@ -12,12 +12,14 @@ final class AudioPlayer: ObservableObject {
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
 
-    private let player = AVPlayer()
+    // 媒体服务重置后旧播放器失效，须能整体重建，故为 var
+    private var player = AVPlayer()
     private var endToken: NSObjectProtocol?
     private var itemFailureToken: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
     private var interruptionToken: NSObjectProtocol?
     private var routeChangeToken: NSObjectProtocol?
+    private var mediaServicesResetToken: NSObjectProtocol?
     private var timeToken: Any?
     private var durationTask: Task<Void, Never>?
     private var durationTimeoutTask: Task<Void, Never>?
@@ -37,6 +39,9 @@ final class AudioPlayer: ObservableObject {
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var nowPlayingKey = ""
     private var cacheSourceURL: URL?
+    // 当前 item 实际播放的地址（可能是本地缓存文件，与 cacheSourceURL 不同），
+    // 媒体服务重置后靠它原样重建 item
+    private var currentURL: URL?
     private var cacheQuality = 320000
     // 当前曲目是否在播本地缓存文件，及其是否已用远程地址自愈重试过。
     // 只有本地源硬失败才删缓存重试，每曲至多一次，防死循环。
@@ -106,6 +111,7 @@ final class AudioPlayer: ObservableObject {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         observeInterruptions()
         observeRouteChanges()
+        observeMediaServicesResets()
         setupRemoteCommands()
         setupTimeObserver()
     }
@@ -601,6 +607,107 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    /// 监听系统媒体服务重置（音频服务崩溃重启，罕见但真实存在）：
+    /// 重置后旧 AVPlayer、item、asset 与会话全部失效，不重建就只能杀 App 恢复。
+    private func observeMediaServicesResets() {
+        mediaServicesResetToken = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleMediaServicesReset() }
+        }
+    }
+
+    /// 媒体服务重置后原位重建播放器：快照位置与播放意图，换新 AVPlayer
+    /// 与 item，seek 回快照位置后按原状态续播或保持暂停。
+    /// 不清 URL 地址缓存、不结算播放统计，当前歌曲视为从未中断。
+    private func handleMediaServicesReset() {
+        let wasPlaying = isPlaying && !isStopped
+        // 拖动中以目标位置为准，否则用最近一次发布的进度（最多差约 0.5 秒）
+        let position = max(0, isSeeking ? seekTarget : currentTime)
+        let resumeURL = isStopped ? nil : currentURL
+        let volume = player.volume
+
+        // 先停看门狗并摘掉旧 item 的全部观察者，防止失效 item 的失败/结束
+        // 通知误触发跳歌或重复上报；旧播放器的时间观察者一并移除。
+        stopWatchdogTimer()
+        clearPlaybackItemObservers()
+        clearEndObserver()
+        if let timeToken {
+            player.removeTimeObserver(timeToken)
+            self.timeToken = nil
+        }
+        durationTask?.cancel()
+        durationTask = nil
+        durationTimeoutTask?.cancel()
+        durationTimeoutTask = nil
+        // 递增代次作废旧 seek 回调，避免它回来清掉重建后的拖动状态
+        seekGeneration += 1
+        let gen = seekGeneration
+        isSeeking = false
+        lastObservedMediaTime = nil
+        pendingResumeAfterInterruption = false
+        wasPlayingBeforeInterruption = false
+        resetPlaybackWatchdog()
+
+        // 预热的 asset 同样已失效，全部丢弃，下次切歌重新预热
+        assets.removeAll()
+        assetOrder.removeAll()
+        assetStamps.removeAll()
+
+        player = AVPlayer()
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.volume = volume
+        setupTimeObserver()
+        activateSession()
+
+        guard let resumeURL else {
+            // 已停止（或无当前歌曲）：只换新播放器，不重建 item，
+            // 也不刷新锁屏信息，避免把 stop 清掉的 Now Playing 写回来
+            isPlaying = false
+            return
+        }
+
+        let asset = AVURLAsset(url: resumeURL)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 20
+        player.replaceCurrentItem(with: item)
+        observePlaybackFailure(of: item)
+        attachEndObserver(to: item)
+        publishDuration(asset: asset, item: item)
+
+        // seek 完成前以快照位置为准；看门狗先行启动（与普通 seek 一致），
+        // seek 若挂死超过缓冲超时仍会被判定，不会无声卡死。
+        seekTarget = position
+        currentTime = position
+        isSeeking = true
+        if wasPlaying { startWatchdogTimer() }
+        refreshNowPlayingState()
+        player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+            Task { @MainActor in
+                guard let self, let item,
+                      self.seekGeneration == gen,
+                      self.player.currentItem === item else { return }
+                self.isSeeking = false
+                self.resetPlaybackWatchdog()
+                self.lastObservedMediaTime = nil
+                self.currentTime = position
+                // 原在播才续播；暂停状态保持暂停，不自己响起来。
+                // 重建 seek 期间用户若手动暂停（isPlaying 已清）也不再抢播。
+                if wasPlaying, self.isPlaying {
+                    self.activateSession()
+                    self.player.play()
+                    self.isPlaying = true
+                    self.startWatchdogTimer()
+                    CoverPreloadCoordinator.shared.setPlaybackBusy(true)
+                }
+                self.refreshNowPlayingState()
+            }
+        }
+    }
+
     /// 由 AppOrientationDelegate.applicationDidBecomeActive 调用，
     /// 处理中断期间 shouldResume=false 时保存的待恢复标志
     func resumeIfPendingAfterInterruption() {
@@ -743,6 +850,7 @@ final class AudioPlayer: ObservableObject {
         wasPlayingBeforeInterruption = false
         trackingTrackID = trackID
         cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
+        currentURL = url
         cacheQuality = quality
         currentSourceIsLocalFile = url.isFileURL
         didRetryAfterLocalCacheFailure = isCacheFailureRetry
@@ -870,6 +978,7 @@ final class AudioPlayer: ObservableObject {
         duration = 0
         nowPlayingKey = ""
         cacheSourceURL = nil
+        currentURL = nil
         currentSourceIsLocalFile = false
         didRetryAfterLocalCacheFailure = false
         Task { await AudioFileCache.shared.clearActivePlayback() }
