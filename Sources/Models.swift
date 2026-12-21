@@ -214,19 +214,27 @@ final class AppStore: ObservableObject {
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
                                          album: song.albumName, coverUrl: song.albumCoverUrl)
         Task { @MainActor in
+            // 先查本地缓存：命中直接播本地文件、不拉网络地址，断网/接口失败也能播已缓存的歌。
+            // setActivePlayback 由 AudioPlayer.play 内部统一调用，此处不重复。
+            if let cachedURL = await AudioFileCache.shared.cachedFileURL(
+                songID: song.id, quality: 320000
+            ) {
+                guard currentSong?.id == song.id else { return }
+                AudioPlayer.shared.play(
+                    url: cachedURL, trackID: song.id, quality: 320000
+                )
+                return
+            }
+            guard currentSong?.id == song.id else { return }
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
+                guard currentSong?.id == song.id else { return }
                 errorText = "暂时无法播放这首歌"
                 CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                 return
             }
             guard currentSong?.id == song.id else { return }
-            // cachedFileURL 仅查询本地缓存路径，setActivePlayback 由 AudioPlayer.play 内部统一调用，此处不重复。
-            let cachedURL = await AudioFileCache.shared.cachedFileURL(
-                songID: song.id, audioURL: url, quality: 320000
-            )
-            guard currentSong?.id == song.id else { return }
             AudioPlayer.shared.play(
-                url: cachedURL ?? url, trackID: song.id,
+                url: url, trackID: song.id,
                 cacheSourceURL: url, quality: 320000
             )
         }
