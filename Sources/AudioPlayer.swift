@@ -38,6 +38,10 @@ final class AudioPlayer: ObservableObject {
     private var coverCache: [String: UIImage] = [:]
     private var cacheSourceURL: URL?
     private var cacheQuality = 320000
+    // 当前曲目是否在播本地缓存文件，及其是否已用远程地址自愈重试过。
+    // 只有本地源硬失败才删缓存重试，每曲至多一次，防死循环。
+    private var currentSourceIsLocalFile = false
+    private var didRetryAfterLocalCacheFailure = false
 
     // 中断结束但系统要求不自动恢复时，记录待恢复标志
     // App 切回前台后会检查并自动续播
@@ -180,7 +184,10 @@ final class AudioPlayer: ObservableObject {
     }
 
     /// 失败通知、KVO 与看门狗可能同时到达，按当前 item 做幂等保护。
-    private func advanceAfterPlaybackFailure(_ item: AVPlayerItem) {
+    /// hardFailure 只来自 status == .failed 与 failedToPlayToEndTime；
+    /// 看门狗卡顿不算硬失败，不会因此删掉好缓存（但若 item 本身已
+    /// .failed，即使看门狗先到也按硬失败处理，免得幂等标记挡住 KVO）。
+    private func advanceAfterPlaybackFailure(_ item: AVPlayerItem, hardFailure: Bool = false) {
         guard player.currentItem === item, isPlaying else { return }
         let identifier = ObjectIdentifier(item)
         guard handlingFailureItem != identifier else { return }
@@ -192,6 +199,40 @@ final class AudioPlayer: ObservableObject {
             evictAddress(for: trackID)
         }
 
+        // 本地缓存文件硬失败：多半文件已损坏。删掉该条记录与文件，
+        // 拉新鲜远程地址重试一次（带 cacheSourceURL 以便重新缓存），
+        // 把「永久播不了」变成一次自动自愈；远程也失败才走跳歌。
+        if hardFailure || item.status == .failed,
+           currentSourceIsLocalFile,
+           !didRetryAfterLocalCacheFailure,
+           let trackID = trackingTrackID {
+            didRetryAfterLocalCacheFailure = true
+            let quality = cacheQuality
+            beginTransition()
+            Task { @MainActor in
+                await AudioFileCache.shared.invalidate(songID: trackID, quality: quality)
+                let url = await self.address(for: trackID)
+                // 拉地址期间用户可能已切歌/暂停/停止，不抢播、不误跳。
+                guard self.player.currentItem === item,
+                      self.trackingTrackID == trackID, self.isPlaying else {
+                    if self.player.currentItem === item { self.endTransition() }
+                    return
+                }
+                guard let url else {
+                    self.skipAfterPlaybackFailure()
+                    return
+                }
+                self.play(url: url, trackID: trackID, cacheSourceURL: url,
+                          quality: quality, isCacheFailureRetry: true)
+            }
+            return
+        }
+
+        skipAfterPlaybackFailure()
+    }
+
+    /// 原失败跳歌路径：结算听歌时长、暂停并通知 AppStore 连播下一首。
+    private func skipAfterPlaybackFailure() {
         beginTransition()
         finalizePlaybackTracking(reachedNaturalEnd: false)
         player.pause()
@@ -210,7 +251,7 @@ final class AudioPlayer: ObservableObject {
             Task { @MainActor in
                 guard let self, self.player.currentItem === item else { return }
                 if status == .failed {
-                    self.advanceAfterPlaybackFailure(item)
+                    self.advanceAfterPlaybackFailure(item, hardFailure: true)
                 }
             }
         }
@@ -222,7 +263,7 @@ final class AudioPlayer: ObservableObject {
             guard let item else { return }
             Task { @MainActor in
                 guard let self else { return }
-                self.advanceAfterPlaybackFailure(item)
+                self.advanceAfterPlaybackFailure(item, hardFailure: true)
             }
         }
     }
@@ -618,7 +659,7 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 播放控制
 
-    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000) {
+    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000, isCacheFailureRetry: Bool = false) {
         // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
         finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
@@ -627,6 +668,8 @@ final class AudioPlayer: ObservableObject {
         trackingTrackID = trackID
         cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
         cacheQuality = quality
+        currentSourceIsLocalFile = url.isFileURL
+        didRetryAfterLocalCacheFailure = isCacheFailureRetry
         // 只要有 trackID 就标记正在播放的缓存键（离线播本地文件时没有远程地址，
         // 也要防清理/淘汰误删正在播的文件）；enqueue 仍只在有远程 cacheSourceURL
         // 且真实起播后由 updatePlaybackTracking 调用。
@@ -745,6 +788,8 @@ final class AudioPlayer: ObservableObject {
         duration = 0
         nowPlayingKey = ""
         cacheSourceURL = nil
+        currentSourceIsLocalFile = false
+        didRetryAfterLocalCacheFailure = false
         Task { await AudioFileCache.shared.clearActivePlayback() }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
