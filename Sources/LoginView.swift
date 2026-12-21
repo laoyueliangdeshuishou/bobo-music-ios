@@ -69,17 +69,15 @@ struct LoginView: View {
                     .foregroundColor(.white)
             }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 12) {
                 Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
-                    .tint(.white)
-                    .foregroundColor(.white)
                 Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
-                    .tint(.white)
-                    .foregroundColor(.white)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .toggleStyle(LiquidGlassToggleStyle())
+            .foregroundColor(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
             .padding(.horizontal, 28)
 
             Button("退出登录") { showLogoutConfirmation = true }
@@ -153,6 +151,96 @@ struct LoginView: View {
         store.albums = []
         store.songs = []
         model.start(onSuccess: success)
+    }
+}
+
+/// Neutral liquid-glass switch used by the account settings panel.
+private struct LiquidGlassToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 16) {
+            configuration.label
+                .font(.system(size: 15, weight: .medium))
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.68)) {
+                    configuration.isOn.toggle()
+                }
+            } label: {
+                ZStack {
+                    Capsule()
+                        .fill(configuration.isOn
+                              ? Color.white.opacity(0.24)
+                              : Color(red: 0.12, green: 0.13, blue: 0.15).opacity(0.72))
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: configuration.isOn
+                                            ? [.white.opacity(0.48), .white.opacity(0.12), .black.opacity(0.07)]
+                                            : [.white.opacity(0.19), .white.opacity(0.035), .black.opacity(0.20)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                                .padding(0.8)
+                        }
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [.white.opacity(configuration.isOn ? 0.62 : 0.28),
+                                                 .white.opacity(0.08),
+                                                 .black.opacity(0.16)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.7
+                                )
+                        }
+
+                    Circle()
+                        .fill(.regularMaterial)
+                        .overlay {
+                            Circle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.96), .white.opacity(0.56), .white.opacity(0.22)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                        }
+                        .overlay(alignment: .top) {
+                            Ellipse()
+                                .fill(.white.opacity(0.76))
+                                .frame(width: 13, height: 4)
+                                .blur(radius: 1.1)
+                                .padding(.top, 4)
+                        }
+                        .overlay {
+                            Circle()
+                                .strokeBorder(.white.opacity(0.76), lineWidth: 0.65)
+                        }
+                        .shadow(color: .black.opacity(0.28), radius: 3.5, x: 0, y: 2)
+                        .frame(width: 24, height: 24)
+                        .scaleEffect(x: configuration.isOn ? 1.16 : 1.0, y: 1.0)
+                        .offset(x: configuration.isOn ? 16 : -16)
+                }
+                .frame(width: 62, height: 32)
+                .shadow(color: .black.opacity(0.18), radius: 3, x: 0, y: 2)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置开关")
+            .accessibilityValue(configuration.isOn ? "开启" : "关闭")
+            .accessibilityAddTraits(.isButton)
+        }
+        .frame(minHeight: 42)
+        .animation(.spring(response: 0.34, dampingFraction: 0.68), value: configuration.isOn)
     }
 }
 
