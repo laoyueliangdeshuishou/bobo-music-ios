@@ -255,19 +255,17 @@ actor AudioFileCache {
             // 且文件须可播、时长大于 0。否则坏文件一旦入索引，
             // play() 每次优先播它、enqueue 又被已有记录挡住重下，
             // 该歌永久播不了。校验不过直接丢弃（defer 清 staging），
-            // 该曲不缓存但仍可远程播。staging 无扩展名，传响应
-            // MIME 类型帮 AVURLAsset 嗅探格式，避免误杀正常音频。
+            // 该曲不缓存但仍可远程播。staging 与落盘后的 .audio
+            // 同为无音频扩展名，靠 AVURLAsset 按内容嗅探格式，
+            // 与实际播放缓存文件时的判定口径一致（此前传的
+            // AVURLAssetOutOfBandMIMETypeKey 不是公开符号，编译不过）。
             guard incomingBytes > 0,
                   incomingBytes <= Self.maximumBytes,
                   response.expectedContentLength < 0
                     || response.expectedContentLength == incomingBytes,
                   !Task.isCancelled,
                   !clearRequested else { return }
-            var assetOptions: [String: Any] = [:]
-            if let mimeType = response.mimeType, !mimeType.isEmpty {
-                assetOptions[AVURLAssetOutOfBandMIMETypeKey] = mimeType
-            }
-            let asset = AVURLAsset(url: staging, options: assetOptions)
+            let asset = AVURLAsset(url: staging)
             let isPlayable = try await asset.load(.isPlayable)
             let duration = try await asset.load(.duration)
             // await 期间 actor 可重入，复查清理/取消状态再淘汰落盘。
