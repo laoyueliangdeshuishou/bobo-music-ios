@@ -3,9 +3,20 @@ import CommonCrypto
 
 enum APIError: Error, LocalizedError {
     case failed(String)
+    /// 登录过期（业务 code 301），需引导用户重新登录。
+    case sessionExpired
+    /// 接口业务错误（业务 code 非 200），不能当作空数据处理。
+    case business(code: Int, message: String?)
     var errorDescription: String? {
-        if case .failed(let m) = self { return m }
-        return nil
+        switch self {
+        case .failed(let m):
+            return m
+        case .sessionExpired:
+            return "登录已过期，请重新登录"
+        case .business(let code, let message):
+            if let message, !message.isEmpty { return "\(message)（\(code)）" }
+            return "接口返回错误（\(code)）"
+        }
     }
 }
 
@@ -92,7 +103,9 @@ final class NeteaseAPI {
             .first(where: { $0.name == "__csrf" })?.value ?? ""
     }
 
-    func post(path: String, body: [String: Any]) async throws -> [String: Any] {
+    /// - Parameter allowNon200Code: 为 true 时跳过 HTTP 状态与业务 code 校验，
+    ///   原样返回响应。仅用于靠 code 区分状态的接口（二维码轮询）与诊断查询（听歌统计）。
+    func post(path: String, body: [String: Any], allowNon200Code: Bool = false) async throws -> [String: Any] {
         let url = URL(string: "https://music.163.com/weapi\(path)?csrf_token=\(csrfToken())")!
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -110,10 +123,25 @@ final class NeteaseAPI {
         }.joined(separator: "&")
         req.httpBody = form.data(using: .utf8)
 
-        let (data, _) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let raw = String((String(data: data, encoding: .utf8) ?? "(空)").prefix(120))
             throw APIError.failed("无法解析响应: \(raw)")
+        }
+        if !allowNon200Code {
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw APIError.failed("接口返回 HTTP \(http.statusCode)")
+            }
+            // 仅在 code 存在时校验：登录过期/风控返回的也是可解析 JSON，
+            // 若不当错误处理，会被上层误认为空列表并覆盖本地缓存。
+            let code = (json["code"] as? Int)
+                ?? (json["code"] as? NSNumber)?.intValue
+                ?? Int(json["code"] as? String ?? "")
+            if let code, code != 200 {
+                if code == 301 { throw APIError.sessionExpired }
+                let message = (json["message"] as? String) ?? (json["msg"] as? String)
+                throw APIError.business(code: code, message: message)
+            }
         }
         return json
     }
@@ -167,11 +195,13 @@ final class NeteaseAPI {
         guard
             let lists = r1["playlist"] as? [[String: Any]],
             let lid   = lists.first?["id"] as? Int
-        else { return [] }
+        else { throw APIError.failed("喜欢歌单列表缺失") }
 
         let r2 = try await post(path: "/v3/playlist/detail",
                                 body: ["id": lid, "n": 1000, "s": 0])
-        guard let playlist = r2["playlist"] as? [String: Any] else { return [] }
+        guard let playlist = r2["playlist"] as? [String: Any] else {
+            throw APIError.failed("喜欢歌单详情缺失")
+        }
 
         let tracks   = playlist["tracks"]   as? [[String: Any]] ?? []
         let trackIds = (playlist["trackIds"] as? [[String: Any]] ?? [])
@@ -216,7 +246,8 @@ final class NeteaseAPI {
         ]
         for (key, path, body) in requests {
             do {
-                let response = try await post(path: path, body: body)
+                // 诊断查询保留原始响应（含非 200 code），不走统一业务校验。
+                let response = try await post(path: path, body: body, allowNon200Code: true)
                 let data = try JSONSerialization.data(withJSONObject: response, options: [.prettyPrinted, .sortedKeys])
                 result[key] = String(data: data, encoding: .utf8) ?? "无法显示响应"
             } catch {

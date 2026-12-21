@@ -79,6 +79,33 @@ struct ContentView: View {
             .allowsHitTesting(!isImmersiveHidden)
             .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
         }
+        // 错误提示浮层：播放失败、登录过期、刷新失败都经 store.errorText 在这里展示，
+        // 几秒后自动消失（见下方 onChange）。
+        .overlay(alignment: .bottom) {
+            if !store.errorText.isEmpty {
+                Text(store.errorText)
+                    .font(.subheadline)
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 96)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: store.errorText)
+        .onChange(of: store.errorText) { text in
+            guard !text.isEmpty else { return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if store.errorText == text { store.errorText = "" }
+            }
+        }
         .statusBarHidden(isImmersiveHidden)
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
         .simultaneousGesture(TapGesture(count: 2).onEnded {
@@ -321,6 +348,12 @@ struct ContentView: View {
             do {
                 let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
                 guard store.uid == uid, store.isLoggedIn else { return }
+                // 空结果且现有列表非空时不覆盖缓存/界面：接口异常返回空列表
+                // 不能把好缓存清掉。真取消全部喜欢时旧列表会残留，是防误清空的取舍。
+                if songs.isEmpty, !store.songs.isEmpty {
+                    store.errorText = "刷新失败，已保留本地曲库"
+                    return
+                }
                 store.saveCache(uid: uid, songs: songs)
                 store.recordLibrarySync(uid: uid)
                 // 没有变化时不替换,避免转盘无谓刷新
@@ -329,6 +362,10 @@ struct ContentView: View {
                 }
                 startCoverPreload(store.albums)
                 await store.refreshLibraryCacheStatus()
+            } catch APIError.sessionExpired {
+                // 登录过期：保留现有列表与缓存，引导重新登录（左上角账号入口）。
+                guard store.uid == uid else { return }
+                store.errorText = "登录已过期，请点左上角重新登录"
             } catch {
                 // 已有缓存内容时,后台刷新失败不打扰用户
                 if store.albums.isEmpty {

@@ -270,8 +270,11 @@ final class QRLoginModel: ObservableObject {
 
             while !Task.isCancelled {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
+                // 轮询靠 code 800/801/802/803 区分等待/已扫码/过期/成功，
+                // 不能走 post 的统一非 200 校验，否则等待状态会被误判为错误。
                 let p = try await NeteaseAPI.shared.post(path: "/login/qrcode/client/login",
-                                                         body: ["key": key, "type": 1])
+                                                         body: ["key": key, "type": 1],
+                                                         allowNon200Code: true)
                 switch p["code"] as? Int ?? 0 {
                 case 802:
                     status = "已扫码,请在手机上确认登录"

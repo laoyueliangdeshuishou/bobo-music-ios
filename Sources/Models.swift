@@ -37,6 +37,8 @@ final class AppStore: ObservableObject {
     }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
+    /// 自动连播连续跳过无法播放歌曲的次数，成功起播或手动切歌清零；设上限防快速连跳失控。
+    private var consecutiveAutoSkipFailures = 0
     enum TrackChangeOrigin { case manual, automatic }
     @Published private(set) var playHistorySyncStatus = "等待播放开始"
     @Published private(set) var cacheSnapshot = LibraryCacheSnapshot(
@@ -208,7 +210,10 @@ final class AppStore: ObservableObject {
     }
 
     func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {
-        if origin == .manual { manualTrackChangeToken += 1 }
+        if origin == .manual {
+            manualTrackChangeToken += 1
+            consecutiveAutoSkipFailures = 0
+        }
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         currentSong = song
         AudioPlayer.shared.setNowPlaying(title: song.name, artist: song.artist,
@@ -220,6 +225,7 @@ final class AppStore: ObservableObject {
                 songID: song.id, quality: 320000
             ) {
                 guard currentSong?.id == song.id else { return }
+                consecutiveAutoSkipFailures = 0
                 AudioPlayer.shared.play(
                     url: cachedURL, trackID: song.id, quality: 320000
                 )
@@ -228,11 +234,24 @@ final class AppStore: ObservableObject {
             guard currentSong?.id == song.id else { return }
             guard let url = await AudioPlayer.shared.address(for: song.id) else {
                 guard currentSong?.id == song.id else { return }
-                errorText = "暂时无法播放这首歌"
                 CoverPreloadCoordinator.shared.setPlaybackBusy(false)
+                // 自动连播到无版权/失效歌曲时跳过继续，避免静默停住；
+                // 手动点播只提示不跳歌。连续跳过设上限，防整列失效时快速连跳。
+                if origin == .automatic {
+                    consecutiveAutoSkipFailures += 1
+                    if consecutiveAutoSkipFailures <= 5 {
+                        errorText = "《\(song.name)》无法播放，已自动跳过"
+                        playNext(origin: .automatic)
+                    } else {
+                        errorText = "连续多首无法播放，已停止自动连播"
+                    }
+                } else {
+                    errorText = "暂时无法播放这首歌"
+                }
                 return
             }
             guard currentSong?.id == song.id else { return }
+            consecutiveAutoSkipFailures = 0
             AudioPlayer.shared.play(
                 url: url, trackID: song.id,
                 cacheSourceURL: url, quality: 320000
