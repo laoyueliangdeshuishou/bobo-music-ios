@@ -664,9 +664,35 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    /// 预热播放地址：去重后只挑缺失、已过期或剩余有效期不足约 2 分钟的，
+    /// 用一次批量请求拉取（旧实现逐首请求，且已过期条目因 urls 非空被跳过、
+    /// 预取对旧条目不起作用）。每首仍登记 inflight，点播 address(for:) 会
+    /// 直接等同一批结果，不重复请求；无地址或请求失败不缓存，下次再试。
     func warmAddress(_ ids: [Int]) {
-        for id in ids where urls[id] == nil && inflight[id] == nil {
-            Task { _ = await address(for: id) }
+        var seen = Set<Int>()
+        let now = Date()
+        let needed = ids.filter { id in
+            guard seen.insert(id).inserted, inflight[id] == nil else { return false }
+            guard urls[id] != nil, let stamp = stamps[id] else { return true }
+            return now.timeIntervalSince(stamp) >= urlCacheTTL - 2 * 60
+        }
+        guard !needed.isEmpty else { return }
+        let requestedAt = Date()
+        let batch = Task { (try? await NeteaseAPI.shared.fetchSongURLs(ids: needed)) ?? [:] }
+        for id in needed {
+            inflight[id] = Task<URL?, Never> {
+                let fetched = await batch.value
+                // evictAddress 取消后不再回填，避免把已清除的旧地址写回缓存。
+                guard !Task.isCancelled else { return nil }
+                self.inflight[id] = nil
+                // 批量请求期间若已有更新的地址写入，不用较旧的批量结果覆盖。
+                if let stamp = self.stamps[id], stamp > requestedAt, let current = self.urls[id] {
+                    return current
+                }
+                guard let url = fetched[id] else { return nil }
+                self.remember(id: id, url: url)
+                return url
+            }
         }
     }
 

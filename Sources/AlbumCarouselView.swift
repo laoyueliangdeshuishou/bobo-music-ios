@@ -565,6 +565,7 @@ struct AlbumCarouselView: View {
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var snapTask: Task<Void, Never>?
+    @State private var prefetchTask: Task<Void, Never>?
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
@@ -619,7 +620,7 @@ struct AlbumCarouselView: View {
                 syncPos()
                 SwipeFeedback.prepare()
             }
-            .onDisappear { snapTask?.cancel() }
+            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
@@ -790,6 +791,7 @@ struct AlbumCarouselView: View {
                     onUserInteraction()
                     isDragging   = true
                     snapTask?.cancel()
+                    prefetchTask?.cancel()
                     dragStartPos = pos
                     SwipeFeedback.prepare()
                     // 进入拖动：并发从 4 提到 8，丢弃后台预加载等待
@@ -868,17 +870,27 @@ struct AlbumCarouselView: View {
         CoverPreloadCoordinator.shared.updateCenter(idx)
     }
 
+    /// 播放地址预取防抖：拖动中中心每变化一次只重置计时、即时更新封面优先级，
+    /// 停稳约 400ms 后才为 ±2 首拉地址，避免快速滑动穿过未缓存区域时
+    /// 连发几十上百个注定过期用不上的请求（地址约 20 分钟过期）。
+    /// 新拖动 / 新落点会取消旧任务；触发时再校验落点，旧任务不覆盖新位置。
+    /// 停稳前点播邻歌由 AudioPlayer.address(for:) 即时拉取兜底。
     private func prefetch(around i: Int, direction: Int = 1) {
         guard albums.indices.contains(i) else { return }
-        var ids: [Int] = []
-        for idx in (i - 4)...(i + 4) where albums.indices.contains(idx) {
-            ids.append(albums[idx].id)
-        }
-        AudioPlayer.shared.warmAddress(ids)
         CoverCache.shared.updatePriorities(
             center: i,
             predictedCenter: max(0, min(albums.count - 1, i + direction * 2)),
             albums: albums
         )
+        prefetchTask?.cancel()
+        prefetchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, center == i, albums.indices.contains(i) else { return }
+            var ids: [Int] = []
+            for idx in (i - 2)...(i + 2) where albums.indices.contains(idx) {
+                ids.append(albums[idx].id)
+            }
+            AudioPlayer.shared.warmAddress(ids)
+        }
     }
 }
