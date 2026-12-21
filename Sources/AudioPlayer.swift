@@ -35,7 +35,6 @@ final class AudioPlayer: ObservableObject {
     private var assetOrder: [URL] = []
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var nowPlayingKey = ""
-    private var coverCache: [String: UIImage] = [:]
     private var cacheSourceURL: URL?
     private var cacheQuality = 320000
     // 当前曲目是否在播本地缓存文件，及其是否已用远程地址自愈重试过。
@@ -409,18 +408,18 @@ final class AudioPlayer: ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: 1.0
         ]
         info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
-        if let img = coverCache[coverUrl] {
-            info[MPMediaItemPropertyArtwork] = Self.artwork(img)
+        // 锁屏封面复用 CoverCache 的 800px 展示图，与中心卡同一份已解码图片，
+        // 不再单独下载原图、也不在主线程解码。
+        let cachedImage = CoverCache.shared.cached(coverUrl)
+        if let cachedImage {
+            info[MPMediaItemPropertyArtwork] = Self.artwork(cachedImage)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
 
-        guard coverCache[coverUrl] == nil, let url = URL(string: coverUrl) else { return }
+        guard cachedImage == nil, !coverUrl.isEmpty else { return }
         Task {
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let img = UIImage(data: data) else { return }
-            self.coverCache[coverUrl] = img
-            if self.coverCache.count > 30 { self.coverCache = [coverUrl: img] }
-            // 歌已经切走就不再写入
+            guard let img = await CoverCache.shared.load(coverUrl) else { return }
+            // 歌已经切走就不再写入，避免旧封面覆盖新歌
             guard self.nowPlayingKey == key else { return }
             var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
             cur[MPMediaItemPropertyArtwork] = Self.artwork(img)
