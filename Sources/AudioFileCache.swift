@@ -57,8 +57,10 @@ actor AudioFileCache {
         reconcileFiles()
     }
 
-    private static func makeKey(songID: Int, audioURL: URL, quality: Int) -> String {
-        let identity = "\(songID)|\(audioURL.absoluteString)|\(quality)"
+    // 缓存键只用 songID+quality：网易云地址是约 20 分钟过期的动态签名 URL，
+    // 把它哈希进键会导致签名一变就命不中、同一首歌重复下载。audioURL 仅作索引记录字段。
+    private static func makeKey(songID: Int, quality: Int) -> String {
+        let identity = "\(songID)|\(quality)"
         return SHA256.hash(data: Data(identity.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
@@ -76,7 +78,30 @@ actor AudioFileCache {
     private func reconcileFiles() {
         if let data = try? Data(contentsOf: indexURL),
            let entries = try? JSONDecoder().decode([AudioCacheEntry].self, from: data) {
-            for entry in entries { records[entry.key] = entry }
+            // 一次性迁移：旧键含签名 URL，按 songID+quality 重算新键。
+            // 同一首歌的重复副本只留 cachedAt 最新一条并删其余文件；
+            // 保留原 fileName 免重命名，文件已不存在的条目直接跳过（不误删尚存的副本）。
+            for entry in entries {
+                guard fileManager.fileExists(atPath: fileURL(for: entry).path) else { continue }
+                let key = Self.makeKey(songID: entry.songID, quality: entry.quality)
+                let migrated = AudioCacheEntry(
+                    key: key, songID: entry.songID, audioURL: entry.audioURL,
+                    quality: entry.quality, fileName: entry.fileName,
+                    fileSize: entry.fileSize, cachedAt: entry.cachedAt
+                )
+                guard let existing = records[key] else {
+                    records[key] = migrated
+                    continue
+                }
+                if migrated.cachedAt > existing.cachedAt {
+                    if existing.fileName != migrated.fileName {
+                        try? fileManager.removeItem(at: fileURL(for: existing))
+                    }
+                    records[key] = migrated
+                } else if migrated.fileName != existing.fileName {
+                    try? fileManager.removeItem(at: fileURL(for: migrated))
+                }
+            }
         }
 
         var total: Int64 = 0
@@ -113,8 +138,8 @@ actor AudioFileCache {
         try? data.write(to: indexURL, options: .atomic)
     }
 
-    func cachedFileURL(songID: Int, audioURL: URL, quality: Int) -> URL? {
-        let key = Self.makeKey(songID: songID, audioURL: audioURL, quality: quality)
+    func cachedFileURL(songID: Int, quality: Int) -> URL? {
+        let key = Self.makeKey(songID: songID, quality: quality)
         guard let entry = records[key] else { return nil }
         let url = fileURL(for: entry)
         guard fileManager.fileExists(atPath: url.path) else {
@@ -138,8 +163,8 @@ actor AudioFileCache {
         return url
     }
 
-    func setActivePlayback(songID: Int, audioURL: URL, quality: Int) {
-        let key = Self.makeKey(songID: songID, audioURL: audioURL, quality: quality)
+    func setActivePlayback(songID: Int, quality: Int) {
+        let key = Self.makeKey(songID: songID, quality: quality)
         guard activePlaybackKey != key else { return }
         activePlaybackKey = key
         if clearRequested {
@@ -160,7 +185,8 @@ actor AudioFileCache {
         guard !clearRequested,
               let scheme = audioURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return }
-        let key = Self.makeKey(songID: songID, audioURL: audioURL, quality: quality)
+        // audioURL 只作下载地址与索引记录字段，不进缓存键（签名 URL 会过期变化）。
+        let key = Self.makeKey(songID: songID, quality: quality)
         guard records[key] == nil,
               !inFlight.contains(key),
               !pending.contains(where: { $0.key == key }) else { return }

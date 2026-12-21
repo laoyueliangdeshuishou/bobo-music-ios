@@ -574,10 +574,13 @@ final class AudioPlayer: ObservableObject {
         trackingTrackID = trackID
         cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
         cacheQuality = quality
-        if let trackID, let cacheSourceURL {
+        // 只要有 trackID 就标记正在播放的缓存键（离线播本地文件时没有远程地址，
+        // 也要防清理/淘汰误删正在播的文件）；enqueue 仍只在有远程 cacheSourceURL
+        // 且真实起播后由 updatePlaybackTracking 调用。
+        if let trackID {
             Task {
                 await AudioFileCache.shared.setActivePlayback(
-                    songID: trackID, audioURL: cacheSourceURL, quality: quality
+                    songID: trackID, quality: quality
                 )
             }
         } else {
