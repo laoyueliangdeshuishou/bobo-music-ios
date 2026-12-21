@@ -57,11 +57,23 @@ final class AppStore: ObservableObject {
         }
         // 播放上报：回调内只做最轻量的前置检查，详细校验交由 submitPlayHistory 内部处理。
         AudioPlayer.shared.onPlaybackStarted = { [weak self] songID in
-            guard let self, self.autoSyncPlayHistory, self.isLoggedIn, self.uid > 0 else { return }
+            guard let self else { return }
+            // 真实起播（媒体时间已前进）才清零自动连播失败计数；必须在下面的
+            // 登录/同步 guard 之前，否则未登录时永不清零会误停连播。
+            if songID == self.currentSong?.id {
+                self.consecutiveAutoSkipFailures = 0
+            }
+            guard self.autoSyncPlayHistory, self.isLoggedIn, self.uid > 0 else { return }
             let expectedUID = self.uid
             Task { @MainActor in
                 await self.submitPlayHistory(songID: songID, expectedUID: expectedUID)
             }
+        }
+        // 起播后失败与拉地址失败共用同一计数与上限，避免坏缓存/CDN 批量
+        // 失败时整列连跳。手动点播的歌起播后失败同样计入（保持原自动跳歌行为）。
+        AudioPlayer.shared.onPlaybackFailed = { [weak self] in
+            guard let self else { return }
+            self.handleAutoSkipFailure(songName: self.currentSong?.name)
         }
         AudioPlayer.shared.onPlaybackFinished = { [weak self] songID, playedSeconds in
             guard let self, self.autoSyncPlayHistory, self.isLoggedIn, self.uid > 0 else { return }
@@ -150,7 +162,7 @@ final class AppStore: ObservableObject {
                 songID: song.id, quality: 320000
             ) {
                 guard currentSong?.id == song.id else { return }
-                consecutiveAutoSkipFailures = 0
+                // 命中缓存不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
                 AudioPlayer.shared.play(
                     url: cachedURL, trackID: song.id, quality: 320000
                 )
@@ -165,16 +177,7 @@ final class AppStore: ObservableObject {
                 // 自动连播到无版权/失效歌曲时跳过继续，避免静默停住；
                 // 手动点播只提示不跳歌。连续跳过设上限，防整列失效时快速连跳。
                 if origin == .automatic {
-                    consecutiveAutoSkipFailures += 1
-                    if consecutiveAutoSkipFailures <= 5 {
-                        errorText = "《\(song.name)》无法播放，已自动跳过"
-                        playNext(origin: .automatic)
-                    } else {
-                        errorText = "连续多首无法播放，已停止自动连播"
-                        // 明确停播：结束切歌后台任务并清锁屏播放状态，
-                        // 不再等系统过期回收（锁屏无声挂起）。
-                        AudioPlayer.shared.stop()
-                    }
+                    handleAutoSkipFailure(songName: song.name)
                 } else {
                     errorText = "暂时无法播放这首歌"
                     // 回滚目标以播放器当前 item 实际对应的歌曲为准：
@@ -201,11 +204,30 @@ final class AppStore: ObservableObject {
                 return
             }
             guard currentSong?.id == song.id else { return }
-            consecutiveAutoSkipFailures = 0
+            // 拿到地址不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
             AudioPlayer.shared.play(
                 url: url, trackID: song.id,
                 cacheSourceURL: url, quality: 320000
             )
+        }
+    }
+
+    /// 自动连播失败统一入口：拉地址失败与起播后失败共用计数。
+    /// 最多连跳 5 首，超限停播并提示；真实起播或手动切歌清零。
+    private func handleAutoSkipFailure(songName: String?) {
+        consecutiveAutoSkipFailures += 1
+        if consecutiveAutoSkipFailures <= 5 {
+            if let songName {
+                errorText = "《\(songName)》无法播放，已自动跳过"
+            } else {
+                errorText = "当前歌曲无法播放，已自动跳过"
+            }
+            playNext(origin: .automatic)
+        } else {
+            errorText = "连续多首无法播放，已停止自动连播"
+            // 明确停播：结束切歌后台任务并清锁屏播放状态，
+            // 不再等系统过期回收（锁屏无声挂起）。
+            AudioPlayer.shared.stop()
         }
     }
 
