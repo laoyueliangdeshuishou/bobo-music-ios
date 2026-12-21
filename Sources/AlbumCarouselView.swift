@@ -28,8 +28,9 @@ private actor CoverDataPool {
     private struct Waiter {
         let key: String
         let order: Int
-        let priority: Int
-        let continuation: CheckedContinuation<Void, Never>
+        /// resume(true) = 已拿到槽位（activeDownloads 已为其计数）；
+        /// resume(false) = 被丢弃，调用方不得发请求、不得释放槽位。
+        let continuation: CheckedContinuation<Bool, Never>
     }
 
     private var inFlight: [String: Task<Data?, Never>] = [:]
@@ -48,11 +49,13 @@ private actor CoverDataPool {
         guard newMax != maximumConcurrentDownloads else { return }
         maximumConcurrentDownloads = newMax
         if dragging {
-            // 把优先级 <= 100 的等待任务（后台预加载）直接丢弃，立刻腾出等待槽
-            let dropped = waiters.filter { ($0.priority) <= 100 }
-            waiters.removeAll { ($0.priority) <= 100 }
-            for w in dropped { w.continuation.resume() }
-            // 补充刚腾出来的活跃槽位给剩余等待者
+            // 把当前优先级 <= 100 的等待任务（屏外封面）真丢弃：resume(false)
+            // 让 download 直接返回 nil，不发请求、不占槽位。优先级现查
+            // priorities，而不是入队时的快照。
+            let dropped = waiters.filter { priorities[$0.key, default: 0] <= 100 }
+            waiters.removeAll { priorities[$0.key, default: 0] <= 100 }
+            for w in dropped { w.continuation.resume(returning: false) }
+            // 并发上限刚从 4 提到 8，把新增槽位补给剩余等待者
             drainWaiters()
         }
     }
@@ -75,15 +78,16 @@ private actor CoverDataPool {
     }
 
     /// 等待队列按最新视图优先级动态排序，而不是按请求创建时间 FIFO 出队。
-    private func acquireDownloadSlot(for key: String) async {
+    /// 返回 true 表示已拿到槽位（activeDownloads 已计数，结束时须释放）；
+    /// 返回 false 表示等待期间被丢弃，未占槽位，调用方应直接放弃下载。
+    private func acquireDownloadSlot(for key: String) async -> Bool {
         if activeDownloads < maximumConcurrentDownloads {
             activeDownloads += 1
-            return
+            return true
         }
-        let p = priorities[key, default: 0]
-        await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             nextOrder += 1
-            waiters.append(Waiter(key: key, order: nextOrder, priority: p, continuation: continuation))
+            waiters.append(Waiter(key: key, order: nextOrder, continuation: continuation))
         }
     }
 
@@ -92,20 +96,26 @@ private actor CoverDataPool {
         drainWaiters()
     }
 
-    /// 按优先级（高到低）→ 入队顺序（早到晚）出队，补满当前并发上限。
+    /// 按当前优先级（高到低，现查 priorities）→ 入队顺序（早到晚）出队，
+    /// 补满当前并发上限。放行前先为其计入 activeDownloads。
     private func drainWaiters() {
         while activeDownloads < maximumConcurrentDownloads, !waiters.isEmpty {
             waiters.sort {
-                $0.priority != $1.priority ? $0.priority > $1.priority : $0.order < $1.order
+                let lhs = priorities[$0.key, default: 0]
+                let rhs = priorities[$1.key, default: 0]
+                return lhs != rhs ? lhs > rhs : $0.order < $1.order
             }
             let next = waiters.removeFirst()
             activeDownloads += 1
-            next.continuation.resume()
+            next.continuation.resume(returning: true)
         }
     }
 
     private func download(_ url: URL, key: String) async -> Data? {
-        await acquireDownloadSlot(for: key)
+        // 被丢弃（拖动时低优先级等待者）直接返回 nil：不发请求，
+        // 也不执行 releaseDownloadSlot 误扣他人槽位。
+        // data(for:) 完成后会清 inFlight，下次进入视图可重新请求。
+        guard await acquireDownloadSlot(for: key) else { return nil }
         defer { releaseDownloadSlot() }
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
                                  timeoutInterval: 25)
@@ -226,6 +236,10 @@ final class CoverCache {
             guard albums.indices.contains(index) else { return }
             let key = albums[index].coverUrl
             values[key] = max(values[key, default: 0], priority)
+            // 缩略图下载用的是带 param 的 previewKey，必须一并写入，
+            // 否则可见缩略图查不到优先级（恒为 0），拖动时会被误丢弃。
+            let previewKey = thumbnailURL(for: key)
+            values[previewKey] = max(values[previewKey, default: 0], priority)
         }
         assign(center, 1000)
         for distance in 1...5 {
