@@ -267,4 +267,26 @@ final class NeteaseAPI {
         else { return nil }
         return url
     }
+
+    /// 批量拉播放地址：同一接口的 ids 数组一次请求多首。
+    /// 按响应每项的歌曲 id 回填（不依赖返回顺序）；缺项、无地址
+    /// 或 id 不在请求集合内的项直接丢弃，不缓存，点播时再单曲拉取。
+    func fetchSongURLs(ids: [Int]) async throws -> [Int: URL] {
+        guard !ids.isEmpty else { return [:] }
+        let res = try await post(path: "/song/enhance/player/url",
+                                 body: ["ids": ids, "br": 320000])
+        guard let data = res["data"] as? [[String: Any]] else { return [:] }
+        let wanted = Set(ids)
+        var result: [Int: URL] = [:]
+        for item in data {
+            guard
+                let id = (item["id"] as? Int) ?? (item["id"] as? NSNumber)?.intValue,
+                wanted.contains(id),
+                let urlStr = item["url"] as? String, !urlStr.isEmpty,
+                let url = URL(string: urlStr)
+            else { continue }
+            result[id] = url
+        }
+        return result
+    }
 }
