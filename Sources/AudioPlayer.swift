@@ -319,9 +319,22 @@ final class AudioPlayer: ObservableObject {
                     onPlaybackStarted?(trackID)
                     if let sourceURL = cacheSourceURL {
                         let quality = cacheQuality
-                        Task {
+                        // 入队前校验地址年龄：临界/已过期地址下载整曲易撞 403
+                        // 静默失败。过期或与地址缓存不一致时先淘汰重拉新地址
+                        // 再入队（不打扰正在播的 item）；拉取失败跳过本次缓存，
+                        // 下次真实播放会重新入队。
+                        let stamp = stamps[trackID]
+                        let isFresh = urls[trackID] == sourceURL
+                            && stamp.map { Date().timeIntervalSince($0) < urlCacheTTL } == true
+                        Task { @MainActor in
+                            var enqueueURL: URL? = isFresh ? sourceURL : nil
+                            if enqueueURL == nil {
+                                self.evictAddress(for: trackID)
+                                enqueueURL = await self.address(for: trackID)
+                            }
+                            guard let enqueueURL else { return }
                             await AudioFileCache.shared.enqueue(
-                                songID: trackID, audioURL: sourceURL,
+                                songID: trackID, audioURL: enqueueURL,
                                 quality: quality, priority: .playing
                             )
                         }
@@ -732,8 +745,10 @@ final class AudioPlayer: ObservableObject {
     }
 
     // MARK: - 播放地址缓存
-    // 网易云动态签名 URL 有效期约 20 分钟，缓存时长与之对齐，避免使用过期地址。
-    private let urlCacheTTL: TimeInterval = 20 * 60
+    // 网易云动态签名 URL 有效期约 20 分钟；缓存 TTL 只取 12 分钟留约
+    // 8 分钟余量，起播地址足够覆盖整首歌的 seek、弱网重连与缓存下载，
+    // 不会命中只剩几十秒有效期的临界地址。
+    private let urlCacheTTL: TimeInterval = 12 * 60
 
     func address(for id: Int) async -> URL? {
         if let hit = urls[id], Date().timeIntervalSince(stamps[id] ?? .distantPast) < urlCacheTTL {
@@ -809,9 +824,10 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 音频资源预热（提前建立连接、读取头部信息）
 
-    // 预热 asset 的新鲜度上限：留出余量小于签名 URL 的 urlCacheTTL（20 分钟），
-    // 超过则视为可能过期，play() 时丢弃新建。
-    private let warmedAssetTTL: TimeInterval = 15 * 60
+    // 预热 asset 的新鲜度上限：小于签名 URL 的 urlCacheTTL（12 分钟），
+    // 超过则视为可能过期，play() 时丢弃新建。assetStamps 记的是地址
+    // 本身的 stamps，预热新鲜度不会超出地址新鲜度、把临界地址「洗新」。
+    private let warmedAssetTTL: TimeInterval = 10 * 60
 
     private func evictAsset(for url: URL) {
         assets.removeValue(forKey: url)
@@ -830,7 +846,7 @@ final class AudioPlayer: ObservableObject {
             }
             let asset = AVURLAsset(url: url)
             assets[url] = asset
-            assetStamps[url] = Date()
+            assetStamps[url] = stamps[id] ?? Date()
             assetOrder.append(url)
             if assetOrder.count > 6 {
                 evictAsset(for: assetOrder[0])
