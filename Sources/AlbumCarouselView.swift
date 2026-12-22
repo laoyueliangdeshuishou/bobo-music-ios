@@ -606,7 +606,9 @@ struct AlbumCarouselView: View {
     private let spacing:      CGFloat = 96
     private let anglePerUnit: Double  = 43
     private let maxAngle:     Double  = 68
-    private let ptPerUnit:    CGFloat = 68
+    /// 手指移动多少 pt 走一张封面。卡间距 96，取 84 接近 1:1 跟手，
+    /// 又不至于翻很多张时滑太多次（原 68 放大 1.4 倍偏飘）。
+    private let ptPerUnit:    CGFloat = 84
 
     private var pivotY: CGFloat {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
@@ -831,10 +833,10 @@ struct AlbumCarouselView: View {
                     Task { await CoverDataPool.shared.setDragging(true) }
                 }
                 let raw       = dragStartPos - v.translation.width / ptPerUnit
-                let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
+                let newPos    = rubberBanded(raw)
                 let predictedRaw = dragStartPos - v.predictedEndTranslation.width / ptPerUnit
                 let predictedCenter = Int(max(0, min(CGFloat(albums.count - 1), predictedRaw)).rounded())
-                let newCenter = Int(newPos.rounded())
+                let newCenter = Int(max(0, min(CGFloat(albums.count - 1), newPos)).rounded())
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: predictedCenter, albums: albums)
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
@@ -862,6 +864,18 @@ struct AlbumCarouselView: View {
     }
 
     // MARK: 辅助
+
+    /// 边缘橡皮筋：越界拖动阻力渐增，松手由吸附弹簧弹回，不再硬钳住撞墙。
+    private func rubberBanded(_ raw: CGFloat) -> CGFloat {
+        let maxPos = CGFloat(albums.count - 1)
+        if raw < 0 {
+            return CGFloat(-0.5 * (1 - exp(Double(raw) / 0.5)))
+        }
+        if raw > maxPos {
+            return maxPos + CGFloat(0.5 * (1 - exp(-Double(raw - maxPos) / 0.5)))
+        }
+        return raw
+    }
 
     private func animateTo(_ idx: Int) {
         guard albums.indices.contains(idx) else { return }
