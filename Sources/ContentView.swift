@@ -201,7 +201,9 @@ struct ContentView: View {
         }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
-                loadLiked()
+                // 登录或设置页关闭是用户主动动作，强制刷新不受节流限制，
+                // 也是外部增删歌曲后手动同步的入口。
+                loadLiked(force: true)
             }
         }
         .onChange(of: store.isLoggedIn) { loggedIn in
@@ -358,11 +360,14 @@ struct ContentView: View {
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
-                // 本地封面由可见 Cover 直接从磁盘读取；完整缺失项预加载统一在网络同步后启动。 
                 store.restoreCache(uid: store.uid)
             }
             refreshAvatar()
-            loadLiked()
+            // 有缓存先预加载一次封面（节流跳过网络刷新时也不漏补），
+            // 且启动刷新走节流；无缓存必须强制拉取。
+            let hasCache = !store.albums.isEmpty
+            if hasCache { startCoverPreload(store.albums) }
+            loadLiked(force: !hasCache)
             store.retryPendingPlayHistory()
         }
     }
@@ -374,9 +379,12 @@ struct ContentView: View {
         }
     }
 
-    private func loadLiked() {
+    private func loadLiked(force: Bool = false) {
         guard let uid = NeteaseAPI.shared.savedUID else { return }
         guard !store.isLoading else { return }
+        // 回前台等自动刷新受 10 分钟节流；强制刷新（登录/设置关闭/
+        // 启动无缓存）不受限。
+        guard store.shouldRefreshLiked(uid: uid, force: force) else { return }
         store.uid = uid
         store.isLoading = true
         store.errorText = ""
@@ -388,20 +396,27 @@ struct ContentView: View {
                 // 空结果且现有列表非空时不覆盖缓存/界面：接口异常返回空列表
                 // 不能把好缓存清掉。真取消全部喜欢时旧列表会残留，是防误清空的取舍。
                 if songs.isEmpty, !store.songs.isEmpty {
+                    store.markLikedRefreshFailed(uid: uid)
                     store.errorText = "刷新失败，已保留本地曲库"
                     return
                 }
-                store.saveCache(uid: uid, songs: songs)
-                // 没有变化时不替换,避免转盘无谓刷新
-                if store.songs.map(\.id) != songs.map(\.id) {
+                // 仅成功且通过空结果保护后记录刷新时间。
+                store.markLikedRefreshSucceeded(uid: uid)
+                // 完整比较（含歌名/封面/时长）：无变化时不写盘、
+                // 不替换列表、不重新预加载封面，避免无谓开销与转盘刷新。
+                if songs != store.songs {
+                    store.saveCache(uid: uid, songs: songs)
                     store.apply(songs: songs)
+                    startCoverPreload(store.albums)
                 }
-                startCoverPreload(store.albums)
             } catch APIError.sessionExpired {
                 // 登录过期：保留现有列表与缓存，引导重新登录（左上角账号入口）。
                 guard store.uid == uid else { return }
+                store.markLikedRefreshFailed(uid: uid)
                 store.errorText = "登录已过期，请点左上角重新登录"
             } catch {
+                guard store.uid == uid else { return }
+                store.markLikedRefreshFailed(uid: uid)
                 // 已有缓存内容时,后台刷新失败不打扰用户
                 if store.albums.isEmpty {
                     store.errorText = "加载失败:\(error.localizedDescription)"

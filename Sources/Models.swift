@@ -182,6 +182,40 @@ final class AppStore: ObservableObject {
         PersistentLibraryCache.saveSongs(list, uid: uid)
     }
 
+    // MARK: - 喜欢列表刷新节流
+    // 回前台自动刷新距上次成功不足 10 分钟则跳过，避免锁屏解锁/切回
+    // App 反复全量拉千首列表；失败后 60 秒内不自动重试，防风控。
+    // 登录/设置页关闭等强制刷新不受节流限制。
+    private var likedRefreshFailedAt: [Int: Date] = [:]
+
+    private static func likedRefreshKey(uid: Int) -> String {
+        "bobo_liked_refreshed_at_\(uid)"
+    }
+
+    func shouldRefreshLiked(uid: Int, force: Bool) -> Bool {
+        if force { return true }
+        let now = Date()
+        if let failedAt = likedRefreshFailedAt[uid],
+           now.timeIntervalSince(failedAt) < 60 {
+            return false
+        }
+        let last = UserDefaults.standard.double(forKey: Self.likedRefreshKey(uid: uid))
+        guard last > 0 else { return true }
+        let elapsed = now.timeIntervalSince1970 - last
+        // 未来时间戳（时钟回拨/数据异常）视为过期，允许刷新。
+        return elapsed < 0 || elapsed >= 10 * 60
+    }
+
+    func markLikedRefreshSucceeded(uid: Int) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                  forKey: Self.likedRefreshKey(uid: uid))
+        likedRefreshFailedAt[uid] = nil
+    }
+
+    func markLikedRefreshFailed(uid: Int) {
+        likedRefreshFailedAt[uid] = Date()
+    }
+
     func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {
         if origin == .manual {
             manualTrackChangeToken += 1
