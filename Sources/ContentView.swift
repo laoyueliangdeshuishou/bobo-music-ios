@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import BorderBeamKit
+import ThinkingOrbsKit
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
@@ -20,9 +22,13 @@ struct ContentView: View {
 
             if store.albums.isEmpty {
                 VStack(spacing: 16) {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: 48, weight: .light))
-                        .opacity(0.4)
+                    if store.isLoading {
+                        ThinkingOrb(state: .searching, size: .px64, theme: .dark)
+                    } else {
+                        Image(systemName: "music.note.list")
+                            .font(.system(size: 48, weight: .light))
+                            .opacity(0.4)
+                    }
                     Text(store.isLoading
                          ? "正在加载…"
                          : (store.isLoggedIn ? "喜欢的音乐里还没有歌曲" : "点左上角登录网易云音乐"))
@@ -41,7 +47,7 @@ struct ContentView: View {
                 Spacer()
 
                 if let song = store.currentSong {
-                    NowPlayingBar(song: song, onLocate: { locateTick += 1 })
+                    NowPlayingBar(song: song, isImmersiveHidden: isImmersiveHidden, onLocate: { locateTick += 1 })
                         .padding(.horizontal, 16)
                         .padding(.bottom, 14)
                         .opacity(isImmersiveHidden ? 0 : 1)
@@ -469,14 +475,22 @@ struct GlassBarBackground: View {
 
 struct NowPlayingBar: View {
     let song: NeteaseSong
+    var isImmersiveHidden = false
     var onLocate: () -> Void = {}
     @EnvironmentObject var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var player = AudioPlayer.shared
     @State private var isScrubbing = false
     @State private var previewTime: Double = 0
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
+    /// 流光只在播放中、界面可见且 App 在前台时跑，锁屏后台与沉浸隐藏都不耗电。
+    private var glowActive: Bool {
+        player.isPlaying && store.playbackGlowEnabled && !isImmersiveHidden
+            && scenePhase == .active && !reduceMotion
+    }
     private var coverSize: CGFloat { isCompactLandscape ? 43 : 50 }
     private var total: Double { max(player.duration, 0.01) }
     private var displayedTime: Double {
@@ -597,6 +611,10 @@ struct NowPlayingBar: View {
         .padding(.bottom, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
+        .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
+                    borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
+                    tuning: BeamTuning(strokeOpacity: 1.6, innerOpacity: 1.4, bloomOpacity: 1.6,
+                                       glowBrightness: 1.6, glowSaturate: 1.4))
         .frame(maxWidth: .infinity, alignment: .center)
         // 横竖屏尺寸重排由系统旋转事务协调，避免播放栏额外延迟动画。
     }
