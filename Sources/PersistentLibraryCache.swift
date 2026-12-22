@@ -8,6 +8,48 @@ enum PersistentLibraryCache {
     private static let libraryName = "LibraryCache"
     private static let coverName = "Covers"
 
+    /// 封面目录容量上限：超过后按修改时间 LRU 淘汰到目标值留滞回，
+    /// 避免每次写入都全量扫描。命中时 touch（节流到天级）更新修改时间。
+    private static let coverCacheLimitBytes = 200 * 1024 * 1024
+    private static let coverCacheTrimTargetBytes = 170 * 1024 * 1024
+    private static let trimState = CoverTrimState()
+
+    /// trim 的并发与节流状态，全部经锁保护。
+    private final class CoverTrimState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isTrimming = false
+        private var lastTrimDate: Date?
+        private var savesSinceLastTrim = 0
+
+        /// 每次写入计数：累计 100 次或距上次 trim 超 10 分钟才触发扫描。
+        func recordSave() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            savesSinceLastTrim += 1
+            let stale = lastTrimDate.map { Date().timeIntervalSince($0) > 600 } ?? true
+            guard savesSinceLastTrim >= 100 || stale else { return false }
+            savesSinceLastTrim = 0
+            return true
+        }
+
+        /// 抢占 trim 名额。外部触发（预加载完成）受 10 分钟间隔节流；
+        /// 写入计数触发已节流过，可绕过间隔。进行中一律不重复。
+        func beginTrim(bypassInterval: Bool) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !isTrimming else { return false }
+            if !bypassInterval, let last = lastTrimDate,
+               Date().timeIntervalSince(last) <= 600 { return false }
+            isTrimming = true
+            lastTrimDate = Date()
+            savesSinceLastTrim = 0
+            return true
+        }
+
+        func endTrim() {
+            lock.lock(); defer { lock.unlock() }
+            isTrimming = false
+        }
+    }
+
     private static var rootDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let url = base.appendingPathComponent(rootName, isDirectory: true)
@@ -83,7 +125,17 @@ enum PersistentLibraryCache {
 
     static func coverData(for key: String) async -> Data? {
         await Task.detached(priority: .utility) {
-            try? Data(contentsOf: coverFileURL(for: key), options: .mappedIfSafe)
+            let url = coverFileURL(for: key)
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+                return nil
+            }
+            // LRU touch 节流：修改时间早于约 1 天才更新，避免每次命中都写盘。
+            if let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+               Date().timeIntervalSince(modified) > 86_400 {
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Date()], ofItemAtPath: url.path)
+            }
+            return data
         }.value
     }
 
@@ -92,5 +144,42 @@ enum PersistentLibraryCache {
         await Task.detached(priority: .utility) {
             try? data.write(to: coverFileURL(for: key), options: .atomic)
         }.value
+        if trimState.recordSave() {
+            trimCoverCacheIfNeeded(bypassInterval: true)
+        }
+    }
+
+    /// 封面目录超上限时按修改时间从旧到新删除至目标容量。
+    /// 后台 utility 队列执行、不阻塞调用方；并发与频率由 trimState 节流。
+    /// 删除最旧文件与正在读取/原子写入并发是安全的：已映射数据不受影响，
+    /// 刚写入的文件修改时间最新、不会被优先删除。
+    static func trimCoverCacheIfNeeded() {
+        trimCoverCacheIfNeeded(bypassInterval: false)
+    }
+
+    private static func trimCoverCacheIfNeeded(bypassInterval: Bool) {
+        guard trimState.beginTrim(bypassInterval: bypassInterval) else { return }
+        Task.detached(priority: .utility) {
+            defer { trimState.endTrim() }
+            let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isDirectoryKey]
+            guard let urls = try? FileManager.default.contentsOfDirectory(
+                at: coverDirectory, includingPropertiesForKeys: keys) else { return }
+            var entries: [(url: URL, size: Int, modified: Date)] = []
+            var total = 0
+            for url in urls {
+                guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                      values.isDirectory != true else { continue }
+                let size = values.fileSize ?? 0
+                total += size
+                entries.append((url, size, values.contentModificationDate ?? .distantPast))
+            }
+            guard total > coverCacheLimitBytes else { return }
+            for entry in entries.sorted(by: { $0.modified < $1.modified }) {
+                guard total > coverCacheTrimTargetBytes else { break }
+                if (try? FileManager.default.removeItem(at: entry.url)) != nil {
+                    total -= entry.size
+                }
+            }
+        }
     }
 }
