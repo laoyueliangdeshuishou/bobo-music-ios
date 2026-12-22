@@ -4,7 +4,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+   types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+
+# 同一 PR / 同一分支只保留最新一次构建，旧的排队或运行构建自动取消，
+# 避免一批修改逐条提交时每个中间版本都占一台 Mac 排队。
+concurrency:
+  group: build-ipa-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -14,6 +21,9 @@ env:
 
 jobs:
   build:
+  # 草稿 PR 不构建：一批修改逐条提交期间不触发，整批定稿转正式
+  # （ready_for_review）时才构建一次。main 推送和手动触发照常构建。
+  if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: macos-15
     timeout-minutes: 45
 
