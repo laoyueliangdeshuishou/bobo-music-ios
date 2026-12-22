@@ -35,6 +35,10 @@ final class AppStore: ObservableObject {
     @Published var autoHideLandscapeUI = UserDefaults.standard.object(forKey: "bobo_auto_hide_landscape_ui") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoHideLandscapeUI, forKey: "bobo_auto_hide_landscape_ui") }
     }
+    /// 播放时底部播放栏的流光边框（BorderBeam），默认开，可在设置里关。
+    @Published var playbackGlowEnabled = UserDefaults.standard.object(forKey: "bobo_playback_glow") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(playbackGlowEnabled, forKey: "bobo_playback_glow") }
+    }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
     /// 自动连播连续跳过无法播放歌曲的次数，成功起播或手动切歌清零；设上限防快速连跳失控。

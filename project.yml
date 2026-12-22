@@ -2,11 +2,20 @@ name: BOBO_MUSIC
 options:
   bundleIdPrefix: com.bobo
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
+packages:
+  Libraries.dev:
+    url: https://github.com/Jakubantalik/Libraries.dev
+    revision: d25a1ec56affa146096b509626b2eb87ce8d1587
 targets:
   BOBO_MUSIC:
     type: application
     platform: iOS
+    dependencies:
+      - package: Libraries.dev
+        product: BorderBeamKit
+      - package: Libraries.dev
+        product: ThinkingOrbsKit
     sources:
       - path: Assets.xcassets
       - path: Sources

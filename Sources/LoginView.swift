@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ThinkingOrbsKit
 import CoreImage.CIFilterBuiltins
 
 struct LoginView: View {
@@ -72,6 +73,7 @@ struct LoginView: View {
             VStack(spacing: 12) {
                 Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
                 Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+                Toggle("播放光效", isOn: $store.playbackGlowEnabled)
             }
             .toggleStyle(LiquidGlassToggleStyle())
             .foregroundColor(.white)
@@ -106,7 +108,7 @@ struct LoginView: View {
                         .scaledToFit()
                         .padding(16)
                 } else {
-                    ProgressView()
+                    ThinkingOrb(state: .connecting, size: .px64, theme: .light)
                 }
             }
             .frame(width: 240, height: 240)
