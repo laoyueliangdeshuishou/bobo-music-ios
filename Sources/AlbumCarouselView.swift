@@ -11,11 +11,19 @@ enum SwipeFeedback {
 
     static func prepare() { generator.prepare() }
 
-    /// 每滑过一张封面:中等强度触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)
-    static func tick() {
-        generator.impactOccurred(intensity: 1.0)
+    private static var lastSoundDate = Date.distantPast
+
+    /// 每滑过一张封面:触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)。
+    /// 快甩时音效保留(IHOR 要求),只按速度缩放触感强度;
+    /// 音效加 35ms 最小间隔防重叠爆音,听感仍是连续咔哒声。
+    static func tick(intensity: CGFloat = 1.0) {
+        generator.impactOccurred(intensity: intensity)
         generator.prepare()
-        AudioServicesPlaySystemSound(1104)
+        let now = Date()
+        if now.timeIntervalSince(lastSoundDate) >= 0.035 {
+            lastSoundDate = now
+            AudioServicesPlaySystemSound(1104)
+        }
     }
 }
 
@@ -597,6 +605,8 @@ struct AlbumCarouselView: View {
     @State private var isDragging:   Bool    = false
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
+    @State private var pressedIndex: Int?    = nil
+    @State private var lastTickDate: Date    = .distantPast
     @State private var snapTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
 
@@ -703,7 +713,8 @@ struct AlbumCarouselView: View {
         let dim      = CGFloat(min(0.68, af * 0.24))
         let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
-        let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
+        let pop      = ((isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0))
+            * (pressedIndex == i ? CGFloat(0.96) : CGFloat(1.0))
         let isCenterCard = af < 0.5
         let isPortraitLayout = verticalSizeClass != .compact
         let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
@@ -795,6 +806,10 @@ struct AlbumCarouselView: View {
         .scaleEffect(scale * pop * immersiveScale)
         .offset(y: isImmersive ? vertical * 0.72 : vertical)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
+        .animation(.easeOut(duration: 0.12), value: pressedIndex)
+        .onLongPressGesture(minimumDuration: 0, maximumDistance: 30, pressing: { pressing in
+            pressedIndex = pressing ? i : nil
+        }, perform: {})
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
         .opacity(isCenterCard || sideCardVisible ? 1 : 0)
@@ -841,7 +856,10 @@ struct AlbumCarouselView: View {
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
                     center = newCenter
-                    SwipeFeedback.tick()
+                    // 过卡间隔越短甩得越快,触感越轻;音效始终保留。
+                    let interval = Date().timeIntervalSince(lastTickDate)
+                    lastTickDate = Date()
+                    SwipeFeedback.tick(intensity: interval < 0.06 ? 0.45 : interval < 0.12 ? 0.7 : 1.0)
                     prefetch(around: center, direction: direction)
                 }
                 pos = newPos
@@ -852,7 +870,7 @@ struct AlbumCarouselView: View {
                 Task { await CoverDataPool.shared.setDragging(false) }
                 let projected = pos - v.velocity.width / (ptPerUnit * 3.2)
                 let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
-                if snapped != center { SwipeFeedback.tick() }
+                if snapped != center { SwipeFeedback.tick(intensity: 0.8) }
                 withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.86, blendDuration: 0.12)) {
                     pos    = CGFloat(snapped)
                     center = snapped
