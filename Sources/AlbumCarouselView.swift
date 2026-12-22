@@ -25,6 +25,16 @@ enum SwipeFeedback {
 private actor CoverDataPool {
     static let shared = CoverDataPool()
 
+    /// 520px 缩略图专用 session：无磁盘缓存。缩略图只存自有 Covers 目录
+    /// （有容量上限与 LRU 淘汰），不再与 URLCache 双份存储；
+    /// 800px 展示图仍走 URLSession.shared + URLCache。
+    static let noDiskCacheSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+
     private struct Waiter {
         let key: String
         let order: Int
@@ -65,15 +75,19 @@ private actor CoverDataPool {
     }
 
     /// 只走网络的下载入口，不处理磁盘缓存。磁盘命中由调用方直接返回，不经过此入口。
-    func data(for key: String) async -> Data? {
-        if let task = inFlight[key] { return await task.value }
+    /// useURLCache=false 时走无磁盘缓存 session（520px 缩略图，只落 Covers 目录）；
+    /// true 时走 URLSession.shared + URLCache（800px 展示图）。
+    /// 去重键带上该标记：非网易云域名下两种尺寸 URL 相同，也不会串缓存策略。
+    func data(for key: String, useURLCache: Bool) async -> Data? {
+        let flightKey = key + (useURLCache ? "#urlcache" : "#nocache")
+        if let task = inFlight[flightKey] { return await task.value }
         guard let url = URL(string: key) else { return nil }
         let task = Task.detached(priority: .userInitiated) {
-            await CoverDataPool.shared.download(url, key: key)
+            await CoverDataPool.shared.download(url, key: key, useURLCache: useURLCache)
         }
-        inFlight[key] = task
+        inFlight[flightKey] = task
         let result = await task.value
-        inFlight[key] = nil
+        inFlight[flightKey] = nil
         return result
     }
 
@@ -111,18 +125,21 @@ private actor CoverDataPool {
         }
     }
 
-    private func download(_ url: URL, key: String) async -> Data? {
+    private func download(_ url: URL, key: String, useURLCache: Bool) async -> Data? {
         // 被丢弃（拖动时低优先级等待者）直接返回 nil：不发请求，
         // 也不执行 releaseDownloadSlot 误扣他人槽位。
         // data(for:) 完成后会清 inFlight，下次进入视图可重新请求。
         guard await acquireDownloadSlot(for: key) else { return nil }
         defer { releaseDownloadSlot() }
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
-                                 timeoutInterval: 25)
+        var request = URLRequest(
+            url: url,
+            cachePolicy: useURLCache ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData,
+            timeoutInterval: 25)
         request.httpShouldHandleCookies = true
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        let session = useURLCache ? URLSession.shared : Self.noDiskCacheSession
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               !data.isEmpty else { return nil }
@@ -212,7 +229,17 @@ final class CoverCache {
         displayStore.totalCostLimit = 128 * 1024 * 1024
         thumbnailStore.totalCostLimit = 48 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
-        URLCache.shared.diskCapacity = 600 * 1024 * 1024
+        // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
+        // session + 自有 Covers 目录），150MB 足够；网易云 API 用自有
+        // session，不受影响。
+        URLCache.shared.diskCapacity = 150 * 1024 * 1024
+        // 一次性清理存量双份数据：旧版本把 520px 图同时存进了 URLCache，
+        // 升级首启清掉，800px 图随后按需重下（中心卡短暂先显 520px 图）。
+        let purgeKey = "bobo.coverCache.urlCachePurged.v1"
+        if !UserDefaults.standard.bool(forKey: purgeKey) {
+            URLCache.shared.removeAllCachedResponses()
+            UserDefaults.standard.set(true, forKey: purgeKey)
+        }
     }
 
     func cached(_ key: String) -> UIImage? {
@@ -286,7 +313,7 @@ final class CoverCache {
         }
 
         // 3. 磁盘未命中：走网络下载（经过 CoverDataPool 并发门）
-        guard let downloaded = await CoverDataPool.shared.data(for: previewKey) else { return nil }
+        guard let downloaded = await CoverDataPool.shared.data(for: previewKey, useURLCache: false) else { return nil }
 
         // 4. 存入磁盘（异步，不阻塞返回）
         Task {
@@ -307,7 +334,7 @@ final class CoverCache {
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
         let displayKey = sizedCoverURL(for: key, pixelSize: 800)
-        guard let data = await CoverDataPool.shared.data(for: displayKey) else { return nil }
+        guard let data = await CoverDataPool.shared.data(for: displayKey, useURLCache: true) else { return nil }
         let image = await Self.decode(data: data, maxPixelSize: 800)
         if let image {
             displayStore.setObject(image, forKey: key as NSString,
@@ -348,7 +375,11 @@ final class CoverCache {
 
         guard !Task.isCancelled else { return }
         await onProgress(0, missingKeys.count)
-        guard !missingKeys.isEmpty else { return }
+        guard !missingKeys.isEmpty else {
+            // 窗口已全部缓存也要给存量超限目录一次淘汰机会（内部节流）。
+            PersistentLibraryCache.trimCoverCacheIfNeeded()
+            return
+        }
 
         // 批量 6 路并发下载
         var index = 0
@@ -369,18 +400,22 @@ final class CoverCache {
             }
             await onProgress(index, missingKeys.count)
         }
+        // 预加载全部完成后触发一次容量淘汰：刚预加载的 ±50 张修改时间
+        // 最新，不会被误删（内部有并发与频率节流）。
+        PersistentLibraryCache.trimCoverCacheIfNeeded()
     }
 
     /// 独立的后台预加载请求可随预加载任务取消，不占用可见封面的共享下载池。
     private static func downloadPreloadData(for key: String) async -> Data? {
         guard let url = URL(string: key) else { return nil }
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad,
+        // 预加载的是 520px 缩略图，只落 Covers 目录，不进 URLCache 避免双份。
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 25)
         request.httpShouldHandleCookies = true
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         guard !Task.isCancelled,
-              let (data, response) = try? await URLSession.shared.data(for: request),
+              let (data, response) = try? await CoverDataPool.noDiskCacheSession.data(for: request),
               !Task.isCancelled,
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
