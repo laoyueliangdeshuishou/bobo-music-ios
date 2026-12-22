@@ -611,8 +611,10 @@ struct NowPlayingBar: View {
         .padding(.bottom, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
-        .borderBeam(.sm, colorVariant: .colorful, theme: .dark, active: glowActive,
-                    borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 0.55)
+        .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
+                    borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
+                    tuning: BeamTuning(strokeOpacity: 1.6, innerOpacity: 1.4, bloomOpacity: 1.6,
+                                       glowBrightness: 1.6, glowSaturate: 1.4))
         .frame(maxWidth: .infinity, alignment: .center)
         // 横竖屏尺寸重排由系统旋转事务协调，避免播放栏额外延迟动画。
     }
