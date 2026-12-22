@@ -39,7 +39,9 @@ actor AudioFileCache {
     private let indexURL: URL
     private var records: [String: AudioCacheEntry] = [:]
     private var pending: [AudioCacheJob] = []
-    private var inFlight = Set<String>()
+    /// 在途下载的 Task 句柄（按缓存键）：切歌/清理时可按 key 取消，
+    /// 不再让跳走的歌下完整曲与当前播放抢带宽。
+    private var inFlight: [String: Task<Void, Never>] = [:]
     private var workerRunning = false
     private var activePlaybackKey: String?
     private var clearRequested = false
@@ -216,6 +218,13 @@ actor AudioFileCache {
         let key = Self.makeKey(songID: songID, quality: quality)
         guard activePlaybackKey != key else { return }
         activePlaybackKey = key
+        // 切到新曲：只保留当前曲一个待缓存任务。删掉非当前曲的
+        // pending 并取消其在途下载（取消走 download 的 catch 清理
+        // staging、不入索引）；当前曲自身的下载不动。
+        pending.removeAll { $0.key != key }
+        for (inFlightKey, task) in inFlight where inFlightKey != key {
+            task.cancel()
+        }
         if clearRequested {
             removeAllExceptActivePlayback()
             clearRequested = false
@@ -237,7 +246,7 @@ actor AudioFileCache {
         // audioURL 只作下载地址与索引记录字段，不进缓存键（签名 URL 会过期变化）。
         let key = Self.makeKey(songID: songID, quality: quality)
         guard records[key] == nil,
-              !inFlight.contains(key),
+              inFlight[key] == nil,
               !pending.contains(where: { $0.key == key }) else { return }
         // 按优先级插入正确位置，保证 processQueue 取出时无需再排序。
         let job = AudioCacheJob(
@@ -259,9 +268,17 @@ actor AudioFileCache {
         while !pending.isEmpty {
             let job = pending.removeFirst()
             guard records[job.key] == nil, !clearRequested else { continue }
-            inFlight.insert(job.key)
-            await download(job)
-            inFlight.remove(job.key)
+            // 入队超约 15 分钟的地址接近签名过期（约 20 分钟），直接
+            // 丢弃不发请求；下次真实播放会重新 enqueue 新地址。
+            guard Date().timeIntervalSince(job.enqueuedAt) < 15 * 60 else { continue }
+            // 下载包成独立 Task 保存句柄供按 key 取消；取消后
+            // URLSession 下载抛错走 download 的 catch 清理。
+            // 旧下载取消退出与新曲 enqueue 交错时，worker 循环复查
+            // pending，不丢新任务、不重复起 worker。
+            let task = Task { await self.download(job) }
+            inFlight[job.key] = task
+            await task.value
+            inFlight[job.key] = nil
         }
         workerRunning = false
     }
@@ -393,6 +410,8 @@ actor AudioFileCache {
     /// 清理时保留当前正在播放的文件；该曲切走/停止后再释放受保护文件。
     func clear() {
         pending.removeAll()
+        // 在途下载一并取消，避免清理后又把文件下回来入索引。
+        for task in inFlight.values { task.cancel() }
         clearRequested = true
         removeAllExceptActivePlayback()
         saveIndex()
