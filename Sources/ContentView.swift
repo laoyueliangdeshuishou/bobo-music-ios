@@ -534,6 +534,9 @@ struct NowPlayingBar: View {
     @ObservedObject var player = AudioPlayer.shared
     @State private var isScrubbing = false
     @State private var previewTime: Double = 0
+    /// 黑胶唱片旋转角度累积：暂停时冻结当前角度，恢复时接着转，不跳变。
+    @State private var discBaseAngle: Double = 0
+    @State private var discStartDate: Date? = nil
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
     /// 流光只在播放中、界面可见且 App 在前台时跑，锁屏后台与沉浸隐藏都不耗电。
@@ -549,6 +552,22 @@ struct NowPlayingBar: View {
     }
 
     var body: some View {
+        Group {
+            switch store.playerBarStyle {
+            case .glass: glassBar
+            case .vinyl: vinylBar
+            case .capsule: capsuleBar
+            }
+        }
+        .onChange(of: player.isPlaying) { _, playing in
+            updateDiscRotation(playing: playing)
+        }
+        .onAppear { updateDiscRotation(playing: player.isPlaying) }
+    }
+
+    // MARK: 玻璃流光（原样式）
+
+    private var glassBar: some View {
         HStack(spacing: isCompactLandscape ? 10 : 16) {
             Button { onLocate() } label: {
                 Cover(key: song.albumCoverUrl)
@@ -668,6 +687,200 @@ struct NowPlayingBar: View {
                                        glowBrightness: 1.6, glowSaturate: 1.4))
         .frame(maxWidth: .infinity, alignment: .center)
         // 横竖屏尺寸重排由系统旋转事务协调，避免播放栏额外延迟动画。
+    }
+
+    // MARK: 黑胶唱片
+
+    private var discSpinning: Bool {
+        player.isPlaying && !isImmersiveHidden && scenePhase == .active && !reduceMotion
+    }
+
+    private func discAngle(at date: Date) -> Double {
+        guard discSpinning, let start = discStartDate else { return discBaseAngle }
+        // 9 秒一圈，与样机一致。
+        return discBaseAngle + date.timeIntervalSince(start) * 40
+    }
+
+    private func updateDiscRotation(playing: Bool) {
+        if playing {
+            if discStartDate == nil { discStartDate = Date() }
+        } else if let start = discStartDate {
+            discBaseAngle += Date().timeIntervalSince(start) * 40
+            discStartDate = nil
+        }
+    }
+
+    private var vinylBar: some View {
+        HStack(spacing: 12) {
+            Button { onLocate() } label: {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !discSpinning)) { context in
+                    Cover(key: song.albumCoverUrl)
+                        .frame(width: isCompactLandscape ? 43 : 54, height: isCompactLandscape ? 43 : 54)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(Color(white: 0.15), lineWidth: 3))
+                        .overlay(
+                            Circle()
+                                .fill(Color.black)
+                                .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1.5))
+                                .frame(width: 13, height: 13)
+                        )
+                        .rotationEffect(.degrees(discAngle(at: context.date)))
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("定位当前专辑")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundColor(.white)
+                Text(song.artist)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .foregroundColor(.white.opacity(0.55))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            transportButton("backward.end.fill", size: 19, label: "上一首") { store.playPrevious() }
+            Button { player.toggle() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.black)
+                    .frame(width: isCompactLandscape ? 40 : 46, height: isCompactLandscape ? 40 : 46)
+                    .background(Color(red: 0.824, green: 0.996, blue: 0.008), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+            transportButton("forward.end.fill", size: 19, label: "下一首") { store.playNext() }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, isCompactLandscape ? 7 : 12)
+        .padding(.bottom, isCompactLandscape ? 10 : 15)
+        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LinearGradient(colors: [Color(white: 0.11), Color(white: 0.063)],
+                                     startPoint: .top, endPoint: .bottom))
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(Color.white.opacity(0.09), lineWidth: 1))
+        }
+        .overlay(alignment: .bottom) { edgeProgressControl }
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    /// 黑胶样式贴在栏底边的进度，可拖动跳转。
+    private var edgeProgressControl: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            let progress = min(max(displayedTime / total, 0), 1)
+            ZStack(alignment: .bottomLeading) {
+                Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
+                Rectangle()
+                    .fill(Color(red: 0.824, green: 0.996, blue: 0.008))
+                    .frame(width: width * progress, height: 3)
+            }
+            .frame(height: 14, alignment: .bottom)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard player.duration > 0 else { return }
+                        isScrubbing = true
+                        previewTime = min(max(value.location.x / width, 0), 1) * total
+                    }
+                    .onEnded { value in
+                        guard player.duration > 0 else {
+                            isScrubbing = false
+                            return
+                        }
+                        let finalTime = min(max(value.location.x / width, 0), 1) * total
+                        previewTime = finalTime
+                        isScrubbing = false
+                        player.seek(to: finalTime)
+                    }
+            )
+            .accessibilityElement()
+            .accessibilityLabel("播放进度")
+            .accessibilityValue("\(Self.format(displayedTime)) / \(Self.format(player.duration))")
+        }
+        .frame(height: 14)
+        .disabled(player.duration <= 0)
+    }
+
+    // MARK: 悬浮胶囊
+
+    private var capsuleBar: some View {
+        HStack(spacing: 11) {
+            Button { onLocate() } label: {
+                Cover(key: song.albumCoverUrl)
+                    .frame(width: 44, height: 44)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("定位当前专辑")
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(song.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .foregroundColor(.white)
+                Text(song.artist)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .foregroundColor(.white.opacity(0.55))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            transportButton("backward.end.fill", size: 18, label: "上一首") { store.playPrevious() }
+
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
+                Circle()
+                    .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
+                    .stroke(Color(red: 0.824, green: 0.996, blue: 0.008),
+                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Button { player.toggle() } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.black)
+                        .frame(width: 38, height: 38)
+                        .background(Color.white, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+            }
+            .frame(width: 48, height: 48)
+
+            transportButton("forward.end.fill", size: 18, label: "下一首") { store.playNext() }
+        }
+        .padding(8)
+        .padding(.trailing, 4)
+        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .background {
+            ZStack {
+                Color.clear.background(.ultraThinMaterial, in: Capsule(style: .continuous))
+                Capsule(style: .continuous).fill(Color.black.opacity(0.45))
+                Capsule(style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 1)
+            }
+        }
+        .padding(.horizontal, isCompactLandscape ? 0 : 14)
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    private func transportButton(_ systemName: String, size: CGFloat, label: String,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: size, weight: .medium))
+                .foregroundColor(.white)
+                .frame(width: 32, height: 40)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private var progressControl: some View {
