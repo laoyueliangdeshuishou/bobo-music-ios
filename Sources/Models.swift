@@ -39,6 +39,40 @@ final class AppStore: ObservableObject {
     @Published var playbackGlowEnabled = UserDefaults.standard.object(forKey: "bobo_playback_glow") as? Bool ?? true {
         didSet { UserDefaults.standard.set(playbackGlowEnabled, forKey: "bobo_playback_glow") }
     }
+    /// 服务器下发的远程配置（开关/公告/最低版本）。启动先用缓存，后台刷新；
+    /// 服务器暂停或断网时保持缓存/默认值，绝不影响播放。
+    @Published var remoteConfig = BackendService.cachedConfig()
+    /// 已关闭的公告内容；同一条公告关闭后不再重复弹，新公告会重新出现。
+    @Published var dismissedAnnouncement = UserDefaults.standard.string(forKey: "bobo_dismissed_announcement") ?? "" {
+        didSet { UserDefaults.standard.set(dismissedAnnouncement, forKey: "bobo_dismissed_announcement") }
+    }
+
+    /// 首页顶部横幅文案：版本过低提醒优先，其次是未关闭的公告；都没有则为空。
+    var bannerText: String {
+        if let minVersion = remoteConfig.minAppVersion, !minVersion.isEmpty,
+           Self.appVersion.compare(minVersion, options: .numeric) == .orderedAscending {
+            return "当前版本较旧，建议更新到 \(minVersion) 或更高版本"
+        }
+        let announcement = remoteConfig.announcement ?? ""
+        return announcement == dismissedAnnouncement ? "" : announcement
+    }
+
+    private static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+
+    func dismissBanner() {
+        dismissedAnnouncement = remoteConfig.announcement ?? ""
+    }
+
+    /// 后台拉取远程配置；失败静默保持现有配置。
+    func refreshRemoteConfig() {
+        Task { @MainActor in
+            if let config = await BackendService.fetchConfig() {
+                remoteConfig = config
+            }
+        }
+    }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
     /// 自动连播连续跳过无法播放歌曲的次数，成功起播或手动切歌清零；设上限防快速连跳失控。

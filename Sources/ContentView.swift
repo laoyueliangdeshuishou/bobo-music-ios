@@ -104,6 +104,35 @@ struct ContentView: View {
                     .transition(.opacity)
             }
         }
+        // 服务器公告/版本提醒横幅：可关闭，同一条关闭后不再弹；沉浸隐藏时不显示。
+        .overlay(alignment: .top) {
+            if !store.bannerText.isEmpty && !isImmersiveHidden {
+                HStack(spacing: 10) {
+                    Image(systemName: "megaphone.fill")
+                        .font(.caption)
+                        .foregroundColor(Color(red: 0.82, green: 1.0, blue: 0.01))
+                    Text(store.bannerText)
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.leading)
+                    Button { store.dismissBanner() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭公告")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
+                .padding(.horizontal, 24)
+                .padding(.top, 64)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: store.bannerText)
         .animation(.easeInOut(duration: 0.25), value: store.errorText)
         .onChange(of: store.errorText) { text in
             guard !text.isEmpty else { return }
@@ -180,6 +209,7 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
+                store.refreshRemoteConfig()
                 if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
                 if store.isLoggedIn {
                     loadLiked()
@@ -315,6 +345,7 @@ struct ContentView: View {
     }
 
     private func bootstrap() {
+        store.refreshRemoteConfig()
         store.isLoggedIn = NeteaseAPI.shared.isLoggedIn()
         store.uid = NeteaseAPI.shared.savedUID ?? 0
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
@@ -488,7 +519,8 @@ struct NowPlayingBar: View {
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
     /// 流光只在播放中、界面可见且 App 在前台时跑，锁屏后台与沉浸隐藏都不耗电。
     private var glowActive: Bool {
-        player.isPlaying && store.playbackGlowEnabled && !isImmersiveHidden
+        player.isPlaying && store.playbackGlowEnabled && store.remoteConfig.glowEnabledByServer
+            && !isImmersiveHidden
             && scenePhase == .active && !reduceMotion
     }
     private var coverSize: CGFloat { isCompactLandscape ? 43 : 50 }
