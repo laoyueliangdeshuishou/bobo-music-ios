@@ -15,6 +15,8 @@ private struct AudioCacheEntry: Codable {
     let fileName: String
     var fileSize: Int64
     let cachedAt: Date
+    /// 落盘时实测时长（秒）；旧条目为 nil，首次命中时校验并回填。
+    var durationSeconds: Double? = nil
 }
 
 private struct AudioCacheJob: Sendable {
@@ -24,6 +26,7 @@ private struct AudioCacheJob: Sendable {
     let quality: Int
     let priority: AudioCachePriority
     let enqueuedAt: Date
+    let expectedDuration: Double?
 }
 
 /// 只缓存已经真正开始播放的音频文件；索引与文件采用原子落盘。
@@ -83,7 +86,8 @@ actor AudioFileCache {
                 let migrated = AudioCacheEntry(
                     key: key, songID: entry.songID, audioURL: entry.audioURL,
                     quality: entry.quality, fileName: entry.fileName,
-                    fileSize: entry.fileSize, cachedAt: entry.cachedAt
+                    fileSize: entry.fileSize, cachedAt: entry.cachedAt,
+                    durationSeconds: entry.durationSeconds
                 )
                 guard let existing = records[key] else {
                     records[key] = migrated
@@ -111,7 +115,8 @@ actor AudioFileCache {
             records[entry.key] = AudioCacheEntry(
                 key: entry.key, songID: entry.songID, audioURL: entry.audioURL,
                 quality: entry.quality, fileName: entry.fileName,
-                fileSize: size, cachedAt: entry.cachedAt
+                fileSize: size, cachedAt: entry.cachedAt,
+                durationSeconds: entry.durationSeconds
             )
             total += size
         }
@@ -134,27 +139,64 @@ actor AudioFileCache {
         try? data.write(to: indexURL, options: .atomic)
     }
 
-    func cachedFileURL(songID: Int, quality: Int) -> URL? {
-        let key = Self.makeKey(songID: songID, quality: quality)
-        guard let entry = records[key] else { return nil }
-        let url = fileURL(for: entry)
-        guard fileManager.fileExists(atPath: url.path) else {
-            totalCachedBytes -= entry.fileSize
-            records[key] = nil
-            saveIndex()
-            return nil
+    /// 按歌曲查最高码率缓存记录。expectedDuration 已知时做时长校验：
+    /// 明显过短（不足预期 90% 且差 >10 秒）的存量试听片段自动删除，
+    /// 返回 nil 改走远程取址，实现开通 VIP 后自愈；旧条目无实测时长
+    /// 时首次命中加载校验并回填。未知预期时长一律放行，避免误删短歌。
+    func cachedFileURL(songID: Int, expectedDuration: Double?) async -> (url: URL, quality: Int)? {
+        let candidates = records.values
+            .filter { $0.songID == songID }
+            .sorted { $0.quality > $1.quality }
+        for entry in candidates {
+            let url = fileURL(for: entry)
+            guard fileManager.fileExists(atPath: url.path) else {
+                totalCachedBytes -= entry.fileSize
+                records[entry.key] = nil
+                saveIndex()
+                continue
+            }
+            if let expectedDuration, expectedDuration > 0 {
+                var actual = entry.durationSeconds
+                if actual == nil {
+                    let asset = AVURLAsset(url: url)
+                    actual = try? await asset.load(.duration).seconds
+                    // await 期间 actor 可重入：条目已被清/换则跳过。
+                    guard records[entry.key] != nil else { continue }
+                    if let actual, actual.isFinite, actual > 0,
+                       !Self.isTooShort(actual: actual, expected: expectedDuration) {
+                        var updated = records[entry.key]!
+                        updated.durationSeconds = actual
+                        records[entry.key] = updated
+                        saveIndex()
+                    }
+                }
+                if let actual, actual.isFinite, actual > 0,
+                   Self.isTooShort(actual: actual, expected: expectedDuration) {
+                    totalCachedBytes = max(0, totalCachedBytes - entry.fileSize)
+                    records[entry.key] = nil
+                    try? fileManager.removeItem(at: url)
+                    saveIndex()
+                    continue
+                }
+            }
+            let current = records[entry.key] ?? entry
+            let size = actualSize(at: url)
+            if size != current.fileSize {
+                totalCachedBytes += (size - current.fileSize)
+                var updated = current
+                updated.fileSize = size
+                records[entry.key] = updated
+                saveIndex()
+            }
+            return (url, current.quality)
         }
-        let size = actualSize(at: url)
-        if size != entry.fileSize {
-            totalCachedBytes += (size - entry.fileSize)
-            records[key] = AudioCacheEntry(
-                key: entry.key, songID: entry.songID, audioURL: entry.audioURL,
-                quality: entry.quality, fileName: entry.fileName,
-                fileSize: size, cachedAt: entry.cachedAt
-            )
-            saveIndex()
-        }
-        return url
+        return nil
+    }
+
+    /// 明显短于预期才判试听/残缺：不足 90% 且差超过 10 秒，
+    /// 容忍片头片尾与短歌的正常差异。
+    private static func isTooShort(actual: Double, expected: Double) -> Bool {
+        actual < expected * 0.9 && expected - actual > 10
     }
 
     /// 删除单条缓存记录与文件，供缓存文件播放硬失败时自愈：
@@ -188,7 +230,7 @@ actor AudioFileCache {
         }
     }
 
-    func enqueue(songID: Int, audioURL: URL, quality: Int, priority: AudioCachePriority) {
+    func enqueue(songID: Int, audioURL: URL, quality: Int, priority: AudioCachePriority, expectedDuration: Double? = nil) {
         guard !clearRequested,
               let scheme = audioURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return }
@@ -200,7 +242,8 @@ actor AudioFileCache {
         // 按优先级插入正确位置，保证 processQueue 取出时无需再排序。
         let job = AudioCacheJob(
             key: key, songID: songID, audioURL: audioURL,
-            quality: quality, priority: priority, enqueuedAt: Date()
+            quality: quality, priority: priority, enqueuedAt: Date(),
+            expectedDuration: expectedDuration
         )
         let insertIndex = pending.firstIndex {
             $0.priority.rawValue < job.priority.rawValue ||
@@ -261,6 +304,13 @@ actor AudioFileCache {
             let isPlayable = try await asset.load(.isPlayable)
             let duration = try await asset.load(.duration)
             // await 期间 actor 可重入，复查清理/取消状态再淘汰落盘。
+            // 时长明显短于预期（试听片段/残缺文件）直接丢弃不入索引，
+            // 作试听标记缺失时的兜底；未知预期时长放行。
+            if let expected = job.expectedDuration, expected > 0,
+               duration.seconds.isFinite,
+               Self.isTooShort(actual: duration.seconds, expected: expected) {
+                return
+            }
             guard isPlayable,
                   duration.seconds.isFinite, duration.seconds > 0,
                   !Task.isCancelled,
@@ -281,7 +331,8 @@ actor AudioFileCache {
                 key: job.key, songID: job.songID,
                 audioURL: job.audioURL.absoluteString,
                 quality: job.quality, fileName: fileName,
-                fileSize: finalSize, cachedAt: Date()
+                fileSize: finalSize, cachedAt: Date(),
+                durationSeconds: duration.seconds
             )
             totalCachedBytes += finalSize
             saveIndex()

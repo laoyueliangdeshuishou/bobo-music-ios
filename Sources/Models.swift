@@ -14,6 +14,9 @@ struct NeteaseSong: Identifiable, Hashable, Codable {
     let albumId: Int
     let albumName: String
     let albumCoverUrl: String
+    /// 歌曲时长（秒），来自接口 dt；可选以兼容旧持久化缓存解码，
+    /// 缺失时音频缓存落盘不做时长比对。
+    var durationSeconds: Double? = nil
 }
 
 @MainActor
@@ -196,18 +199,21 @@ final class AppStore: ObservableObject {
         Task { @MainActor in
             // 先查本地缓存：命中直接播本地文件、不拉网络地址，断网/接口失败也能播已缓存的歌。
             // setActivePlayback 由 AudioPlayer.play 内部统一调用，此处不重复。
-            if let cachedURL = await AudioFileCache.shared.cachedFileURL(
-                songID: song.id, quality: 320000
+            // 按歌曲查最高码率缓存记录（实际码率分键后低码率整曲也要命中）；
+            // 存量试听片段会在查询时被时长校验删除并改走远程取址自愈。
+            if let cached = await AudioFileCache.shared.cachedFileURL(
+                songID: song.id, expectedDuration: song.durationSeconds
             ) {
                 guard currentSong?.id == song.id else { return }
                 // 命中缓存不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
                 AudioPlayer.shared.play(
-                    url: cachedURL, trackID: song.id, quality: 320000
+                    url: cached.url, trackID: song.id, quality: cached.quality,
+                    expectedDuration: song.durationSeconds
                 )
                 return
             }
             guard currentSong?.id == song.id else { return }
-            guard let url = await AudioPlayer.shared.address(for: song.id) else {
+            guard let source = await AudioPlayer.shared.address(for: song.id) else {
                 // 已被更新的切歌取代时不做任何回滚/停播，交给新任务处理。
                 guard currentSong?.id == song.id,
                       trackChangeToken == manualTrackChangeToken else { return }
@@ -243,9 +249,12 @@ final class AppStore: ObservableObject {
             }
             guard currentSong?.id == song.id else { return }
             // 拿到地址不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
+            // 试听源可播但 cacheSourceURL 传 nil 不入整曲缓存；
+            // 非试听以实际码率为 quality 入缓存。
             AudioPlayer.shared.play(
-                url: url, trackID: song.id,
-                cacheSourceURL: url, quality: 320000
+                url: source.url, trackID: song.id,
+                cacheSourceURL: source.isTrial ? nil : source.url,
+                quality: source.bitrate, expectedDuration: song.durationSeconds
             )
         }
     }

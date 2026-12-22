@@ -30,9 +30,9 @@ final class AudioPlayer: ObservableObject {
     private var handlingFailureItem: ObjectIdentifier?
     private let playbackStallTimeout: TimeInterval = 8
     private let bufferingStallTimeout: TimeInterval = 20
-    private var urls: [Int: URL] = [:]
+    private var urls: [Int: SongPlaybackSource] = [:]
     private var stamps: [Int: Date] = [:]
-    private var inflight: [Int: Task<URL?, Never>] = [:]
+    private var inflight: [Int: Task<SongPlaybackSource?, Never>] = [:]
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
     private var assetStamps: [URL: Date] = [:]
@@ -43,6 +43,8 @@ final class AudioPlayer: ObservableObject {
     // 媒体服务重置后靠它原样重建 item
     private var currentURL: URL?
     private var cacheQuality = 320000
+    // 当前曲预期时长（秒），入队缓存时透传作落盘时长比对；未知为 nil。
+    private var cacheExpectedDuration: Double?
     // 当前曲目是否在播本地缓存文件，及其是否已用远程地址自愈重试过。
     // 只有本地源硬失败才删缓存重试，每曲至多一次，防死循环。
     private var currentSourceIsLocalFile = false
@@ -235,19 +237,23 @@ final class AudioPlayer: ObservableObject {
             beginTransition()
             Task { @MainActor in
                 await AudioFileCache.shared.invalidate(songID: trackID, quality: quality)
-                let url = await self.address(for: trackID)
+                let source = await self.address(for: trackID)
                 // 拉地址期间用户可能已切歌/暂停/停止，不抢播、不误跳。
                 guard self.player.currentItem === item,
                       self.trackingTrackID == trackID, self.isPlaying else {
                     if self.player.currentItem === item { self.endTransition() }
                     return
                 }
-                guard let url else {
+                guard let source else {
                     self.skipAfterPlaybackFailure()
                     return
                 }
-                self.play(url: url, trackID: trackID, cacheSourceURL: url,
-                          quality: quality, isCacheFailureRetry: true)
+                // 重拉到试听源时只播不入缓存；非试听按实际码率重新缓存。
+                self.play(url: source.url, trackID: trackID,
+                          cacheSourceURL: source.isTrial ? nil : source.url,
+                          quality: source.bitrate,
+                          expectedDuration: self.cacheExpectedDuration,
+                          isCacheFailureRetry: true)
             }
             return
         }
@@ -324,18 +330,23 @@ final class AudioPlayer: ObservableObject {
                         // 再入队（不打扰正在播的 item）；拉取失败跳过本次缓存，
                         // 下次真实播放会重新入队。
                         let stamp = stamps[trackID]
-                        let isFresh = urls[trackID] == sourceURL
+                        let isFresh = urls[trackID]?.url == sourceURL
                             && stamp.map { Date().timeIntervalSince($0) < urlCacheTTL } == true
+                        let expectedDuration = cacheExpectedDuration
                         Task { @MainActor in
-                            var enqueueURL: URL? = isFresh ? sourceURL : nil
-                            if enqueueURL == nil {
+                            var enqueueSource: SongPlaybackSource? = isFresh
+                                ? SongPlaybackSource(url: sourceURL, bitrate: quality, isTrial: false)
+                                : nil
+                            if enqueueSource == nil {
                                 self.evictAddress(for: trackID)
-                                enqueueURL = await self.address(for: trackID)
+                                enqueueSource = await self.address(for: trackID)
                             }
-                            guard let enqueueURL else { return }
+                            // 重拉到试听源则不入缓存，避免试听片段毒化整曲缓存。
+                            guard let enqueueSource, !enqueueSource.isTrial else { return }
                             await AudioFileCache.shared.enqueue(
-                                songID: trackID, audioURL: enqueueURL,
-                                quality: quality, priority: .playing
+                                songID: trackID, audioURL: enqueueSource.url,
+                                quality: enqueueSource.bitrate, priority: .playing,
+                                expectedDuration: expectedDuration
                             )
                         }
                     }
@@ -750,27 +761,27 @@ final class AudioPlayer: ObservableObject {
     // 不会命中只剩几十秒有效期的临界地址。
     private let urlCacheTTL: TimeInterval = 12 * 60
 
-    func address(for id: Int) async -> URL? {
+    func address(for id: Int) async -> SongPlaybackSource? {
         if let hit = urls[id], Date().timeIntervalSince(stamps[id] ?? .distantPast) < urlCacheTTL {
             return hit
         }
         if let job = inflight[id] { return await job.value }
-        let job = Task<URL?, Never> {
-            guard let url = try? await NeteaseAPI.shared.fetchSongURL(id: id) else { return nil }
-            self.remember(id: id, url: url)
-            return url
+        let job = Task<SongPlaybackSource?, Never> {
+            guard let source = try? await NeteaseAPI.shared.fetchSongURL(id: id) else { return nil }
+            self.remember(id: id, source: source)
+            return source
         }
         inflight[id] = job
-        let url = await job.value
+        let source = await job.value
         inflight[id] = nil
-        return url
+        return source
     }
 
     /// 主动清除某首歌的 URL 缓存，下次 address(for:) 会强制重拉地址。
     /// 在回到前台检测到 item 失败时调用，确保重播时拿到新鲜 URL。
     func evictAddress(for id: Int) {
         // 地址失效时对应预热 asset 一并淘汰，避免 play() 复用到过期签名地址。
-        if let url = urls[id] { evictAsset(for: url) }
+        if let source = urls[id] { evictAsset(for: source.url) }
         urls.removeValue(forKey: id)
         stamps.removeValue(forKey: id)
         inflight[id]?.cancel()
@@ -778,8 +789,8 @@ final class AudioPlayer: ObservableObject {
     }
 
     /// LRU 淘汰：超过 400 条时移除最老的 25%，保留最近预热的地址。
-    private func remember(id: Int, url: URL) {
-        urls[id] = url
+    private func remember(id: Int, source: SongPlaybackSource) {
+        urls[id] = source
         stamps[id] = Date()
         guard urls.count > 400 else { return }
         let evictCount = urls.count / 4
@@ -806,7 +817,7 @@ final class AudioPlayer: ObservableObject {
         let requestedAt = Date()
         let batch = Task { (try? await NeteaseAPI.shared.fetchSongURLs(ids: needed)) ?? [:] }
         for id in needed {
-            inflight[id] = Task<URL?, Never> {
+            inflight[id] = Task<SongPlaybackSource?, Never> {
                 let fetched = await batch.value
                 // evictAddress 取消后不再回填，避免把已清除的旧地址写回缓存。
                 guard !Task.isCancelled else { return nil }
@@ -815,9 +826,9 @@ final class AudioPlayer: ObservableObject {
                 if let stamp = self.stamps[id], stamp > requestedAt, let current = self.urls[id] {
                     return current
                 }
-                guard let url = fetched[id] else { return nil }
-                self.remember(id: id, url: url)
-                return url
+                guard let source = fetched[id] else { return nil }
+                self.remember(id: id, source: source)
+                return source
             }
         }
     }
@@ -838,7 +849,7 @@ final class AudioPlayer: ObservableObject {
     /// 解析地址后,为该歌曲预热 AVURLAsset,切歌时可更快起播
     func warmAsset(for id: Int) {
         Task {
-            guard let url = await address(for: id) else { return }
+            guard let url = await address(for: id)?.url else { return }
             if assets[url] != nil {
                 // 已有新鲜预热直接复用；过期则淘汰后重新预热。
                 if Date().timeIntervalSince(assetStamps[url] ?? .distantPast) < warmedAssetTTL { return }
@@ -862,14 +873,17 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 播放控制
 
-    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000, isCacheFailureRetry: Bool = false) {
+    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000, expectedDuration: Double? = nil, isCacheFailureRetry: Bool = false) {
         // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
         finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
         pendingResumeAfterInterruption = false
         wasPlayingBeforeInterruption = false
         trackingTrackID = trackID
-        cacheSourceURL = sourceURL ?? (url.isFileURL ? nil : url)
+        // 不再对远程 url 兜底：试听源显式传 nil 表示可播但不入缓存，
+        // 兜底会把试听片段当整曲缓存。远程整曲调用方都显式传地址。
+        cacheSourceURL = sourceURL
+        cacheExpectedDuration = expectedDuration
         currentURL = url
         cacheQuality = quality
         currentSourceIsLocalFile = url.isFileURL
@@ -998,6 +1012,7 @@ final class AudioPlayer: ObservableObject {
         duration = 0
         nowPlayingKey = ""
         cacheSourceURL = nil
+        cacheExpectedDuration = nil
         currentURL = nil
         currentSourceIsLocalFile = false
         didRetryAfterLocalCacheFailure = false
