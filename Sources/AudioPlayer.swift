@@ -58,6 +58,17 @@ final class AudioPlayer: ObservableObject {
     // 自动续播或置待恢复标志；手动暂停后接电话，挂断不能自己响起来。
     private var wasPlayingBeforeInterruption = false
 
+    /// 进入暂停/中断的时刻。远程签名地址约 20 分钟过期、缓冲仅预取
+    /// 20 秒，暂停超 10 分钟恢复时旧 item 多半已失效，须重拉续播。
+    private var pausedAt: Date?
+    /// 暂停中 item 失败、回前台时只标记待恢复（不擅自开播）；
+    /// 下次 resume() 消费此标记，原地重拉地址并 seek 回原位置。
+    private(set) var needsRecovery = false
+
+    func markNeedsRecovery() {
+        needsRecovery = true
+    }
+
     // 拖动进度期间,以目标位置为准,避免读到 seek 尚未完成时的旧进度而被拉回
     private var isSeeking = false
     private var seekTarget: Double = 0
@@ -67,9 +78,9 @@ final class AudioPlayer: ObservableObject {
     /// 起播后失败（item 失败/播到一半失败/看门狗超时）：与自然播完分开，
     /// 由 AppStore 计入自动连播失败上限后再决定跳歌或停播。
     var onPlaybackFailed: (() -> Void)?
-    /// resume() 时已无 currentItem（如播到列表末尾 stop 后点播放）：
-    /// 由 AppStore 重拉地址、重建 item 从头播，避免无声假播。
-    var onResumeWithoutItem: (() -> Void)?
+    /// resume() 时 item 已无/已失败/已播完/暂停过久：由 AppStore
+    /// 重拉地址、重建 item 并 seek 到快照位置（秒）续播，避免无声假播。
+    var onResumeWithoutItem: ((Double) -> Void)?
     var onNextCommand: (() -> Void)?
     var onPreviousCommand: (() -> Void)?
     var onPlaybackStarted: ((Int) -> Void)?
@@ -577,6 +588,9 @@ final class AudioPlayer: ObservableObject {
                     // 中断开始：标记 isPlaying=false，不要在这里 pause()
                     // AVAudioSession 中断期间 player 已被系统暂停
                     self.isPlaying = false
+                    // 记录中断开始时刻（连续 began 不覆盖首次；手动暂停
+                    // 后来电则保留更早的暂停时刻，判定更保守）。
+                    if self.pausedAt == nil { self.pausedAt = Date() }
                     self.stopWatchdogTimer()
                     CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                     self.lastObservedMediaTime = nil
@@ -591,21 +605,10 @@ final class AudioPlayer: ObservableObject {
                         return
                     }
                     if shouldResume {
-                        // 系统建议恢复：直接续播
+                        // 系统建议恢复：走 resume() 统一判定，长通话后
+                        // item 已失效/暂停过久时重拉续播而非假播。
                         self.pendingResumeAfterInterruption = false
-                        self.activateSession()
-                        self.resetPlaybackWatchdog()
-                        self.player.play()
-                        // 用 timeControlStatus 验证 AVPlayer 是否真的开始播放
-                        // 而不是盲目把 isPlaying 设为 true
-                        let actuallyPlaying = self.player.timeControlStatus != .paused
-                        self.isPlaying = actuallyPlaying && self.player.currentItem != nil
-                        if self.isPlaying {
-                            self.startWatchdogTimer()
-                            CoverPreloadCoordinator.shared.setPlaybackBusy(true)
-                            self.lastObservedMediaTime = nil
-                            self.refreshNowPlayingState()
-                        }
+                        self.resume()
                     } else {
                         // 系统不建议自动恢复（例如用户手动挂断来电）
                         // 保存标志，等 App 进入前台后由 applicationDidBecomeActive 恢复
@@ -741,18 +744,9 @@ final class AudioPlayer: ObservableObject {
     func resumeIfPendingAfterInterruption() {
         guard pendingResumeAfterInterruption else { return }
         pendingResumeAfterInterruption = false
-        guard player.currentItem != nil else { return }
-        activateSession()
-        resetPlaybackWatchdog()
-        player.play()
-        let actuallyPlaying = player.timeControlStatus != .paused
-        isPlaying = actuallyPlaying
-        if isPlaying {
-            startWatchdogTimer()
-            CoverPreloadCoordinator.shared.setPlaybackBusy(true)
-            lastObservedMediaTime = nil
-            refreshNowPlayingState()
-        }
+        // 走 resume() 统一判定：长中断后重拉地址 seek 回原位置，
+        // 不对失效 item 假置 isPlaying。
+        resume()
     }
 
     // MARK: - 播放地址缓存
@@ -873,12 +867,14 @@ final class AudioPlayer: ObservableObject {
 
     // MARK: - 播放控制
 
-    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000, expectedDuration: Double? = nil, isCacheFailureRetry: Bool = false) {
+    func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000, expectedDuration: Double? = nil, startAt: Double = 0, isCacheFailureRetry: Bool = false) {
         // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
         finalizePlaybackTracking(reachedNaturalEnd: false)
         activateSession()
         pendingResumeAfterInterruption = false
         wasPlayingBeforeInterruption = false
+        pausedAt = nil
+        needsRecovery = false
         trackingTrackID = trackID
         // 不再对远程 url 兜底：试听源显式传 nil 表示可播但不入缓存，
         // 兜底会把试听片段当整曲缓存。远程整曲调用方都显式传地址。
@@ -909,8 +905,10 @@ final class AudioPlayer: ObservableObject {
         trackedPlaybackSeconds = 0
         // 新歌开始,丢弃上一首未完成的拖动状态
         seekGeneration += 1
-        isSeeking = false
-        currentTime = 0
+        let gen = seekGeneration
+        isSeeking = startAt > 0
+        seekTarget = max(0, startAt)
+        currentTime = max(0, startAt)
         duration = 0
         // 取出即消费预热 asset：从缓存移除的同时直接用于起播，复用预热的
         // 连接与头部信息；一次性消费避免同一 asset 被后续重播反复复用。
@@ -932,10 +930,34 @@ final class AudioPlayer: ObservableObject {
         observePlaybackFailure(of: item)
         attachEndObserver(to: item)
         player.volume = 1.0
-        player.play()
         isStopped = false
         isPlaying = true
         startWatchdogTimer()
+        if startAt > 0 {
+            // 重建续播：先 seek 到快照位置、完成后再 play，避免先从头
+            // 出声再跳。代次+item 守卫：seek 期间手动暂停（isPlaying
+            // 已清）/切歌（item 已换）都不抢播；看门狗已启动作兜底，
+            // seek 挂死仍会被判定。
+            player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600),
+                        toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                Task { @MainActor in
+                    guard let self, let item,
+                          self.seekGeneration == gen,
+                          self.player.currentItem === item else { return }
+                    self.isSeeking = false
+                    self.resetPlaybackWatchdog()
+                    self.lastObservedMediaTime = nil
+                    self.currentTime = startAt
+                    if self.isPlaying {
+                        self.activateSession()
+                        self.player.play()
+                    }
+                    self.refreshNowPlayingState()
+                }
+            }
+        } else {
+            player.play()
+        }
         CoverPreloadCoordinator.shared.setPlaybackBusy(true)
         refreshNowPlayingState()
         publishDuration(asset: asset, item: item)
@@ -948,6 +970,7 @@ final class AudioPlayer: ObservableObject {
         stopWatchdogTimer()
         player.pause()
         isPlaying = false
+        pausedAt = Date()
         pendingResumeAfterInterruption = false
         wasPlayingBeforeInterruption = false
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
@@ -959,15 +982,46 @@ final class AudioPlayer: ObservableObject {
         // 已无 currentItem（stop 后 item 已销毁）时不能假装在播：
         // 保持停止状态，回调 AppStore 重建 item 从头播。
         // 播放栏 toggle、锁屏 playCommand、playPrevious 共用此入口。
-        guard player.currentItem != nil else {
+        guard let item = player.currentItem else {
             isPlaying = false
             isStopped = true
             pendingResumeAfterInterruption = false
             wasPlayingBeforeInterruption = false
+            pausedAt = nil
+            needsRecovery = false
             CoverPreloadCoordinator.shared.setPlaybackBusy(false)
-            onResumeWithoutItem?()
+            onResumeWithoutItem?(0)
             return
         }
+        // item 已失败/已播完/暂停过久（远程源超 10 分钟，本地缓存
+        // 文件豁免）/已标记待恢复时，player.play() 只会无声假播，
+        // 等看门狗十几秒后跳下一首。改为清过期地址、快照位置，
+        // 回调 AppStore 重拉地址重建 item 并 seek 回原位置续播；
+        // 取址期间不假置 isPlaying。
+        let itemDuration = item.duration.seconds
+        let ended = itemDuration.isFinite && itemDuration > 0
+            && currentSeconds >= itemDuration - 0.5
+        let pausedTooLong = !currentSourceIsLocalFile
+            && pausedAt.map { Date().timeIntervalSince($0) > 10 * 60 } == true
+        if item.status == .failed || ended || pausedTooLong || needsRecovery {
+            let position = ended ? 0 : max(0, currentSeconds)
+            if let trackID = trackingTrackID {
+                evictAddress(for: trackID)
+            }
+            stopWatchdogTimer()
+            isPlaying = false
+            pendingResumeAfterInterruption = false
+            wasPlayingBeforeInterruption = false
+            pausedAt = nil
+            needsRecovery = false
+            CoverPreloadCoordinator.shared.setPlaybackBusy(false)
+            lastObservedMediaTime = nil
+            refreshNowPlayingState()
+            onResumeWithoutItem?(position)
+            return
+        }
+        pausedAt = nil
+        needsRecovery = false
         activateSession()
         resetPlaybackWatchdog()
         pendingResumeAfterInterruption = false
@@ -1000,6 +1054,8 @@ final class AudioPlayer: ObservableObject {
         isStopped = true
         pendingResumeAfterInterruption = false
         wasPlayingBeforeInterruption = false
+        pausedAt = nil
+        needsRecovery = false
         CoverPreloadCoordinator.shared.setPlaybackBusy(false)
         trackingTrackID = nil
         lastObservedMediaTime = nil

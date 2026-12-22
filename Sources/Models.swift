@@ -90,11 +90,12 @@ final class AppStore: ObservableObject {
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
         }
-        // stop 后点播放（已无 currentItem）：有当前歌曲就重拉地址、
-        // 重建 item 从头播；无当前歌曲则保持停止。
-        AudioPlayer.shared.onResumeWithoutItem = { [weak self] in
+        // stop 后点播放（已无 currentItem）或长暂停/失败恢复：有当前
+        // 歌曲就重拉地址、重建 item 并 seek 回快照位置续播；
+        // 无当前歌曲则保持停止。取址期间切歌由 play 内守卫防抢播。
+        AudioPlayer.shared.onResumeWithoutItem = { [weak self] position in
             guard let self, let song = self.currentSong else { return }
-            self.play(song)
+            self.play(song, startAt: position)
         }
         // 播放上报：回调内只做最轻量的前置检查，详细校验交由 submitPlayHistory 内部处理。
         AudioPlayer.shared.onPlaybackStarted = { [weak self] songID in
@@ -216,7 +217,7 @@ final class AppStore: ObservableObject {
         likedRefreshFailedAt[uid] = Date()
     }
 
-    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {
+    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual, startAt: Double = 0) {
         if origin == .manual {
             manualTrackChangeToken += 1
             consecutiveAutoSkipFailures = 0
@@ -242,7 +243,7 @@ final class AppStore: ObservableObject {
                 // 命中缓存不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
                 AudioPlayer.shared.play(
                     url: cached.url, trackID: song.id, quality: cached.quality,
-                    expectedDuration: song.durationSeconds
+                    expectedDuration: song.durationSeconds, startAt: startAt
                 )
                 return
             }
@@ -288,7 +289,8 @@ final class AppStore: ObservableObject {
             AudioPlayer.shared.play(
                 url: source.url, trackID: song.id,
                 cacheSourceURL: source.isTrial ? nil : source.url,
-                quality: source.bitrate, expectedDuration: song.durationSeconds
+                quality: source.bitrate, expectedDuration: song.durationSeconds,
+                startAt: startAt
             )
         }
     }

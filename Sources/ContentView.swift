@@ -217,13 +217,17 @@ struct ContentView: View {
                     loadLiked()
                     store.retryPendingPlayHistory()
                 }
-                // 回到前台时检测 AVPlayerItem 是否已失败。
-                // isStopped=false 表示用户有播放意图，但 item 进入 failed 状态后
-                // resume()/player.play() 对其完全无效，必须重新拉取 URL 并重建 item。
+                // 回到前台时检测 AVPlayerItem 是否已失败。仅原本有播放
+                // 意图（isPlaying）才自动重拉续播并保留进度；暂停状态
+                // 只标记待恢复，不擅自开播、不丢进度，下次点播放时由
+                // resume() 原地重拉 seek 回原位置。
                 if !player.isStopped, player.currentItemFailed, let song = store.currentSong {
-                    // 清掉可能已过期的 URL 缓存，确保重新起播时拿到新鲜地址
-                    AudioPlayer.shared.evictAddress(for: song.id)
-                    store.play(song)
+                    if player.isPlaying {
+                        AudioPlayer.shared.evictAddress(for: song.id)
+                        store.play(song, startAt: max(0, player.currentSeconds))
+                    } else {
+                        player.markNeedsRecovery()
+                    }
                 }
             }
         }
