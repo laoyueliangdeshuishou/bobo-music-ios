@@ -152,7 +152,8 @@ struct LoginView: View {
         d.removeObject(forKey: "netease_uid")
         d.removeObject(forKey: "netease_name")
         d.removeObject(forKey: "netease_avatar")
-        d.removeObject(forKey: "netease_session_cookies")
+        // 凭证在 Keychain：同步删除 Keychain 与旧明文条目。
+        NeteaseAPI.clearSession()
         store.isLoggedIn = false
         store.uid = 0
         store.username = ""

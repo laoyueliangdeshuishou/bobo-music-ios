@@ -14,6 +14,9 @@ struct NeteaseSong: Identifiable, Hashable, Codable {
     let albumId: Int
     let albumName: String
     let albumCoverUrl: String
+    /// 歌曲时长（秒），来自接口 dt；可选以兼容旧持久化缓存解码，
+    /// 缺失时音频缓存落盘不做时长比对。
+    var durationSeconds: Double? = nil
 }
 
 @MainActor
@@ -87,11 +90,12 @@ final class AppStore: ObservableObject {
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
         }
-        // stop 后点播放（已无 currentItem）：有当前歌曲就重拉地址、
-        // 重建 item 从头播；无当前歌曲则保持停止。
-        AudioPlayer.shared.onResumeWithoutItem = { [weak self] in
+        // stop 后点播放（已无 currentItem）或长暂停/失败恢复：有当前
+        // 歌曲就重拉地址、重建 item 并 seek 回快照位置续播；
+        // 无当前歌曲则保持停止。取址期间切歌由 play 内守卫防抢播。
+        AudioPlayer.shared.onResumeWithoutItem = { [weak self] position in
             guard let self, let song = self.currentSong else { return }
-            self.play(song)
+            self.play(song, startAt: position)
         }
         // 播放上报：回调内只做最轻量的前置检查，详细校验交由 submitPlayHistory 内部处理。
         AudioPlayer.shared.onPlaybackStarted = { [weak self] songID in
@@ -179,7 +183,41 @@ final class AppStore: ObservableObject {
         PersistentLibraryCache.saveSongs(list, uid: uid)
     }
 
-    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual) {
+    // MARK: - 喜欢列表刷新节流
+    // 回前台自动刷新距上次成功不足 10 分钟则跳过，避免锁屏解锁/切回
+    // App 反复全量拉千首列表；失败后 60 秒内不自动重试，防风控。
+    // 登录/设置页关闭等强制刷新不受节流限制。
+    private var likedRefreshFailedAt: [Int: Date] = [:]
+
+    private static func likedRefreshKey(uid: Int) -> String {
+        "bobo_liked_refreshed_at_\(uid)"
+    }
+
+    func shouldRefreshLiked(uid: Int, force: Bool) -> Bool {
+        if force { return true }
+        let now = Date()
+        if let failedAt = likedRefreshFailedAt[uid],
+           now.timeIntervalSince(failedAt) < 60 {
+            return false
+        }
+        let last = UserDefaults.standard.double(forKey: Self.likedRefreshKey(uid: uid))
+        guard last > 0 else { return true }
+        let elapsed = now.timeIntervalSince1970 - last
+        // 未来时间戳（时钟回拨/数据异常）视为过期，允许刷新。
+        return elapsed < 0 || elapsed >= 10 * 60
+    }
+
+    func markLikedRefreshSucceeded(uid: Int) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                  forKey: Self.likedRefreshKey(uid: uid))
+        likedRefreshFailedAt[uid] = nil
+    }
+
+    func markLikedRefreshFailed(uid: Int) {
+        likedRefreshFailedAt[uid] = Date()
+    }
+
+    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual, startAt: Double = 0) {
         if origin == .manual {
             manualTrackChangeToken += 1
             consecutiveAutoSkipFailures = 0
@@ -196,18 +234,21 @@ final class AppStore: ObservableObject {
         Task { @MainActor in
             // 先查本地缓存：命中直接播本地文件、不拉网络地址，断网/接口失败也能播已缓存的歌。
             // setActivePlayback 由 AudioPlayer.play 内部统一调用，此处不重复。
-            if let cachedURL = await AudioFileCache.shared.cachedFileURL(
-                songID: song.id, quality: 320000
+            // 按歌曲查最高码率缓存记录（实际码率分键后低码率整曲也要命中）；
+            // 存量试听片段会在查询时被时长校验删除并改走远程取址自愈。
+            if let cached = await AudioFileCache.shared.cachedFileURL(
+                songID: song.id, expectedDuration: song.durationSeconds
             ) {
                 guard currentSong?.id == song.id else { return }
                 // 命中缓存不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
                 AudioPlayer.shared.play(
-                    url: cachedURL, trackID: song.id, quality: 320000
+                    url: cached.url, trackID: song.id, quality: cached.quality,
+                    expectedDuration: song.durationSeconds, startAt: startAt
                 )
                 return
             }
             guard currentSong?.id == song.id else { return }
-            guard let url = await AudioPlayer.shared.address(for: song.id) else {
+            guard let source = await AudioPlayer.shared.address(for: song.id) else {
                 // 已被更新的切歌取代时不做任何回滚/停播，交给新任务处理。
                 guard currentSong?.id == song.id,
                       trackChangeToken == manualTrackChangeToken else { return }
@@ -243,9 +284,13 @@ final class AppStore: ObservableObject {
             }
             guard currentSong?.id == song.id else { return }
             // 拿到地址不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
+            // 试听源可播但 cacheSourceURL 传 nil 不入整曲缓存；
+            // 非试听以实际码率为 quality 入缓存。
             AudioPlayer.shared.play(
-                url: url, trackID: song.id,
-                cacheSourceURL: url, quality: 320000
+                url: source.url, trackID: song.id,
+                cacheSourceURL: source.isTrial ? nil : source.url,
+                quality: source.bitrate, expectedDuration: song.durationSeconds,
+                startAt: startAt
             )
         }
     }

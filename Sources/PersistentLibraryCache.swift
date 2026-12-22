@@ -100,10 +100,18 @@ enum PersistentLibraryCache {
         return songs
     }
 
+    /// 歌曲列表写盘串行队列：JSON 编码与 atomic 写盘移出主线程，
+    /// 串行保证多次保存不乱序、后写覆盖先写。
+    private static let saveQueue = DispatchQueue(
+        label: "bobo.library-cache.save", qos: .utility
+    )
+
     static func saveSongs(_ songs: [NeteaseSong], uid: Int) {
-        guard let data = try? JSONEncoder().encode(songs) else { return }
-        let destination = libraryDirectory(uid: uid).appendingPathComponent("liked_songs.json")
-        try? data.write(to: destination, options: .atomic)
+        saveQueue.async {
+            guard let data = try? JSONEncoder().encode(songs) else { return }
+            let destination = libraryDirectory(uid: uid).appendingPathComponent("liked_songs.json")
+            try? data.write(to: destination, options: .atomic)
+        }
     }
 
     static func clear(uid: Int) async {

@@ -20,6 +20,14 @@ enum APIError: Error, LocalizedError {
     }
 }
 
+/// 取址结果：除地址外带实际码率与是否试听片段。试听地址可播但
+/// 绝不能入整曲缓存；实际码率决定缓存键，避免按请求码率误标。
+struct SongPlaybackSource {
+    let url: URL
+    let bitrate: Int
+    let isTrial: Bool
+}
+
 final class NeteaseAPI {
     static let shared = NeteaseAPI()
 
@@ -186,13 +194,16 @@ final class NeteaseAPI {
         guard let id = t["id"] as? Int, let name = t["name"] as? String else { return nil }
         let ar = (t["ar"] as? [[String: Any]])?.first
         let al = t["al"] as? [String: Any]
+        // dt 为歌曲时长（毫秒）；缺失/非正时为 nil，缓存时长校验放行。
+        let dtMs = (t["dt"] as? Int) ?? (t["dt"] as? NSNumber)?.intValue ?? 0
         return NeteaseSong(
             id:            id,
             name:          name,
             artist:        ar?["name"]   as? String ?? "",
             albumId:       al?["id"]     as? Int    ?? 0,
             albumName:     al?["name"]   as? String ?? "",
-            albumCoverUrl: al?["picUrl"] as? String ?? ""
+            albumCoverUrl: al?["picUrl"] as? String ?? "",
+            durationSeconds: dtMs > 0 ? Double(dtMs) / 1000 : nil
         )
     }
 
@@ -240,7 +251,7 @@ final class NeteaseAPI {
         return trackIds.compactMap { byId[$0] }
     }
 
-    func fetchSongURL(id: Int) async throws -> URL? {
+    func fetchSongURL(id: Int) async throws -> SongPlaybackSource? {
         do {
             return try await requestSongURL(id: id)
         } catch let error as URLError
@@ -252,36 +263,43 @@ final class NeteaseAPI {
         }
     }
 
-    private func requestSongURL(id: Int) async throws -> URL? {
+    private func requestSongURL(id: Int) async throws -> SongPlaybackSource? {
         // 取播放地址用 8 秒短超时：锁屏连播等不起默认的长挂起。
         let res = try await post(path: "/song/enhance/player/url",
                                  body: ["ids": [id], "br": 320000], timeout: 8)
-        guard
-            let data   = res["data"] as? [[String: Any]],
-            let urlStr = data.first?["url"] as? String, !urlStr.isEmpty,
-            let url    = URL(string: urlStr)
-        else { return nil }
-        return url
+        guard let item = (res["data"] as? [[String: Any]])?.first else { return nil }
+        return Self.parsePlaybackSource(item)
+    }
+
+    /// 解析单条取址结果：freeTrialInfo 非空判试听（字段形态未经真机
+    /// 实测，误判只影响是否入缓存、不影响播放）；实际 br 缺失或非正
+    /// 时回退请求值 320000。
+    private static func parsePlaybackSource(_ item: [String: Any]) -> SongPlaybackSource? {
+        guard let urlStr = item["url"] as? String, !urlStr.isEmpty,
+              let url = URL(string: urlStr) else { return nil }
+        let br = (item["br"] as? Int) ?? (item["br"] as? NSNumber)?.intValue ?? 0
+        let trial = item["freeTrialInfo"]
+        let isTrial = trial != nil && !(trial is NSNull)
+        return SongPlaybackSource(url: url, bitrate: br > 0 ? br : 320000, isTrial: isTrial)
     }
 
     /// 批量拉播放地址：同一接口的 ids 数组一次请求多首。
     /// 按响应每项的歌曲 id 回填（不依赖返回顺序）；缺项、无地址
     /// 或 id 不在请求集合内的项直接丢弃，不缓存，点播时再单曲拉取。
-    func fetchSongURLs(ids: [Int]) async throws -> [Int: URL] {
+    func fetchSongURLs(ids: [Int]) async throws -> [Int: SongPlaybackSource] {
         guard !ids.isEmpty else { return [:] }
         let res = try await post(path: "/song/enhance/player/url",
                                  body: ["ids": ids, "br": 320000])
         guard let data = res["data"] as? [[String: Any]] else { return [:] }
         let wanted = Set(ids)
-        var result: [Int: URL] = [:]
+        var result: [Int: SongPlaybackSource] = [:]
         for item in data {
             guard
                 let id = (item["id"] as? Int) ?? (item["id"] as? NSNumber)?.intValue,
                 wanted.contains(id),
-                let urlStr = item["url"] as? String, !urlStr.isEmpty,
-                let url = URL(string: urlStr)
+                let source = Self.parsePlaybackSource(item)
             else { continue }
-            result[id] = url
+            result[id] = source
         }
         return result
     }
