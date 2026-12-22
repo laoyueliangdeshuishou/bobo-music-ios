@@ -74,6 +74,17 @@ struct LoginView: View {
                 Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
                 Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
                 Toggle("播放光效", isOn: $store.playbackGlowEnabled)
+                HStack {
+                    Text("播放栏样式")
+                    Spacer()
+                    Picker("播放栏样式", selection: $store.playerBarStyle) {
+                        ForEach(PlayerBarStyle.allCases, id: \.self) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
             }
             .toggleStyle(LiquidGlassToggleStyle())
             .foregroundColor(.white)
