@@ -19,6 +19,21 @@ struct NeteaseSong: Identifiable, Hashable, Codable {
     var durationSeconds: Double? = nil
 }
 
+/// 底部播放栏样式，设置里可切换，默认玻璃流光（原样式）。
+enum PlayerBarStyle: String, CaseIterable {
+    case glass
+    case vinyl
+    case capsule
+
+    var title: String {
+        switch self {
+        case .glass: return "玻璃流光"
+        case .vinyl: return "黑胶唱片"
+        case .capsule: return "悬浮胶囊"
+        }
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
@@ -41,6 +56,10 @@ final class AppStore: ObservableObject {
     /// 播放时底部播放栏的流光边框（BorderBeam），默认开，可在设置里关。
     @Published var playbackGlowEnabled = UserDefaults.standard.object(forKey: "bobo_playback_glow") as? Bool ?? true {
         didSet { UserDefaults.standard.set(playbackGlowEnabled, forKey: "bobo_playback_glow") }
+    }
+    /// 播放栏样式（玻璃流光 / 黑胶唱片 / 悬浮胶囊），设置里切换并持久化。
+    @Published var playerBarStyle = PlayerBarStyle(rawValue: UserDefaults.standard.string(forKey: "bobo_player_bar_style") ?? "") ?? .glass {
+        didSet { UserDefaults.standard.set(playerBarStyle.rawValue, forKey: "bobo_player_bar_style") }
     }
     /// 服务器下发的远程配置（开关/公告/最低版本）。启动先用缓存，后台刷新；
     /// 服务器暂停或断网时保持缓存/默认值，绝不影响播放。
