@@ -632,7 +632,13 @@ struct AlbumCarouselView: View {
 
     @State private var pos:          CGFloat = 0
     @State private var center:       Int     = 0
+    /// 标题显示的中心索引:与 center 防抖同步,快甩时不逐张闪烁换字。
+    @State private var captionCenter: Int    = 0
+    @State private var captionTask:  Task<Void, Never>?
     @State private var isDragging:   Bool    = false
+    /// 左右滑动浏览中(含松手吸附动画):标题强制可见,停稳后才按播放状态淡出。
+    @State private var isBrowsing:   Bool    = false
+    @State private var browseEndTask: Task<Void, Never>?
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var lastTickDate: Date    = .distantPast
@@ -688,9 +694,10 @@ struct AlbumCarouselView: View {
                     .allowsHitTesting(false)
 
                     // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
-                    // 倒影下方不再显示;滑动中淡出、停稳淡入,
-                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;暂停且封面状态才显示,
-                    // 播放/歌词状态隐藏,不遮挡歌词。不拦截手势。
+                    // 倒影下方不再显示;左右滑动浏览期间强制可见(播放中也看得到,
+                    // 文字跟随最近中心、防抖换字),停稳后播放中淡出、暂停保持;
+                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;歌词状态隐藏,不遮挡歌词。
+                    // 不拦截手势。
                     // 歌词只占中心封面方块:与中心卡片同位置同尺寸
                     // (含沉浸缩放),背景透明纯黑,上下渐隐。
                     // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
@@ -712,7 +719,7 @@ struct AlbumCarouselView: View {
                         .zIndex(150)
                     }
 
-                    if albums.indices.contains(center) {
+                    if albums.indices.contains(captionCenter) {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
                         let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
@@ -721,11 +728,11 @@ struct AlbumCarouselView: View {
                         // 封面下沿在卡片坐标系中的位置(卡片中心为原点)
                         let coverBottomY = cardCenterY + (cardSize - totalH / 2) * cardScale
                         VStack(spacing: 2) {
-                            Text(albums[center].name)
+                            Text(albums[captionCenter].name)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
-                            Text(albums[center].artist)
+                            Text(albums[captionCenter].artist)
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.62))
                                 .lineLimit(1)
@@ -737,13 +744,15 @@ struct AlbumCarouselView: View {
                             LinearGradient(colors: [.clear, .black.opacity(0.72)],
                                            startPoint: .top, endPoint: .bottom)
                         }
-                        // 暂停且封面状态才显示;播放淡出、歌词状态隐藏
-                        // (竖横屏同规则),沉浸隐藏一并淡出。
-                        .opacity(Double(settled) * (isImmersive ? 0 : 1)
-                                 * (showLyrics ? 0 : 1) * (player.isPlaying ? 0 : 1))
+                        // 滑动浏览期间强制可见(播放中也看得到);停稳后
+                        // 播放淡出、暂停保持;歌词状态隐藏(竖横屏同规则),
+                        // 沉浸隐藏一并淡出。
+                        .opacity((isBrowsing ? 1 : Double(settled) * (player.isPlaying ? 0 : 1))
+                                 * (isImmersive ? 0 : 1) * (showLyrics ? 0 : 1))
                         .animation(.easeInOut(duration: 0.42), value: isImmersive)
                         .animation(.easeInOut(duration: 0.35), value: showLyrics)
                         .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+                        .animation(.easeInOut(duration: 0.2), value: isBrowsing)
                         .position(x: geo.size.width / 2, y: coverBottomY - 24)
                         // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
                         // 否则横屏叠字会被中心封面盖住。
@@ -763,13 +772,24 @@ struct AlbumCarouselView: View {
             .clipped()
             .onAppear {
                 syncPos()
+                captionCenter = center
                 SwipeFeedback.prepare()
                 CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
             }
             .onChange(of: center) { newCenter in
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
+                // 标题文字防抖跟随最近中心:慢滑及时更新,快甩不逐张闪烁。
+                captionTask?.cancel()
+                captionTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 90_000_000)
+                    guard !Task.isCancelled, center == newCenter else { return }
+                    captionCenter = newCenter
+                }
             }
-            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel() }
+            .onDisappear {
+                snapTask?.cancel(); prefetchTask?.cancel()
+                captionTask?.cancel(); browseEndTask?.cancel()
+            }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
@@ -975,6 +995,9 @@ struct AlbumCarouselView: View {
                     pendingCenterTap?.cancel()
                     lastCenterTap = .distantPast
                     isDragging   = true
+                    // 滑动浏览期间标题强制可见,播放中也看得到歌名歌手。
+                    browseEndTask?.cancel()
+                    isBrowsing   = true
                     snapTask?.cancel()
                     prefetchTask?.cancel()
                     dragStartPos = pos
@@ -1009,6 +1032,16 @@ struct AlbumCarouselView: View {
                 withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.86, blendDuration: 0.12)) {
                     pos    = CGFloat(snapped)
                     center = snapped
+                }
+                // 落点标题立即对齐;吸附停稳后结束浏览态,
+                // 播放中标题再淡出,暂停则保持显示。
+                captionTask?.cancel()
+                captionCenter = snapped
+                browseEndTask?.cancel()
+                browseEndTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled else { return }
+                    isBrowsing = false
                 }
                 prefetch(around: snapped)
                 // 拖动结束后，以落点为中心更新预加载窗口
