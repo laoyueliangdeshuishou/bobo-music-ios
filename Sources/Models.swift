@@ -34,6 +34,19 @@ enum PlayerBarStyle: String, CaseIterable {
     }
 }
 
+/// 搜索范围，设置里可切换，默认只搜我的歌单（喜欢列表）。
+enum SearchScope: String, CaseIterable {
+    case myPlaylist
+    case global
+
+    var title: String {
+        switch self {
+        case .myPlaylist: return "我的歌单"
+        case .global: return "全局搜索"
+        }
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
@@ -120,6 +133,32 @@ final class AppStore: ObservableObject {
     /// 播放栏样式（玻璃流光 / 黑胶唱片 / 悬浮胶囊），设置里切换并持久化。
     @Published var playerBarStyle = PlayerBarStyle(rawValue: UserDefaults.standard.string(forKey: "bobo_player_bar_style") ?? "") ?? .glass {
         didSet { UserDefaults.standard.set(playerBarStyle.rawValue, forKey: "bobo_player_bar_style") }
+    }
+    /// 搜索范围（我的歌单 / 全局搜索），设置里切换并持久化，默认我的歌单。
+    @Published var searchScope = SearchScope(rawValue: UserDefaults.standard.string(forKey: "bobo_search_scope") ?? "") ?? .myPlaylist {
+        didSet { UserDefaults.standard.set(searchScope.rawValue, forKey: "bobo_search_scope") }
+    }
+
+    /// 我的歌单本地搜索:在喜欢列表里按歌名/歌手/专辑名匹配,
+    /// 歌名命中优先于歌手、歌手优先于专辑,同级保持歌单原顺序;
+    /// 无匹配返回空数组(界面不弹文字提示,轮播保持现状)。
+    func searchMyPlaylist(keyword: String) -> [NeteaseSong] {
+        let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return [] }
+        func rank(_ song: NeteaseSong) -> Int? {
+            if song.name.localizedCaseInsensitiveContains(key) { return 0 }
+            if song.artist.localizedCaseInsensitiveContains(key) { return 1 }
+            if song.albumName.localizedCaseInsensitiveContains(key) { return 2 }
+            return nil
+        }
+        var seen = Set<Int>()
+        return songs.enumerated()
+            .compactMap { index, song -> (Int, Int, NeteaseSong)? in
+                guard seen.insert(song.id).inserted, let r = rank(song) else { return nil }
+                return (r, index, song)
+            }
+            .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            .map { $0.2 }
     }
     /// 服务器下发的远程配置（开关/公告/最低版本）。启动先用缓存，后台刷新；
     /// 服务器暂停或断网时保持缓存/默认值，绝不影响播放。

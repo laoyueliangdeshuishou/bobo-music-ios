@@ -288,6 +288,13 @@ struct ContentView: View {
         .onChange(of: searchText) { text in
             scheduleSearch(text)
         }
+        .onChange(of: store.searchScope) { _ in
+            // 搜索态下在设置里切换范围:立即按当前关键词按新范围重搜;
+            // 非搜索态只影响下一次搜索。
+            if isSearchMode, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                scheduleSearch(searchText, immediate: true)
+            }
+        }
         .animation(.easeInOut(duration: 0.25), value: showSearchField)
     }
 
@@ -494,7 +501,9 @@ struct ContentView: View {
         scheduleImmersiveHide()
     }
 
-    /// 输入防抖约 500ms 自动搜,回车立即搜;无结果文字计数提示。
+    /// 输入防抖约 500ms 自动搜,回车立即搜;无结果不弹文字提示,
+    /// 轮播保持现状(空结果时 displayAlbums 回退喜欢列表,不崩溃)。
+    /// 范围按设置:我的歌单本地匹配喜欢列表,全局走网易云搜索。
     private func scheduleSearch(_ text: String, immediate: Bool = false) {
         searchTask?.cancel()
         let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -503,20 +512,25 @@ struct ContentView: View {
             store.searchSongs = []
             return
         }
+        let scope = store.searchScope
         searchTask = Task { @MainActor in
             if !immediate {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled else { return }
             }
+            if scope == .myPlaylist {
+                guard !Task.isCancelled, isSearchMode, store.searchScope == scope,
+                      searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
+                else { return }
+                store.searchSongs = store.searchMyPlaylist(keyword: keyword)
+                return
+            }
             do {
                 let results = try await NeteaseAPI.shared.searchSongs(keyword: keyword)
-                guard !Task.isCancelled, isSearchMode,
+                guard !Task.isCancelled, isSearchMode, store.searchScope == scope,
                       searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
                 else { return }
                 store.searchSongs = results
-                if results.isEmpty {
-                    store.errorText = "没有搜到相关歌曲"
-                }
             } catch APIError.sessionExpired {
                 guard !Task.isCancelled else { return }
                 store.errorText = "登录已过期，请点左上角重新登录"
