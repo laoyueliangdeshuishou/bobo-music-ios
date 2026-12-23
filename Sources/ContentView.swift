@@ -256,33 +256,20 @@ struct ContentView: View {
             }
     }
 
+    /// 自动隐藏界面:横竖屏都适用,只看播放状态与开关,不再要求横屏/锁定。
     private var canUseImmersiveMode: Bool {
-        isLandscapeInterfaceActive && player.isPlaying &&
-        store.autoLandscapePlayback && store.autoHideLandscapeUI
+        player.isPlaying && store.autoHideLandscapeUI
     }
 
     private func scheduleImmersiveHide() {
         immersiveTask?.cancel()
         guard !immersiveUIHeldUntilDoubleTap else { return }
-        guard player.isPlaying,
-              store.autoLandscapePlayback,
-              store.autoHideLandscapeUI else {
+        guard canUseImmersiveMode else {
             restoreImmersiveUI()
             return
         }
         immersiveTask = Task { @MainActor in
-            // 首次播放时方向请求是异步的；轮询实际窗口方向，等待系统完成横屏切换。
-            var attempts = 0
-            while !Task.isCancelled && !canUseImmersiveMode && attempts < 60 {
-                guard player.isPlaying,
-                      store.autoLandscapePlayback,
-                      store.autoHideLandscapeUI else { return }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                attempts += 1
-            }
-            guard !Task.isCancelled, canUseImmersiveMode else { return }
-
-            // 实际窗口进入横屏后，稳定等待 2 秒再隐藏界面。
+            // 播放/交互后稳定等待 2 秒再隐藏界面(横竖屏一致)。
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, canUseImmersiveMode else { return }
             withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {

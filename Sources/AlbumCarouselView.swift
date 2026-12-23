@@ -711,7 +711,7 @@ struct AlbumCarouselView: View {
                     // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
                     // 倒影下方不再显示;左右滑动浏览期间强制可见(播放中也看得到,
                     // 相邻两卡标题交叉淡入淡出),停稳后播放中淡出、暂停保持;
-                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;歌词状态隐藏,不遮挡歌词。
+                    // 自动隐藏时一起淡出,但滑动浏览期间强制可见;歌词状态隐藏,不遮挡歌词。
                     // 不拦截手势。
                     // 歌词只占中心封面方块:与中心卡片同位置同尺寸
                     // (含沉浸缩放),背景透明纯黑,上下渐隐。
@@ -960,8 +960,9 @@ struct AlbumCarouselView: View {
                 }
                 .frame(width: cardSize, height: cardSize, alignment: .bottom)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                // 滑动浏览时标题强制可见(界面已自动隐藏也一样),停稳后沉浸态再淡出。
                 .opacity(near * captionVisibility
-                         * (isImmersive ? 0 : 1) * (showLyrics ? 0 : 1))
+                         * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
                 .animation(.easeInOut(duration: 0.42), value: isImmersive)
                 .animation(.easeInOut(duration: 0.35), value: showLyrics)
                 .animation(.easeInOut(duration: 0.35), value: player.isPlaying)

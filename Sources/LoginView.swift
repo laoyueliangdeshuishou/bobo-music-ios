@@ -72,7 +72,7 @@ struct LoginView: View {
 
             VStack(spacing: 12) {
                 Toggle("锁定横屏模式", isOn: $store.autoLandscapePlayback)
-                Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+                Toggle("自动隐藏界面", isOn: $store.autoHideLandscapeUI)
                 Toggle("播放光效", isOn: $store.playbackGlowEnabled)
                 HStack {
                     Text("播放栏样式")
