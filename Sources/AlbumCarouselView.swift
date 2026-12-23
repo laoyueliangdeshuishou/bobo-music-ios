@@ -635,9 +635,6 @@ struct AlbumCarouselView: View {
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var lastTickDate: Date    = .distantPast
-    @State private var ambientColor: Color = .clear
-    @State private var ambientCache: [String: Color] = [:]
-    @State private var ambientTask: Task<Void, Never>?
     @State private var snapTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
     /// 中心封面单击/双击消歧:单击动作延迟 0.32 秒待确认不是双击,
@@ -665,16 +662,6 @@ struct AlbumCarouselView: View {
         } else {
             GeometryReader { geo in
                 ZStack {
-                    // 中心封面氛围光:主色光晕垫在卡片后面,换中心平滑过渡。
-                    Circle()
-                        .fill(ambientColor.opacity(0.38))
-                        .frame(width: 520, height: 520)
-                        .blur(radius: 90)
-                        .position(x: geo.size.width / 2,
-                                  y: geo.size.height / 2 - 60)
-                        .allowsHitTesting(false)
-                        .animation(.easeInOut(duration: 0.6), value: ambientColor)
-
                     ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
                     }
@@ -701,9 +688,10 @@ struct AlbumCarouselView: View {
 
                     // 中心专辑标题:竖屏在倒影下方,横屏叠在中心封面底部
                     // (倒影下方是播放栏没地方);滑动中淡出、停稳淡入,
-                    // 算进 UI 隐藏:沉浸隐藏时一起淡出。不拦截任何手势。
+                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;歌词状态下横屏叠字
+                    // 会遮挡歌词,一并隐藏(竖屏标题在倒影下方保留)。不拦截手势。
                     // 歌词只占中心封面方块:与中心卡片同位置同尺寸
-                    // (含沉浸缩放),背景透明透出氛围光,上下渐隐。
+                    // (含沉浸缩放),背景透明纯黑,上下渐隐。
                     // 两侧封面/倒影/中心标题都保留(变暗见 cardView)。
                     if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
@@ -751,8 +739,9 @@ struct AlbumCarouselView: View {
                                                startPoint: .top, endPoint: .bottom)
                             }
                         }
-                        .opacity(Double(settled) * (isImmersive ? 0 : 1))
+                        .opacity(Double(settled) * (isImmersive ? 0 : 1) * (showLyrics && isLandscape ? 0 : 1))
                         .animation(.easeInOut(duration: 0.42), value: isImmersive)
+                        .animation(.easeInOut(duration: 0.35), value: showLyrics)
                         .position(x: geo.size.width / 2,
                                   y: isLandscape ? coverBottomY - 24 : cardCenterY + totalH / 2 + 30)
                         // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
@@ -775,13 +764,11 @@ struct AlbumCarouselView: View {
                 syncPos()
                 SwipeFeedback.prepare()
                 CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
-                updateAmbient()
             }
             .onChange(of: center) { newCenter in
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
-                updateAmbient()
             }
-            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel(); ambientTask?.cancel() }
+            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
@@ -1040,49 +1027,6 @@ struct AlbumCarouselView: View {
             return maxPos + CGFloat(0.5 * (1 - exp(-Double(raw - maxPos) / 0.5)))
         }
         return raw
-    }
-
-    /// 取中心封面平均色作氛围光:结果按封面缓存,快甩时只算停稳的那张。
-    private func updateAmbient() {
-        guard albums.indices.contains(center) else { return }
-        let key = albums[center].coverUrl
-        if let cached = ambientCache[key] {
-            ambientColor = cached
-            return
-        }
-        ambientTask?.cancel()
-        ambientTask = Task {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled,
-                  let image = await CoverCache.shared.loadThumbnail(key),
-                  !Task.isCancelled else { return }
-            let color = Self.averageColor(of: image)
-            ambientCache[key] = color
-            if albums.indices.contains(center), albums[center].coverUrl == key {
-                ambientColor = color
-            }
-        }
-    }
-
-    /// 1x1 缩放取平均色,适度提饱和并夹亮度,黑白封面保持灰调不刺眼。
-    private static func averageColor(of image: UIImage) -> Color {
-        guard let cg = image.cgImage else { return .clear }
-        var pixel: [UInt8] = [0, 0, 0, 0]
-        guard let ctx = CGContext(data: &pixel, width: 1, height: 1,
-                                  bitsPerComponent: 8, bytesPerRow: 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return .clear }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        let ui = UIColor(red: CGFloat(pixel[0]) / 255,
-                         green: CGFloat(pixel[1]) / 255,
-                         blue: CGFloat(pixel[2]) / 255,
-                         alpha: 1)
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        return Color(hue: Double(h),
-                     saturation: Double(min(1, s * 1.4 + 0.12)),
-                     brightness: Double(min(0.78, max(0.38, b))))
     }
 
     private func animateTo(_ idx: Int) {
