@@ -525,11 +525,20 @@ private struct CardCover<Content: View>: View {
                         thumbnail = cachedThumbnail
                     }
                 }
-                if thumbnail == nil, let quick = await cache.loadThumbnail(key) {
-                    guard !Task.isCancelled, loadedKey == key else { return }
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        thumbnail = quick
+                // 下载失败自动重试（退避）：重装后缓存全空、弱网超时
+                // 不能让占位图永久挂着。任务取消（滑走）即停。
+                var attempt = 0
+                while thumbnail == nil, !Task.isCancelled, loadedKey == key {
+                    if let quick = await cache.loadThumbnail(key) {
+                        guard !Task.isCancelled, loadedKey == key else { return }
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            thumbnail = quick
+                        }
+                        break
                     }
+                    attempt += 1
+                    if attempt > 8 { break }
+                    try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
                 }
                 // 侧卡到此为止，只用缩略图；已加载的展示图保留不降级。
                 guard isCenter, image == nil, !Task.isCancelled else { return }
@@ -578,11 +587,18 @@ struct Cover: View {
                     thumbnail = cachedThumbnail
                 }
             }
-            if let quick = await cache.loadThumbnail(key) {
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.16)) {
-                    thumbnail = quick
+            var attempt = 0
+            while thumbnail == nil, !Task.isCancelled {
+                if let quick = await cache.loadThumbnail(key) {
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        thumbnail = quick
+                    }
+                    break
                 }
+                attempt += 1
+                if attempt > 8 { break }
+                try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
             }
         }
     }
@@ -699,9 +715,13 @@ struct AlbumCarouselView: View {
             .onAppear {
                 syncPos()
                 SwipeFeedback.prepare()
+                CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
                 updateAmbient()
             }
-            .onChange(of: center) { _ in updateAmbient() }
+            .onChange(of: center) { newCenter in
+                CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
+                updateAmbient()
+            }
             .onDisappear { snapTask?.cancel(); prefetchTask?.cancel(); ambientTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
