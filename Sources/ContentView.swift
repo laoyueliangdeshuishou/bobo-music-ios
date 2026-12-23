@@ -65,10 +65,7 @@ struct ContentView: View {
         .overlay(alignment: .topLeading) {
             Button { showLogin = true } label: {
                 ZStack {
-                    Circle()
-                        .fill(.ultraThinMaterial)
-                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
-                        .frame(width: 42, height: 42)
+                    LiquidGlassCircle(diameter: 42)
                     if store.isLoggedIn && !store.avatarUrl.isEmpty {
                         Cover(key: store.avatarUrl)
                             .frame(width: 42, height: 42)
@@ -100,8 +97,7 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                    .background { GlassBarBackground(radius: 24) }
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 96)
@@ -132,8 +128,7 @@ struct ContentView: View {
                 .padding(.leading, 16)
                 .padding(.trailing, 4)
                 .padding(.vertical, 2)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .background { GlassBarBackground(radius: 24) }
                 .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
                 .padding(.horizontal, 24)
                 .padding(.top, 64)
@@ -480,6 +475,8 @@ enum PlaybackOrientation {
 
 // MARK: - Liquid Glass 背景(iOS 26+ 用 glassEffect,低版本回退到毛玻璃)
 
+/// 液态玻璃:透亮毛玻璃 + 斜向光泽 + 边缘高光描边 + 顶部内高光 + 柔和阴影。
+/// 播放栏三样式、设置面板、按钮共用;radius 大到接近高度一半即胶囊。
 struct GlassBarBackground: View {
     var radius: CGFloat = 26
 
@@ -491,16 +488,68 @@ struct GlassBarBackground: View {
             shape.fill(
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(0.045),
-                        Color.black.opacity(0.075),
-                        Color.black.opacity(0.16)
+                        Color.white.opacity(0.22),
+                        Color.white.opacity(0.06),
+                        Color.white.opacity(0.14)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
             )
+
+            // 顶部内高光:上沿一条渐隐亮边,模拟玻璃折射。
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.55), Color.white.opacity(0.05)],
+                    startPoint: .top,
+                    endPoint: .center
+                ),
+                lineWidth: 1.2
+            )
+            .blur(radius: 0.6)
+
+            // 边缘高光描边。
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.38), Color.white.opacity(0.10)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 0.8
+            )
         }
         .clipShape(shape)
+        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+    }
+}
+
+/// 圆形液态玻璃按钮底(切歌/设置等),点击区域由外层 frame 决定不变。
+struct LiquidGlassCircle: View {
+    var diameter: CGFloat = 34
+    var body: some View {
+        Circle()
+            .fill(.ultraThinMaterial)
+            .overlay {
+                Circle().fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.24), Color.white.opacity(0.05)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            }
+            .overlay {
+                Circle().strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.45), Color.white.opacity(0.10)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.8
+                )
+            }
+            .frame(width: diameter, height: diameter)
+            .shadow(color: .black.opacity(0.30), radius: 8, y: 3)
     }
 }
 
@@ -631,22 +680,25 @@ struct NowPlayingBar: View {
                 HStack(spacing: isCompactLandscape ? 22 : 34) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 25 : 28)
+                            .font(.system(size: isCompactLandscape ? 15 : 14, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 30, height: isCompactLandscape ? 30 : 30)
+                            .background { LiquidGlassCircle(diameter: isCompactLandscape ? 30 : 28) }
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCompactLandscape ? 22 : 19, weight: .semibold))
-                            .frame(width: isCompactLandscape ? 38 : 30, height: isCompactLandscape ? 27 : 28)
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .semibold))
+                            .frame(width: isCompactLandscape ? 38 : 34, height: isCompactLandscape ? 34 : 34)
+                            .background { LiquidGlassCircle(diameter: isCompactLandscape ? 34 : 32) }
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                     Button { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 27 : 28)
+                            .font(.system(size: isCompactLandscape ? 15 : 14, weight: .medium))
+                            .frame(width: isCompactLandscape ? 34 : 30, height: isCompactLandscape ? 30 : 30)
+                            .background { LiquidGlassCircle(diameter: isCompactLandscape ? 30 : 28) }
                     }
                     .accessibilityLabel("下一首")
                 }
@@ -730,6 +782,8 @@ struct NowPlayingBar: View {
                     .foregroundColor(.black)
                     .frame(width: isCompactLandscape ? 40 : 46, height: isCompactLandscape ? 40 : 46)
                     .background(Color(red: 0.824, green: 0.996, blue: 0.008), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.30), radius: 8, y: 3)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -739,13 +793,7 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 7 : 12)
         .padding(.bottom, isCompactLandscape ? 10 : 15)
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(LinearGradient(colors: [Color(white: 0.11), Color(white: 0.063)],
-                                     startPoint: .top, endPoint: .bottom))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(Color.white.opacity(0.09), lineWidth: 1))
-        }
+        .background { GlassBarBackground(radius: 20) }
         .overlay(alignment: .bottom) { edgeProgressControl }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
@@ -830,6 +878,8 @@ struct NowPlayingBar: View {
                         .foregroundColor(.black)
                         .frame(width: 38, height: 38)
                         .background(Color.white, in: Circle())
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.6), lineWidth: 0.8))
+                        .shadow(color: .black.opacity(0.30), radius: 8, y: 3)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -841,13 +891,7 @@ struct NowPlayingBar: View {
         .padding(8)
         .padding(.trailing, 4)
         .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
-        .background {
-            ZStack {
-                Color.clear.background(.ultraThinMaterial, in: Capsule(style: .continuous))
-                Capsule(style: .continuous).fill(Color.black.opacity(0.45))
-                Capsule(style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 1)
-            }
-        }
+        .background { GlassBarBackground(radius: 32) }
         .padding(.horizontal, isCompactLandscape ? 0 : 14)
         .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -856,9 +900,10 @@ struct NowPlayingBar: View {
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size, weight: .medium))
+                .font(.system(size: size - 3, weight: .medium))
                 .foregroundColor(.white)
-                .frame(width: 32, height: 40)
+                .frame(width: 36, height: 40)
+                .background { LiquidGlassCircle(diameter: 32) }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

@@ -20,7 +20,10 @@ struct LoginView: View {
                         .foregroundColor(.white)
                     Spacer()
                     Button(store.isLoggedIn ? "完成" : "取消") { dismiss() }
-                        .foregroundColor(.white.opacity(0.6))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background { GlassBarBackground(radius: 16) }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
@@ -90,13 +93,18 @@ struct LoginView: View {
             .foregroundColor(.white)
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
-            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
+            .background { GlassBarBackground(radius: 22) }
             .padding(.horizontal, 28)
 
             Button("退出登录") { showLogoutConfirmation = true }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
-                .background(Color.red.opacity(0.3), in: Capsule())
+                .background {
+                    ZStack {
+                        GlassBarBackground(radius: 20)
+                        Capsule().fill(Color.red.opacity(0.28))
+                    }
+                }
                 .foregroundColor(.white)
         }
         .alert("退出登录？", isPresented: $showLogoutConfirmation) {
@@ -134,7 +142,7 @@ struct LoginView: View {
                 Button("刷新二维码") { model.start(onSuccess: success) }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.15), in: Capsule())
+                    .background { GlassBarBackground(radius: 20) }
                     .foregroundColor(.white)
             }
         }
