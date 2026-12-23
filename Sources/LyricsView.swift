@@ -147,10 +147,9 @@ final class LyricsService {
 
 // MARK: - 封面区歌词
 
-/// 歌词直接显示在封面轮播区域内（与轮播同一块 bounds），背景透明、
-/// 氛围光透出，没有页眉/把手/关闭按钮，不是单开一页。
-/// 下滑封面切进来，上滑切回封面：列表已滚到顶部时上滑关闭，
-/// 或明显快速上滑（甩动）关闭；正常翻歌词不会误关。
+/// 歌词只显示在中心封面方块那一块（由轮播按中心卡片同位置同尺寸
+/// 摆放），背景透明、氛围光透出，上下渐隐，没有页眉/把手/关闭按钮，
+/// 不是单开一页。双击中心封面切进来，双击歌词方块切回封面。
 struct LyricsView: View {
     let song: NeteaseSong
     var onClose: () -> Void
@@ -158,83 +157,100 @@ struct LyricsView: View {
     @ObservedObject private var player = AudioPlayer.shared
     @State private var state: LyricsState = .loading
     @State private var lastManualScroll = Date.distantPast
-    @State private var listAtTop = true
+    /// 点行 seek 与双击切回消歧：单击延迟 0.32 秒待确认不是双击，
+    /// 双击取消待执行的 seek 并切回封面，不会误跳两次。
+    @State private var lastTap = Date.distantPast
+    @State private var pendingSeek: Task<Void, Never>?
 
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // 与列表滚动并行判定上滑切回封面，不拦截滚动与点行。
-            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
-                let dy = v.translation.height
-                let dx = abs(v.translation.width)
-                guard dy < -70, -dy > dx * 1.6 else { return }
-                let fling = v.predictedEndTranslation.height < -320 && dy < -110
-                if listAtTop || fling || state == .none || state == .loading {
-                    onClose()
-                }
-            })
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.16),
+                        .init(color: .black, location: 0.84),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
             .task(id: song.id) {
+                // 切歌保持歌词状态显示新歌词；旧的待执行 seek 作废。
+                pendingSeek?.cancel()
+                lastTap = .distantPast
                 state = .loading
-                listAtTop = true
                 state = await LyricsService.shared.lyrics(for: song)
             }
+            .onDisappear { pendingSeek?.cancel() }
+    }
+
+    /// 方块内点按统一入口：time 非 nil 为点行 seek，nil 为点空白。
+    /// 0.32 秒内第二次点按判为双击切回封面。
+    private func handleTap(seekTo time: Double?) {
+        if Date().timeIntervalSince(lastTap) < 0.32 {
+            pendingSeek?.cancel()
+            pendingSeek = nil
+            lastTap = .distantPast
+            onClose()
+            return
+        }
+        lastTap = Date()
+        guard let time else { return }
+        pendingSeek?.cancel()
+        pendingSeek = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            player.seek(to: time)
+        }
     }
 
     @ViewBuilder
     private var content: some View {
         switch state {
         case .loading:
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 ProgressView()
                     .tint(Color(red: 0.82, green: 1.0, blue: 0.01))
                 Text("正在加载歌词…")
-                    .font(.subheadline)
+                    .font(.footnote)
                     .foregroundColor(.white.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { handleTap(seekTo: nil) }
         case .none:
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 Image(systemName: "music.note")
-                    .font(.system(size: 40, weight: .light))
+                    .font(.system(size: 32, weight: .light))
                     .foregroundColor(.white.opacity(0.4))
                 Text("暂无歌词")
-                    .font(.subheadline)
+                    .font(.footnote)
                     .foregroundColor(.white.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { handleTap(seekTo: nil) }
         case .plain(let text):
             ScrollView {
-                VStack(spacing: 0) {
-                    topSentinel
-                    Text(text)
-                        .font(.body)
-                        .foregroundColor(.white.opacity(0.85))
-                        .lineSpacing(8)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 36)
-                        .padding(.vertical, 24)
-                }
+                Text(text)
+                    .font(.system(size: 15))
+                    .foregroundColor(.white.opacity(0.85))
+                    .lineSpacing(7)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 20)
+                    .contentShape(Rectangle())
+                    .onTapGesture { handleTap(seekTo: nil) }
             }
-            .coordinateSpace(name: "lyricsScroll")
             .scrollIndicators(.hidden)
         case .synced(let lines):
             syncedList(lines)
         }
-    }
-
-    /// 列表顶部哨兵：判断是否已滚到顶部（上滑关闭判定用）。
-    private var topSentinel: some View {
-        Color.clear.frame(height: 1)
-            .background(GeometryReader { geo in
-                Color.clear
-                    .onChange(of: geo.frame(in: .named("lyricsScroll")).minY) { y in
-                        listAtTop = y >= -4
-                    }
-                    .onAppear {
-                        listAtTop = geo.frame(in: .named("lyricsScroll")).minY >= -4
-                    }
-            })
     }
 
     private func currentIndex(in lines: [LyricLine]) -> Int {
@@ -250,26 +266,25 @@ struct LyricsView: View {
         let current = currentIndex(in: lines)
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .center, spacing: 18) {
-                    topSentinel
+                LazyVStack(alignment: .center, spacing: 14) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
                         Text(line.text)
-                            .font(.system(size: i == current ? 22 : 17,
+                            .font(.system(size: i == current ? 20 : 15,
                                           weight: i == current ? .bold : .regular))
                             .foregroundColor(i == current
                                 ? .white : .white.opacity(0.45))
-                            .lineSpacing(4)
+                            .lineSpacing(3)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
-                            .onTapGesture { player.seek(to: line.time) }
+                            .onTapGesture { handleTap(seekTo: line.time) }
                             .id(i)
                     }
                 }
-                .padding(.horizontal, 36)
-                .padding(.vertical, 24)
+                .padding(.horizontal, 16)
+                // 上下留半个方块高，首尾行也能滚到方块中央高亮。
+                .padding(.vertical, 96)
             }
-            .coordinateSpace(name: "lyricsScroll")
             .scrollIndicators(.hidden)
             // 手动滚动后 4 秒内不自动跟随，避免跟用户抢滚动。
             .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in
