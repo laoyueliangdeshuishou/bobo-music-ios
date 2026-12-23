@@ -305,13 +305,19 @@ struct ContentView: View {
 
     /// 锁定横屏模式:打开/启动即请求横屏并锁定,不等播放;暂停/停止不回竖屏。
     private func requestLockedLandscape() {
-        transitionTask?.cancel()
         // 已处于横屏时保留现有轮播层级,避免先隐藏侧边封面再重新显示。
+        // 注意不能在这里 cancel transitionTask:冷启动锁定横屏时,
+        // bootstrap 先把 stage 置 .center(只显主封面)并请求旋转,
+        // 旋转完成 onChange 启动 reveal 展开任务;紧接着 scenePhase
+        // 变 active 又调用本函数,若取消展开任务且 stage 还停在
+        // .center,侧边封面就永远不显示(重启只看到主封面)。
         if isLandscapeInterfaceActive {
             PlaybackOrientation.apply(locked: true)
-            if transitionStage == .idle { revealLandscapeLayers() }
+            // .idle = 全部可见,不用展开;.center = 展开被打断,重新展开。
+            if transitionStage == .center { revealLandscapeLayers() }
             return
         }
+        transitionTask?.cancel()
         withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
             transitionStage = .center
         }
