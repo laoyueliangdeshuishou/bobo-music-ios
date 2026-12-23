@@ -174,19 +174,18 @@ struct ContentView: View {
         .onAppear(perform: bootstrap)
         .onDisappear { immersiveTask?.cancel() }
         .onChange(of: verticalSizeClass) { sizeClass in
-            if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
+            if sizeClass == .compact {
                 revealLandscapeLayers()
                 scheduleImmersiveHide()
             } else {
-                restoreImmersiveUI()
                 withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
                     transitionStage = .idle
                 }
+                scheduleImmersiveHide()
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            if isPlaying && store.autoLandscapePlayback {
-                requestPlaybackLandscape()
+            if isPlaying {
                 scheduleImmersiveHide()
             } else {
                 restoreImmersiveUI()
@@ -199,19 +198,14 @@ struct ContentView: View {
             // 只响应用户主动切歌；自然播放结束的自动连播不会唤醒 UI。
             revealImmersiveUI(reschedule: true)
         }
-        .onChange(of: player.isStopped) { stopped in
-            if stopped && store.autoLandscapePlayback { returnToPortrait() }
-        }
         .onChange(of: store.autoLandscapePlayback) { enabled in
+            // 锁定横屏模式:打开立即横屏锁定(不等播放),关掉恢复跟随方向。
             if enabled {
-                if player.isPlaying {
-                    requestPlaybackLandscape()
-                    scheduleImmersiveHide()
-                }
+                requestLockedLandscape()
             } else {
-                restoreImmersiveUI()
                 releaseToSystemOrientation()
             }
+            scheduleImmersiveHide()
         }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
@@ -226,7 +220,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 store.refreshRemoteConfig()
-                if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+                if store.autoLandscapePlayback { requestLockedLandscape() }
                 if store.isLoggedIn {
                     loadLiked()
                     store.retryPendingPlayHistory()
@@ -312,37 +306,28 @@ struct ContentView: View {
         if reschedule { scheduleImmersiveHide() }
     }
 
-    /// 播放先行，方向请求与视觉阶段并行；暂停时保持当前方向。
-    private func requestPlaybackLandscape() {
+    /// 锁定横屏模式:打开/启动即请求横屏并锁定,不等播放;暂停/停止不回竖屏。
+    private func requestLockedLandscape() {
         transitionTask?.cancel()
-        // 已处于横屏时保留现有轮播层级，避免暂停后恢复播放时先隐藏侧边封面再重新显示。
+        // 已处于横屏时保留现有轮播层级,避免先隐藏侧边封面再重新显示。
         if isLandscapeInterfaceActive {
-            PlaybackOrientation.apply(isPlaying: true, enabled: true)
+            PlaybackOrientation.apply(locked: true)
             if transitionStage == .idle { revealLandscapeLayers() }
             return
         }
         withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
             transitionStage = .center
         }
-        PlaybackOrientation.apply(isPlaying: true, enabled: true)
+        PlaybackOrientation.apply(locked: true)
     }
 
-    /// 自动横屏开启后停止播放，按功能约定恢复竖屏。
-    private func returnToPortrait() {
-        transitionTask?.cancel()
-        withAnimation(.easeOut(duration: 0.22)) {
-            transitionStage = .idle
-        }
-        PlaybackOrientation.apply(isPlaying: false, enabled: true)
-    }
-
-    /// 关闭自动横屏后释放方向锁定，让 iOS 根据设备姿态自行决定方向。
+    /// 关闭锁定横屏后释放方向锁定,让 iOS 根据设备姿态自行决定方向。
     private func releaseToSystemOrientation() {
         transitionTask?.cancel()
         withAnimation(.easeOut(duration: 0.22)) {
             transitionStage = .idle
         }
-        PlaybackOrientation.apply(isPlaying: player.isPlaying, enabled: false)
+        PlaybackOrientation.apply(locked: false)
     }
 
     /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
@@ -371,10 +356,10 @@ struct ContentView: View {
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext(origin: .automatic) }
-        if store.autoLandscapePlayback && player.isPlaying {
-            requestPlaybackLandscape()
-            scheduleImmersiveHide()
+        if store.autoLandscapePlayback {
+            requestLockedLandscape()
         }
+        scheduleImmersiveHide()
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
@@ -466,7 +451,7 @@ struct ContentView: View {
     }
 }
 
-/// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。
+/// 横屏层级展开阶段。
 enum PlaybackTransitionStage: Int {
     case idle = 0
     case center = 1
@@ -477,14 +462,11 @@ enum PlaybackTransitionStage: Int {
 
 @MainActor
 enum PlaybackOrientation {
-    static func apply(isPlaying: Bool, enabled: Bool) {
-        // 关闭自动横屏时允许所有常规方向，不再强制竖屏；由系统传感器决定当前方向。
-        let mask: UIInterfaceOrientationMask
-        if !enabled {
-            mask = .allButUpsideDown
-        } else {
-            mask = isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
-        }
+    static func apply(locked: Bool) {
+        // 锁定横屏:只允许左右横屏;关闭后允许所有常规方向,由系统传感器决定。
+        let mask: UIInterfaceOrientationMask = locked
+            ? [.landscapeLeft, .landscapeRight]
+            : .allButUpsideDown
 
         // 在前台激活回调中同步提交方向请求，不再额外 Dispatch 到下一轮主队列，
         // 尽量缩短 App 恢复后先显示旧竖屏布局的时间。
@@ -495,9 +477,7 @@ enum PlaybackOrientation {
         for scene in scenes {
             let current = scene.interfaceOrientation
             let alreadyInRequestedOrientation: Bool
-            if mask == .portrait {
-                alreadyInRequestedOrientation = current.isPortrait
-            } else if mask == .allButUpsideDown {
+            if mask == .allButUpsideDown {
                 alreadyInRequestedOrientation = false
             } else {
                 alreadyInRequestedOrientation = current.isLandscape
