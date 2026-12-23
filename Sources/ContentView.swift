@@ -182,6 +182,7 @@ struct ContentView: View {
         }
         .onChange(of: player.isPlaying) { isPlaying in
             if isPlaying {
+                immersiveUIHeldUntilDoubleTap = false
                 scheduleImmersiveHide()
             } else {
                 restoreImmersiveUI()
@@ -260,16 +261,29 @@ struct ContentView: View {
     private func scheduleImmersiveHide() {
         immersiveTask?.cancel()
         guard !immersiveUIHeldUntilDoubleTap else { return }
-        guard canUseImmersiveMode else {
+        guard store.autoHideLandscapeUI else {
             restoreImmersiveUI()
             return
         }
+        // 首次点击播放时取址/建 item 是异步的,点按当下 isPlaying 还是
+        // false;旧逻辑此时直接取消计时,若随后 isPlaying 变化被旋转/
+        // 交互等回调覆盖,UI 就一直不隐藏。改为武装等待:等播放真正
+        // 开始后再稳定 2 秒隐藏,横竖屏一致;30 秒内没开始播放则放弃。
         immersiveTask = Task { @MainActor in
-            // 播放/交互后稳定等待 2 秒再隐藏界面(横竖屏一致)。
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, canUseImmersiveMode else { return }
-            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
-                isImmersiveHidden = true
+            var waited: Double = 0
+            while !Task.isCancelled, waited < 30 {
+                if canUseImmersiveMode {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, canUseImmersiveMode,
+                          !immersiveUIHeldUntilDoubleTap else { return }
+                    withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
+                        isImmersiveHidden = true
+                    }
+                    return
+                }
+                guard store.autoHideLandscapeUI else { return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                waited += 0.5
             }
         }
     }
