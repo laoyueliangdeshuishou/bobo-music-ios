@@ -161,6 +161,11 @@ final class CoverPreloadCoordinator {
 
     private var albums: [NeteaseAlbum] = []
     private var preloadTask: Task<Void, Never>?
+    /// 邻卡（中心 ±7）缩略图进内存的预载任务：与 ±50 窗口落盘预载分开，
+    /// 播放时也不暂停——可见范围的封面提前解码进内存，滑动/切歌时不再
+    /// 逐个晚到淡入（周围封面「刷新一次」的真因）。
+    private var neighborTask: Task<Void, Never>?
+    private var neighborCenter: Int?
     private var playbackBusy = false
     private var generation = 0
     private var currentCenter = 0
@@ -173,6 +178,8 @@ final class CoverPreloadCoordinator {
         self.albums = albums
         self.progressHandler = onProgress
         restartWindow()
+        neighborCenter = nil
+        preloadNeighbors(center: currentCenter)
     }
 
     func setPlaybackBusy(_ busy: Bool) {
@@ -187,13 +194,50 @@ final class CoverPreloadCoordinator {
     }
 
     /// 中心位置变化时更新预加载窗口，超出 5 张才重启任务，避免频繁取消重建。
+    /// 邻卡进内存预载不受 5 张阈值限制：每次落点变化都跟上（同中心去重），
+    /// 播放中也照常跑。
     func updateCenter(_ center: Int) {
+        preloadNeighbors(center: center)
         guard abs(center - currentCenter) > 5 else { return }
         currentCenter = center
         generation += 1
         preloadTask?.cancel()
         preloadTask = nil
         restartWindow()
+    }
+
+    /// 中心 ±7 张缩略图提前下载+解码进内存缓存，按距中心近到远。
+    /// 与可见卡共用 CoverCache.loadThumbnail（下载池去重、优先级已由
+    /// updatePriorities 登记），已在内存的直接跳过；新落点取消旧任务，
+    /// 避免快甩时堆积无用下载。
+    private func preloadNeighbors(center: Int) {
+        guard !albums.isEmpty, neighborCenter != center else { return }
+        neighborCenter = center
+        neighborTask?.cancel()
+        let lo = max(0, center - 7)
+        let hi = min(albums.count - 1, center + 7)
+        guard lo <= hi else { return }
+        let keys = Array(lo...hi)
+            .sorted { abs($0 - center) < abs($1 - center) }
+            .map { albums[$0].coverUrl }
+            .filter { !$0.isEmpty }
+        neighborTask = Task(priority: .utility) {
+            // 4 路并发：够快又不和可见卡/音频抢带宽。
+            var index = 0
+            while index < keys.count {
+                guard !Task.isCancelled else { return }
+                let batch = Array(keys[index..<min(index + 4, keys.count)])
+                index += batch.count
+                await withTaskGroup(of: Void.self) { group in
+                    for key in batch {
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            _ = await CoverCache.shared.loadThumbnail(key)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func restartWindow() {
@@ -235,7 +279,9 @@ final class CoverCache {
 
     private init() {
         displayStore.totalCostLimit = 128 * 1024 * 1024
-        thumbnailStore.totalCostLimit = 48 * 1024 * 1024
+        // 96MB：密集版一次可见 15 张，48MB 滑过几十首就淘汰、滑回要
+        // 重新解码淡入；加大后邻卡预载的缩略图能常驻内存。
+        thumbnailStore.totalCostLimit = 96 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
         // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
         // session + 自有 Covers 目录），150MB 足够；网易云 API 用自有
@@ -277,7 +323,7 @@ final class CoverCache {
             values[previewKey] = max(values[previewKey, default: 0], priority)
         }
         assign(center, 1000)
-        for distance in 1...5 {
+        for distance in 1...7 {
             assign(center - distance, 700 - distance * 40)
             assign(center + distance, 700 - distance * 40)
         }
@@ -665,14 +711,22 @@ struct AlbumCarouselView: View {
     }
 
     private let cardSize:     CGFloat = 240
-    private let reflectH:     CGFloat = 108
-    private let reflectGap:   CGFloat = 2
-    private let spacing:      CGFloat = 96
-    private let anglePerUnit: Double  = 43
-    private let maxAngle:     Double  = 68
+    private let reflectH:     CGFloat = 118
+    private let reflectGap:   CGFloat = 0
+    /// 密集 Cover Flow:侧卡转角加大到 62°,横向位置非线性压缩
+    /// (见 xOffset),中心卡放大、侧卡间距收紧,左右各可见 5-6 张。
+    private let maxAngle:     Double  = 62
     /// 手指移动多少 pt 走一张封面。卡间距 96，取 84 接近 1:1 跟手，
     /// 又不至于翻很多张时滑太多次（原 68 放大 1.4 倍偏飘）。
     private let ptPerUnit:    CGFloat = 84
+
+    /// 轮播纵向偏移:横屏未隐藏 UI 时整体下移一点,封面顶部不被遮挡;
+    /// 隐藏 UI(沉浸)时回到居中附近,靠现有 isImmersive 动画平滑过渡不跳变。
+    private func carouselYOffset(totalH: CGFloat) -> CGFloat {
+        if isImmersive { return 8 }
+        if verticalSizeClass == .compact { return -totalH * 0.08 + 18 }
+        return -totalH * 0.08
+    }
 
     private var pivotY: CGFloat {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
@@ -694,7 +748,7 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(58, geo.size.width * 0.16))
+                        .frame(width: min(36, geo.size.width * 0.10))
 
                         Spacer(minLength: 0)
 
@@ -703,7 +757,7 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(58, geo.size.width * 0.16))
+                        .frame(width: min(36, geo.size.width * 0.10))
                     }
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
@@ -711,16 +765,16 @@ struct AlbumCarouselView: View {
                     // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
                     // 倒影下方不再显示;左右滑动浏览期间强制可见(播放中也看得到,
                     // 相邻两卡标题交叉淡入淡出),停稳后播放中淡出、暂停保持;
-                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;歌词状态隐藏,不遮挡歌词。
+                    // 自动隐藏时一起淡出,但滑动浏览期间强制可见;歌词状态隐藏,不遮挡歌词。
                     // 不拦截手势。
                     // 歌词只占中心封面方块:与中心卡片同位置同尺寸
                     // (含沉浸缩放),背景透明纯黑,上下渐隐。
                     // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
                     if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
-                        let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
+                        let cardCenterY = geo.size.height / 2 + carouselYOffset(totalH: totalH)
                         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
-                        let cardScale = isImmersive ? immersiveFitScale : 1
+                        let cardScale = (isImmersive ? immersiveFitScale : 1) * 1.08
                         // 封面方块中心相对卡片帧中心的偏移(倒影占下半)
                         let coverCenterY = cardCenterY - (reflectGap + reflectH) / 2 * cardScale
                         LyricsView(song: song) {
@@ -774,10 +828,11 @@ struct AlbumCarouselView: View {
         }
     }
 
-    /// 维持 ±5 张渲染范围，按距中心由近到远创建视图。
+    /// 密集版左右各可见 5-6 张,渲染范围扩大到 ±7,
+    /// 按距中心由近到远创建视图;侧卡只用缩略图,阴影随距离淡出省性能。
     private var visibleIndices: [Int] {
-        let lo = max(0, center - 5)
-        let hi = min(albums.count - 1, center + 5)
+        let lo = max(0, center - 7)
+        let hi = min(albums.count - 1, center + 7)
         guard lo <= hi else { return [] }
         return Array(lo...hi).sorted {
             let leftDistance = abs($0 - center)
@@ -789,35 +844,93 @@ struct AlbumCarouselView: View {
 
     // MARK: 单张卡片
 
-    @ViewBuilder
-    private func cardView(i: Int, geo: GeometryProxy) -> some View {
-        let frac     = CGFloat(i) - pos
-        let af       = abs(Double(frac))
-        let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
-        let totalH   = cardSize + reflectGap + reflectH
-        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
-        // 距中心连续因子(af 1→0 时 0→1,平滑阶跃):阴影/描边/沉浸缩放
-        // 全部按它插值,跨过中心判定线(af=0.5)时不再阶跃闪黑。
-        let nearT = min(1.0, max(0.0, 1.0 - af))
-        let near = nearT * nearT * (3 - 2 * nearT)
-        let immersiveScale = isImmersive
+    /// 卡片布局参数(显式类型拆分计算,避免 cardView 表达式过复杂
+    /// 导致编译器 type-check 超时)。
+    private struct CardLayout {
+        let frac: CGFloat
+        let af: Double
+        let angle: Angle
+        let totalH: CGFloat
+        let near: Double
+        let immersiveScale: CGFloat
+        let xPos: CGFloat
+        let yPos: CGFloat
+        let scale: CGFloat
+        let vertical: CGFloat
+        let dim: CGFloat
+        let saturation: CGFloat
+        let pop: CGFloat
+        let isCenterCard: Bool
+        let isPortraitLayout: Bool
+        let sideCardVisible: Bool
+        let reflectionVisible: Bool
+        let shadowDark: Double
+        let shadowLight: Double
+    }
+
+    private func cardLayout(i: Int, geo: GeometryProxy) -> CardLayout {
+        let frac: CGFloat = CGFloat(i) - pos
+        let af: Double = abs(Double(frac))
+        let angle = Angle(degrees: min(af, 1) * maxAngle * (frac > 0 ? -1 : 1))
+        let totalH: CGFloat = cardSize + reflectGap + reflectH
+        let immersiveFitScale: CGFloat = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        let nearT: Double = min(1.0, max(0.0, 1.0 - af))
+        let near: Double = nearT * nearT * (3 - 2 * nearT)
+        let immersiveScale: CGFloat = isImmersive
             ? immersiveFitScale * CGFloat(0.94 + 0.06 * near)
             : 1.0
-        let xSpacing = isImmersive ? spacing * 0.92 : spacing
-        let xPos     = geo.size.width / 2 + frac * xSpacing
-        // 沉浸时以“封面 + 倒影”的完整高度作为定位基准，整体垂直居中。
-        // 仅将沉浸模式的封面与倒影整体轻微下移，其他尺寸与透视参数保持不变。
-        let yPos     = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
-        let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
-        let depth    = CGFloat(min(1.0, af))
-        let vertical = depth * 9
-        let dim      = CGFloat(min(0.68, af * 0.24))
-        let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
-        let pop      = bounce ? CGFloat(1.0 + 0.07 * near) : CGFloat(1.0)
-        let isCenterCard = af < 0.5
-        let isPortraitLayout = verticalSizeClass != .compact
-        let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
-        let reflectionVisible = isPortraitLayout || transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
+        // 非线性横向压缩:第一张侧卡离中心约 143pt,之后每张只再外移
+        // 约 66pt 并逐渐收紧,形成唱片架式的密集纵深;横屏再密一点。
+        let isLandscapeLayout: Bool = verticalSizeClass == .compact
+        let density: Double = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
+        let mag: Double = (66 * af + 96 * (1 - exp(-1.6 * af))) * density
+        let xPos: CGFloat = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
+        let yPos: CGFloat = geo.size.height / 2 + carouselYOffset(totalH: totalH)
+        let scale: CGFloat = af <= 1
+            ? CGFloat(1.08 - 0.14 * af)
+            : CGFloat(max(0.78, 0.94 - 0.03 * (af - 1)))
+        let depth: CGFloat = CGFloat(min(1.0, af))
+        let vertical: CGFloat = depth * 6
+        let dim: CGFloat = CGFloat(min(0.62, af * 0.18))
+        let saturation: CGFloat = CGFloat(max(0.55, 1.0 - af * 0.09))
+        let pop: CGFloat = bounce ? CGFloat(1.0 + 0.07 * near) : 1.0
+        let isCenterCard: Bool = af < 0.5
+        let isPortraitLayout: Bool = verticalSizeClass != .compact
+        let sideCardVisible: Bool = isPortraitLayout || transitionStage == .idle
+            || (af < 1.5
+                ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue
+                : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
+        let reflectionVisible: Bool = isPortraitLayout || transitionStage == .idle
+            || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
+        let shadowFade: Double = max(0, 1 - af / 3)
+        return CardLayout(
+            frac: frac, af: af, angle: angle, totalH: totalH, near: near,
+            immersiveScale: immersiveScale, xPos: xPos, yPos: yPos, scale: scale,
+            vertical: vertical, dim: dim, saturation: saturation, pop: pop,
+            isCenterCard: isCenterCard, isPortraitLayout: isPortraitLayout,
+            sideCardVisible: sideCardVisible, reflectionVisible: reflectionVisible,
+            shadowDark: (0.34 + 0.34 * near) * shadowFade,
+            shadowLight: (0.025 + 0.05 * near) * shadowFade)
+    }
+
+    @ViewBuilder
+    private func cardView(i: Int, geo: GeometryProxy) -> some View {
+        let layout = cardLayout(i: i, geo: geo)
+        let af = layout.af
+        let angle = layout.angle
+        let totalH = layout.totalH
+        let near = layout.near
+        let immersiveScale = layout.immersiveScale
+        let xPos = layout.xPos
+        let yPos = layout.yPos
+        let scale = layout.scale
+        let vertical = layout.vertical
+        let dim = layout.dim
+        let saturation = layout.saturation
+        let pop = layout.pop
+        let isCenterCard = layout.isCenterCard
+        let sideCardVisible = layout.sideCardVisible
+        let reflectionVisible = layout.reflectionVisible
 
         CardCover(key: albums[i].coverUrl, isCenter: isCenterCard) { coverImage in
         ZStack(alignment: .top) {
@@ -859,11 +972,11 @@ struct AlbumCarouselView: View {
                         )
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity(0.34 + 0.34 * near),
+                .shadow(color: .black.opacity(layout.shadowDark),
                         radius: CGFloat(15 + 13 * near),
                         x: 0,
                         y: CGFloat(8 + 8 * near))
-                .shadow(color: .white.opacity(0.025 + 0.05 * near),
+                .shadow(color: .white.opacity(layout.shadowLight),
                         radius: CGFloat(5 + 5 * near),
                         x: 0,
                         y: -2)
@@ -901,8 +1014,9 @@ struct AlbumCarouselView: View {
                 }
                 .frame(width: cardSize, height: cardSize, alignment: .bottom)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                // 滑动浏览时标题强制可见(界面已自动隐藏也一样),停稳后沉浸态再淡出。
                 .opacity(near * captionVisibility
-                         * (isImmersive ? 0 : 1) * (showLyrics ? 0 : 1))
+                         * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
                 .animation(.easeInOut(duration: 0.42), value: isImmersive)
                 .animation(.easeInOut(duration: 0.35), value: showLyrics)
                 .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
@@ -916,21 +1030,24 @@ struct AlbumCarouselView: View {
                 .scaleEffect(y: -1)
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .saturation(max(0.78, saturation * 0.94))
-                .brightness(-Double(dim) * 0.045)
+                // 地板倒影:紧贴封面底边(gap=0)连成反光地板,
+                // 上沿方角与封面底无缝衔接,只有下角圆角;整体压暗。
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 12,
+                                                  bottomTrailingRadius: 12, topTrailingRadius: 0))
+                .saturation(max(0.72, saturation * 0.90))
+                .brightness(-0.06 - Double(dim) * 0.06)
                 .contrast(1.06)
-                .blur(radius: 0.10 + af * 0.18)
+                .blur(radius: min(0.35, 0.10 + af * 0.08))
                 // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
-                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0)
+                .opacity(max(0.16, 0.58 - Double(af) * 0.09) * (reflectionVisible ? 1 : 0)
                          * (showLyrics ? (isCenterCard ? 0 : 0.45) : 1))
                 .mask {
                     LinearGradient(
                         stops: [
                             .init(color: .black, location: 0.0),
-                            .init(color: .black.opacity(0.88), location: 0.24),
-                            .init(color: .black.opacity(0.48), location: 0.58),
-                            .init(color: .black.opacity(0.16), location: 0.82),
+                            .init(color: .black.opacity(0.92), location: 0.18),
+                            .init(color: .black.opacity(0.55), location: 0.45),
+                            .init(color: .black.opacity(0.22), location: 0.72),
                             .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .top,

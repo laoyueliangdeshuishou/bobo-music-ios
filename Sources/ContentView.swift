@@ -12,6 +12,9 @@ struct ContentView: View {
     @State private var locateTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
+    /// 层级展开看门狗:与 transitionTask 独立,展开任务被任何路径取消时
+    /// 负责把 stage 强制推到 .reflection,不得长期只显中心封面。
+    @State private var transitionWatchdogTask: Task<Void, Never>?
     @State private var immersiveTask: Task<Void, Never>?
     @State private var isImmersiveHidden = false
     @State private var immersiveUIHeldUntilDoubleTap = false
@@ -54,7 +57,8 @@ struct ContentView: View {
                 if let song = store.currentSong {
                     NowPlayingBar(song: song, isImmersiveHidden: isImmersiveHidden, onLocate: { locateTick += 1 })
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
+                        // 横屏整体下移:播放栏贴近底边一点,给封面顶部让位。
+                        .padding(.bottom, verticalSizeClass == .compact ? 6 : 14)
                         .opacity(isImmersiveHidden ? 0 : 1)
                         .allowsHitTesting(!isImmersiveHidden)
                         .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
@@ -65,10 +69,7 @@ struct ContentView: View {
         .overlay(alignment: .topLeading) {
             Button { showLogin = true } label: {
                 ZStack {
-                    Circle()
-                        .fill(.ultraThinMaterial)
-                        .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
-                        .frame(width: 42, height: 42)
+                    LiquidGlassCircle(diameter: 42)
                     if store.isLoggedIn && !store.avatarUrl.isEmpty {
                         Cover(key: store.avatarUrl)
                             .frame(width: 42, height: 42)
@@ -100,8 +101,7 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                    .background { GlassBarBackground(radius: 24) }
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 96)
@@ -132,8 +132,7 @@ struct ContentView: View {
                 .padding(.leading, 16)
                 .padding(.trailing, 4)
                 .padding(.vertical, 2)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                .background { GlassBarBackground(radius: 24) }
                 .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
                 .padding(.horizontal, 24)
                 .padding(.top, 64)
@@ -172,21 +171,32 @@ struct ContentView: View {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
-        .onDisappear { immersiveTask?.cancel() }
+        .onDisappear {
+            immersiveTask?.cancel()
+            transitionWatchdogTask?.cancel()
+            transitionWatchdogTask = nil
+        }
+        .onChange(of: transitionStage) { stage in
+            // 只要进入未完全展开的阶段就武装看门狗:正常展开约 0.4 秒
+            // 到 .reflection,超时未到说明展开任务被取消/事件丢失,强制展开。
+            if stage == .center || stage == .near || stage == .far {
+                armTransitionWatchdog()
+            }
+        }
         .onChange(of: verticalSizeClass) { sizeClass in
-            if sizeClass == .compact && player.isPlaying && store.autoLandscapePlayback {
+            if sizeClass == .compact {
                 revealLandscapeLayers()
                 scheduleImmersiveHide()
             } else {
-                restoreImmersiveUI()
                 withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
                     transitionStage = .idle
                 }
+                scheduleImmersiveHide()
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            if isPlaying && store.autoLandscapePlayback {
-                requestPlaybackLandscape()
+            if isPlaying {
+                immersiveUIHeldUntilDoubleTap = false
                 scheduleImmersiveHide()
             } else {
                 restoreImmersiveUI()
@@ -199,19 +209,14 @@ struct ContentView: View {
             // 只响应用户主动切歌；自然播放结束的自动连播不会唤醒 UI。
             revealImmersiveUI(reschedule: true)
         }
-        .onChange(of: player.isStopped) { stopped in
-            if stopped && store.autoLandscapePlayback { returnToPortrait() }
-        }
         .onChange(of: store.autoLandscapePlayback) { enabled in
+            // 锁定横屏模式:打开立即横屏锁定(不等播放),关掉恢复跟随方向。
             if enabled {
-                if player.isPlaying {
-                    requestPlaybackLandscape()
-                    scheduleImmersiveHide()
-                }
+                requestLockedLandscape()
             } else {
-                restoreImmersiveUI()
                 releaseToSystemOrientation()
             }
+            scheduleImmersiveHide()
         }
         .onChange(of: showLogin) { shown in
             if !shown && store.isLoggedIn {
@@ -226,7 +231,8 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 store.refreshRemoteConfig()
-                if store.autoLandscapePlayback && player.isPlaying { requestPlaybackLandscape() }
+                if store.autoLandscapePlayback { requestLockedLandscape() }
+                armTransitionWatchdog()
                 if store.isLoggedIn {
                     loadLiked()
                     store.retryPendingPlayHistory()
@@ -262,37 +268,37 @@ struct ContentView: View {
             }
     }
 
+    /// 自动隐藏界面:横竖屏都适用,只看播放状态与开关,不再要求横屏/锁定。
     private var canUseImmersiveMode: Bool {
-        isLandscapeInterfaceActive && player.isPlaying &&
-        store.autoLandscapePlayback && store.autoHideLandscapeUI
+        player.isPlaying && store.autoHideLandscapeUI
     }
 
     private func scheduleImmersiveHide() {
         immersiveTask?.cancel()
         guard !immersiveUIHeldUntilDoubleTap else { return }
-        guard player.isPlaying,
-              store.autoLandscapePlayback,
-              store.autoHideLandscapeUI else {
+        guard store.autoHideLandscapeUI else {
             restoreImmersiveUI()
             return
         }
+        // 首次点击播放时取址/建 item 是异步的,点按当下 isPlaying 还是
+        // false;旧逻辑此时直接取消计时,若随后 isPlaying 变化被旋转/
+        // 交互等回调覆盖,UI 就一直不隐藏。改为武装等待:等播放真正
+        // 开始后再稳定 2 秒隐藏,横竖屏一致;30 秒内没开始播放则放弃。
         immersiveTask = Task { @MainActor in
-            // 首次播放时方向请求是异步的；轮询实际窗口方向，等待系统完成横屏切换。
-            var attempts = 0
-            while !Task.isCancelled && !canUseImmersiveMode && attempts < 60 {
-                guard player.isPlaying,
-                      store.autoLandscapePlayback,
-                      store.autoHideLandscapeUI else { return }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                attempts += 1
-            }
-            guard !Task.isCancelled, canUseImmersiveMode else { return }
-
-            // 实际窗口进入横屏后，稳定等待 2 秒再隐藏界面。
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, canUseImmersiveMode else { return }
-            withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
-                isImmersiveHidden = true
+            var waited: Double = 0
+            while !Task.isCancelled, waited < 30 {
+                if canUseImmersiveMode {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, canUseImmersiveMode,
+                          !immersiveUIHeldUntilDoubleTap else { return }
+                    withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
+                        isImmersiveHidden = true
+                    }
+                    return
+                }
+                guard store.autoHideLandscapeUI else { return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                waited += 0.5
             }
         }
     }
@@ -312,37 +318,77 @@ struct ContentView: View {
         if reschedule { scheduleImmersiveHide() }
     }
 
-    /// 播放先行，方向请求与视觉阶段并行；暂停时保持当前方向。
-    private func requestPlaybackLandscape() {
-        transitionTask?.cancel()
-        // 已处于横屏时保留现有轮播层级，避免暂停后恢复播放时先隐藏侧边封面再重新显示。
-        if isLandscapeInterfaceActive {
-            PlaybackOrientation.apply(isPlaying: true, enabled: true)
-            if transitionStage == .idle { revealLandscapeLayers() }
+    /// 锁定横屏模式:打开/启动即请求横屏并锁定,不等播放;暂停/停止不回竖屏。
+    private func requestLockedLandscape() {
+        // 已处于横屏时保留现有轮播层级,避免先隐藏侧边封面再重新显示。
+        // 注意不能在这里 cancel transitionTask:冷启动锁定横屏时,
+        // bootstrap 先把 stage 置 .center(只显主封面)并请求旋转,
+        // 旋转完成 onChange 启动 reveal 展开任务;紧接着 scenePhase
+        // 变 active 又调用本函数,若取消展开任务且 stage 还停在
+        // .center,侧边封面就永远不显示(重启只看到主封面)。
+        // verticalSizeClass 已是 compact 说明布局已横屏,即使
+        // interfaceOrientation 还滞后报竖屏,也不能走下面取消展开
+        // 任务的路径:旋转完成后 sizeClass 不再变化、scenePhase 也
+        // 不再变化,stage 会永久卡在 .center 只显主封面(真机复现)。
+        if isLandscapeInterfaceActive || verticalSizeClass == .compact {
+            PlaybackOrientation.apply(locked: true)
+            // .idle/.reflection = 全部可见;中间阶段 = 展开被打断,重新展开。
+            if transitionStage == .center || transitionStage == .near
+                || transitionStage == .far {
+                revealLandscapeLayers()
+            }
+            armTransitionWatchdog()
             return
         }
+        transitionTask?.cancel()
         withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.30)) {
             transitionStage = .center
         }
-        PlaybackOrientation.apply(isPlaying: true, enabled: true)
+        PlaybackOrientation.apply(locked: true)
+        armTransitionWatchdog()
     }
 
-    /// 自动横屏开启后停止播放，按功能约定恢复竖屏。
-    private func returnToPortrait() {
-        transitionTask?.cancel()
-        withAnimation(.easeOut(duration: 0.22)) {
-            transitionStage = .idle
+    /// 层级展开兜底:stage 停在 .center/.near/.far 超过约 2 秒就强制
+    /// 展开到 .reflection(侧卡+倒影全显)。合法停留只有旋转过渡的
+    /// 约 0.4 秒;歌词/沉浸不依赖 stage,不受影响。看门狗独立于
+    /// transitionTask,展开任务被方向请求/scenePhase 等路径取消时
+    /// 它不会被连带取消;重复武装不重置计时,避免事件连发推迟兜底。
+    private func armTransitionWatchdog() {
+        guard transitionWatchdogTask == nil else { return }
+        transitionWatchdogTask = Task { @MainActor in
+            defer { transitionWatchdogTask = nil }
+            for attempt in 0..<6 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled else { return }
+                guard transitionStage == .center || transitionStage == .near
+                        || transitionStage == .far else { return }
+                if attempt >= 2 {
+                    // 约 2.1 秒仍未展开:不再等任何事件,直接全显。
+                    withAnimation(.easeInOut(duration: 0.46)) {
+                        transitionStage = .reflection
+                    }
+                    return
+                }
+                if isLandscapeInterfaceActive || verticalSizeClass == .compact {
+                    revealLandscapeLayers()
+                }
+            }
+            if transitionStage == .center || transitionStage == .near
+                || transitionStage == .far {
+                withAnimation(.easeInOut(duration: 0.46)) {
+                    transitionStage = .reflection
+                }
+            }
         }
-        PlaybackOrientation.apply(isPlaying: false, enabled: true)
     }
 
-    /// 关闭自动横屏后释放方向锁定，让 iOS 根据设备姿态自行决定方向。
+    /// 关闭锁定横屏后释放方向锁定,让 iOS 根据设备姿态自行决定方向。
     private func releaseToSystemOrientation() {
         transitionTask?.cancel()
         withAnimation(.easeOut(duration: 0.22)) {
             transitionStage = .idle
         }
-        PlaybackOrientation.apply(isPlaying: player.isPlaying, enabled: false)
+        PlaybackOrientation.apply(locked: false)
     }
 
     /// 横屏系统布局稳定后按层级展开：中心 -> 近侧 -> 远侧 -> 倒影。
@@ -371,10 +417,10 @@ struct ContentView: View {
         store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
         store.avatarUrl = NeteaseAPI.shared.savedAvatar
         AudioPlayer.shared.onTrackEnded = { store.playNext(origin: .automatic) }
-        if store.autoLandscapePlayback && player.isPlaying {
-            requestPlaybackLandscape()
-            scheduleImmersiveHide()
+        if store.autoLandscapePlayback {
+            requestLockedLandscape()
         }
+        scheduleImmersiveHide()
         if store.isLoggedIn {
             // 先用本地缓存立刻显示,不用等网络
             if store.uid > 0 {
@@ -466,7 +512,7 @@ struct ContentView: View {
     }
 }
 
-/// 根据播放状态请求系统切换界面方向。应用仍支持用户手动旋转。
+/// 横屏层级展开阶段。
 enum PlaybackTransitionStage: Int {
     case idle = 0
     case center = 1
@@ -477,14 +523,11 @@ enum PlaybackTransitionStage: Int {
 
 @MainActor
 enum PlaybackOrientation {
-    static func apply(isPlaying: Bool, enabled: Bool) {
-        // 关闭自动横屏时允许所有常规方向，不再强制竖屏；由系统传感器决定当前方向。
-        let mask: UIInterfaceOrientationMask
-        if !enabled {
-            mask = .allButUpsideDown
-        } else {
-            mask = isPlaying ? [.landscapeLeft, .landscapeRight] : .portrait
-        }
+    static func apply(locked: Bool) {
+        // 锁定横屏:只允许左右横屏;关闭后允许所有常规方向,由系统传感器决定。
+        let mask: UIInterfaceOrientationMask = locked
+            ? [.landscapeLeft, .landscapeRight]
+            : .allButUpsideDown
 
         // 在前台激活回调中同步提交方向请求，不再额外 Dispatch 到下一轮主队列，
         // 尽量缩短 App 恢复后先显示旧竖屏布局的时间。
@@ -495,9 +538,7 @@ enum PlaybackOrientation {
         for scene in scenes {
             let current = scene.interfaceOrientation
             let alreadyInRequestedOrientation: Bool
-            if mask == .portrait {
-                alreadyInRequestedOrientation = current.isPortrait
-            } else if mask == .allButUpsideDown {
+            if mask == .allButUpsideDown {
                 alreadyInRequestedOrientation = false
             } else {
                 alreadyInRequestedOrientation = current.isLandscape
@@ -513,6 +554,8 @@ enum PlaybackOrientation {
 
 // MARK: - Liquid Glass 背景(iOS 26+ 用 glassEffect,低版本回退到毛玻璃)
 
+/// 液态玻璃:透亮毛玻璃 + 斜向光泽 + 边缘高光描边 + 顶部内高光 + 柔和阴影。
+/// 播放栏三样式、设置面板、按钮共用;radius 大到接近高度一半即胶囊。
 struct GlassBarBackground: View {
     var radius: CGFloat = 26
 
@@ -524,16 +567,68 @@ struct GlassBarBackground: View {
             shape.fill(
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(0.045),
-                        Color.black.opacity(0.075),
-                        Color.black.opacity(0.16)
+                        Color.white.opacity(0.22),
+                        Color.white.opacity(0.06),
+                        Color.white.opacity(0.14)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
             )
+
+            // 顶部内高光:上沿一条渐隐亮边,模拟玻璃折射。
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.55), Color.white.opacity(0.05)],
+                    startPoint: .top,
+                    endPoint: .center
+                ),
+                lineWidth: 1.2
+            )
+            .blur(radius: 0.6)
+
+            // 边缘高光描边。
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.38), Color.white.opacity(0.10)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 0.8
+            )
         }
         .clipShape(shape)
+        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+    }
+}
+
+/// 圆形液态玻璃按钮底(切歌/设置等),点击区域由外层 frame 决定不变。
+struct LiquidGlassCircle: View {
+    var diameter: CGFloat = 34
+    var body: some View {
+        Circle()
+            .fill(.ultraThinMaterial)
+            .overlay {
+                Circle().fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.24), Color.white.opacity(0.05)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            }
+            .overlay {
+                Circle().strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.45), Color.white.opacity(0.10)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.8
+                )
+            }
+            .frame(width: diameter, height: diameter)
+            .shadow(color: .black.opacity(0.30), radius: 8, y: 3)
     }
 }
 
@@ -553,6 +648,8 @@ struct NowPlayingBar: View {
     @State private var discStartDate: Date? = nil
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
+    /// 三样式等长居中,以悬浮胶囊长度为准,横竖屏一致。
+    private var barMaxWidth: CGFloat { 400 }
     /// 流光只在播放中、界面可见且 App 在前台时跑，锁屏后台与沉浸隐藏都不耗电。
     private var glowActive: Bool {
         player.isPlaying && store.playbackGlowEnabled && store.remoteConfig.glowEnabledByServer
@@ -664,22 +761,25 @@ struct NowPlayingBar: View {
                 HStack(spacing: isCompactLandscape ? 22 : 34) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 25 : 28)
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
+                            .frame(width: 44, height: 40)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCompactLandscape ? 22 : 19, weight: .semibold))
-                            .frame(width: isCompactLandscape ? 38 : 30, height: isCompactLandscape ? 27 : 28)
+                            .font(.system(size: isCompactLandscape ? 24 : 23, weight: .semibold))
+                            .frame(width: 48, height: 42)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                     Button { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 18 : 16.5, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 27, height: isCompactLandscape ? 27 : 28)
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
+                            .frame(width: 44, height: 40)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("下一首")
                 }
@@ -693,7 +793,7 @@ struct NowPlayingBar: View {
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
         .padding(.top, isCompactLandscape ? 0 : 8)
         .padding(.bottom, isCompactLandscape ? 0 : 8)
-        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .frame(maxWidth: barMaxWidth)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
                     borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
@@ -759,10 +859,10 @@ struct NowPlayingBar: View {
             transportButton("backward.end.fill", size: 19, label: "上一首") { store.playPrevious() }
             Button { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.black)
-                    .frame(width: isCompactLandscape ? 40 : 46, height: isCompactLandscape ? 40 : 46)
-                    .background(Color(red: 0.824, green: 0.996, blue: 0.008), in: Circle())
+                    .font(.system(size: 25, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 48, height: 46)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -771,14 +871,8 @@ struct NowPlayingBar: View {
         .padding(.horizontal, 14)
         .padding(.top, isCompactLandscape ? 7 : 12)
         .padding(.bottom, isCompactLandscape ? 10 : 15)
-        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(LinearGradient(colors: [Color(white: 0.11), Color(white: 0.063)],
-                                     startPoint: .top, endPoint: .bottom))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(Color.white.opacity(0.09), lineWidth: 1))
-        }
+        .frame(maxWidth: barMaxWidth)
+        .background { GlassBarBackground(radius: 20) }
         .overlay(alignment: .bottom) { edgeProgressControl }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
@@ -792,7 +886,7 @@ struct NowPlayingBar: View {
             ZStack(alignment: .bottomLeading) {
                 Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
                 Rectangle()
-                    .fill(Color(red: 0.824, green: 0.996, blue: 0.008))
+                    .fill(Color.white)
                     .frame(width: width * progress, height: 3)
             }
             .frame(height: 14, alignment: .bottom)
@@ -854,15 +948,15 @@ struct NowPlayingBar: View {
                     .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
                 Circle()
                     .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
-                    .stroke(Color(red: 0.824, green: 0.996, blue: 0.008),
+                    .stroke(Color.white,
                             style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Button { player.toggle() } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.black)
-                        .frame(width: 38, height: 38)
-                        .background(Color.white, in: Circle())
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -873,15 +967,8 @@ struct NowPlayingBar: View {
         }
         .padding(8)
         .padding(.trailing, 4)
-        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
-        .background {
-            ZStack {
-                Color.clear.background(.ultraThinMaterial, in: Capsule(style: .continuous))
-                Capsule(style: .continuous).fill(Color.black.opacity(0.45))
-                Capsule(style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 1)
-            }
-        }
-        .padding(.horizontal, isCompactLandscape ? 0 : 14)
+        .frame(maxWidth: barMaxWidth)
+        .background { GlassBarBackground(radius: 32) }
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
@@ -891,7 +978,8 @@ struct NowPlayingBar: View {
             Image(systemName: systemName)
                 .font(.system(size: size, weight: .medium))
                 .foregroundColor(.white)
-                .frame(width: 32, height: 40)
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

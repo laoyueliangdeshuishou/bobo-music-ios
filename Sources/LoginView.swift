@@ -20,16 +20,22 @@ struct LoginView: View {
                         .foregroundColor(.white)
                     Spacer()
                     Button(store.isLoggedIn ? "完成" : "取消") { dismiss() }
-                        .foregroundColor(.white.opacity(0.6))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background { GlassBarBackground(radius: 16) }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
 
                 if store.isLoggedIn {
-                    ScrollView(.vertical) {
-                        accountView
-                            .padding(.top, 18)
-                            .padding(.bottom, 24)
+                    GeometryReader { geo in
+                        ScrollView(.vertical) {
+                            accountView(isLandscape: geo.size.width > geo.size.height,
+                                        width: geo.size.width)
+                                .padding(.top, 6)
+                                .padding(.bottom, 24)
+                        }
                     }
                 } else {
                     Spacer()
@@ -47,57 +53,26 @@ struct LoginView: View {
         }
         .onDisappear { model.stop() }
         }
-        .presentationDetents(store.isLoggedIn ? [.height(400), .large] : [.large])
+        .presentationDetents([.large])
     }
 
-    private var accountView: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 12) {
-                Group {
-                    if store.avatarUrl.isEmpty {
-                        Image(systemName: "person.crop.circle.fill")
-                            .font(.system(size: 88))
-                            .foregroundColor(.white.opacity(0.9))
-                    } else {
-                        Cover(key: store.avatarUrl)
-                            .frame(width: 88, height: 88)
-                            .clipShape(Circle())
-                    }
+    private func accountView(isLandscape: Bool, width: CGFloat) -> some View {
+        Group {
+            if isLandscape {
+                HStack(alignment: .top, spacing: 12) {
+                    accountCard(compact: true)
+                        .frame(width: max(220, (width - 52) * 0.42))
+                    functionsCard
+                        .frame(maxWidth: .infinity)
                 }
-                Text(store.username.isEmpty ? "用户" : store.username)
-                    .font(.title2)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.white)
-            }
-
-            VStack(spacing: 12) {
-                Toggle("播放自动横屏", isOn: $store.autoLandscapePlayback)
-                Toggle("横屏播放自动隐藏界面", isOn: $store.autoHideLandscapeUI)
-                Toggle("播放光效", isOn: $store.playbackGlowEnabled)
-                HStack {
-                    Text("播放栏样式")
-                    Spacer()
-                    Picker("播放栏样式", selection: $store.playerBarStyle) {
-                        ForEach(PlayerBarStyle.allCases, id: \.self) { style in
-                            Text(style.title).tag(style)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
+                .padding(.horizontal, 20)
+            } else {
+                VStack(spacing: 14) {
+                    accountCard(compact: false)
+                    functionsCard
                 }
+                .padding(.horizontal, 20)
             }
-            .toggleStyle(LiquidGlassToggleStyle())
-            .foregroundColor(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
-            .padding(.horizontal, 28)
-
-            Button("退出登录") { showLogoutConfirmation = true }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 10)
-                .background(Color.red.opacity(0.3), in: Capsule())
-                .foregroundColor(.white)
         }
         .alert("退出登录？", isPresented: $showLogoutConfirmation) {
             Button("取消", role: .cancel) {}
@@ -106,6 +81,102 @@ struct LoginView: View {
         } message: {
             Text("退出后需要重新扫码登录，正在播放的音乐会停止。清除缓存会一并删除已下载的音频与封面。")
         }
+    }
+
+    private func accountCard(compact: Bool) -> some View {
+        VStack(spacing: compact ? 8 : 12) {
+            Group {
+                if store.avatarUrl.isEmpty {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: compact ? 56 : 72))
+                        .foregroundColor(.white.opacity(0.9))
+                } else {
+                    Cover(key: store.avatarUrl)
+                        .frame(width: compact ? 56 : 72, height: compact ? 56 : 72)
+                        .clipShape(Circle())
+                }
+            }
+            VStack(spacing: 3) {
+                Text(store.username.isEmpty ? "用户" : store.username)
+                    .font(.title3)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text("网易云音乐账号 · 已登录")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.6))
+            }
+            HStack(spacing: 8) {
+                // 关闭设置页即强制刷新歌单(见 ContentView onChange showLogin)。
+                Button("刷新歌单") { dismiss() }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background { GlassBarBackground(radius: 18) }
+                    .foregroundColor(.white)
+                Button("退出登录") { showLogoutConfirmation = true }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background { GlassBarBackground(radius: 18) }
+                    .foregroundColor(Color(red: 1.0, green: 0.62, blue: 0.62))
+            }
+            .font(.system(size: 13, weight: .medium))
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(16)
+        .background { GlassBarBackground(radius: 22) }
+    }
+
+    private var functionsCard: some View {
+        VStack(spacing: 0) {
+            Toggle("锁定横屏模式", isOn: $store.autoLandscapePlayback)
+            Divider().overlay(Color.white.opacity(0.13))
+            Toggle("自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+            Divider().overlay(Color.white.opacity(0.13))
+            Toggle("播放光效", isOn: $store.playbackGlowEnabled)
+            Divider().overlay(Color.white.opacity(0.13))
+            VStack(alignment: .leading, spacing: 8) {
+                Text("播放栏样式")
+                    .font(.system(size: 15, weight: .medium))
+                HStack(spacing: 3) {
+                    ForEach(PlayerBarStyle.allCases, id: \.self) { style in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                store.playerBarStyle = style
+                            }
+                        } label: {
+                            Text(style.title)
+                                .font(.system(size: 12, weight: store.playerBarStyle == style ? .semibold : .regular))
+                                .foregroundColor(store.playerBarStyle == style ? .black : .white.opacity(0.75))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background {
+                                    if store.playerBarStyle == style {
+                                        Capsule().fill(
+                                            LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
+                                                           startPoint: .top, endPoint: .bottom))
+                                    }
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background {
+                    Capsule().fill(Color.white.opacity(0.10))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                }
+            }
+            .padding(.vertical, 10)
+        }
+        .toggleStyle(LiquidGlassToggleStyle())
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background { GlassBarBackground(radius: 22) }
     }
 
     private var qrView: some View {
@@ -134,7 +205,7 @@ struct LoginView: View {
                 Button("刷新二维码") { model.start(onSuccess: success) }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.15), in: Capsule())
+                    .background { GlassBarBackground(radius: 20) }
                     .foregroundColor(.white)
             }
         }
@@ -184,7 +255,7 @@ struct LoginView: View {
     }
 }
 
-/// Neutral liquid-glass switch used by the account settings panel.
+/// C3 slim liquid-glass switch: 48x24 flat track, glowing edge when on.
 private struct LiquidGlassToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 16) {
@@ -195,74 +266,37 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
             Spacer(minLength: 8)
 
             Button {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.68)) {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.62)) {
                     configuration.isOn.toggle()
                 }
             } label: {
                 ZStack {
                     Capsule()
-                        .fill(configuration.isOn
-                              ? Color.white.opacity(0.24)
-                              : Color(red: 0.12, green: 0.13, blue: 0.15).opacity(0.72))
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .fill(Color.white.opacity(configuration.isOn ? 0.24 : 0.07))
                         .overlay {
-                            Capsule()
-                                .fill(
-                                    LinearGradient(
-                                        colors: configuration.isOn
-                                            ? [.white.opacity(0.48), .white.opacity(0.12), .black.opacity(0.07)]
-                                            : [.white.opacity(0.19), .white.opacity(0.035), .black.opacity(0.20)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .padding(0.8)
+                            Capsule().strokeBorder(
+                                Color.white.opacity(configuration.isOn ? 0.65 : 0.20),
+                                lineWidth: 1
+                            )
                         }
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [.white.opacity(configuration.isOn ? 0.62 : 0.28),
-                                                 .white.opacity(0.08),
-                                                 .black.opacity(0.16)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 0.7
-                                )
-                        }
+                        .shadow(color: .white.opacity(configuration.isOn ? 0.25 : 0),
+                                radius: 6, x: 0, y: 0)
 
                     Circle()
-                        .fill(.regularMaterial)
-                        .overlay {
-                            Circle()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.96), .white.opacity(0.56), .white.opacity(0.22)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                        }
-                        .overlay(alignment: .top) {
-                            Ellipse()
-                                .fill(.white.opacity(0.76))
-                                .frame(width: 13, height: 4)
-                                .blur(radius: 1.1)
-                                .padding(.top, 4)
-                        }
-                        .overlay {
-                            Circle()
-                                .strokeBorder(.white.opacity(0.76), lineWidth: 0.65)
-                        }
-                        .shadow(color: .black.opacity(0.28), radius: 3.5, x: 0, y: 2)
-                        .frame(width: 24, height: 24)
-                        .scaleEffect(x: configuration.isOn ? 1.16 : 1.0, y: 1.0)
-                        .offset(x: configuration.isOn ? 16 : -16)
+                        .fill(
+                            LinearGradient(
+                                colors: [.white, Color(white: 0.82)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .shadow(color: .black.opacity(0.40), radius: 3, x: 0, y: 1)
+                        .frame(width: 20, height: 20)
+                        .offset(x: configuration.isOn ? 12 : -12)
                 }
-                .frame(width: 62, height: 32)
-                .shadow(color: .black.opacity(0.18), radius: 3, x: 0, y: 2)
-                .contentShape(Capsule())
+                .frame(width: 48, height: 24)
+                .frame(width: 56, height: 36)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("设置开关")
@@ -270,7 +304,7 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
             .accessibilityAddTraits(.isButton)
         }
         .frame(minHeight: 42)
-        .animation(.spring(response: 0.34, dampingFraction: 0.68), value: configuration.isOn)
+        .animation(.spring(response: 0.32, dampingFraction: 0.62), value: configuration.isOn)
     }
 }
 
