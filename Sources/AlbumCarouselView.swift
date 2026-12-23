@@ -813,9 +813,15 @@ struct AlbumCarouselView: View {
                 snapTask?.cancel(); prefetchTask?.cancel()
                 captionTask?.cancel(); browseEndTask?.cancel()
             }
-            .onChange(of: store.currentSong?.id) { newId in
+            .onChange(of: store.currentSong?.id) { oldId, newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
+                // 切歌跟随规则:中心本来就是上一首播放歌曲时才跟到新歌;
+                // 正在别处浏览(中心不是播放歌曲)时不抢位置,播放栏照常更新。
+                // 歌词状态保持现有行为(跟随切歌换新词)。
+                let centerWasPlayingSong = albums.indices.contains(center)
+                    && albums[center].id == oldId
+                guard showLyrics || centerWasPlayingSong else { return }
                 // 不仅比较整数 center，也校正连续 pos，避免拖动余量导致切歌后索引回弹。
                 guard abs(pos - CGFloat(idx)) > 0.001 || center != idx else { return }
                 animateTo(idx)
