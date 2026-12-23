@@ -166,6 +166,10 @@ final class CoverPreloadCoordinator {
     /// 逐个晚到淡入（周围封面「刷新一次」的真因）。
     private var neighborTask: Task<Void, Never>?
     private var neighborCenter: Int?
+    /// 预载进行中又有新落点时记下待跑中心，当前批跑完再补跑；
+    /// 不再取消在飞批次——取消会让已下载一半的邻卡作废，滑动停稳后
+    /// 仍要晚到淡入（刷新问题残留来源之一）。
+    private var neighborPendingCenter: Int?
     private var playbackBusy = false
     private var generation = 0
     private var currentCenter = 0
@@ -212,8 +216,11 @@ final class CoverPreloadCoordinator {
     /// 避免快甩时堆积无用下载。
     private func preloadNeighbors(center: Int) {
         guard !albums.isEmpty, neighborCenter != center else { return }
+        if neighborTask != nil {
+            neighborPendingCenter = center
+            return
+        }
         neighborCenter = center
-        neighborTask?.cancel()
         let lo = max(0, center - 7)
         let hi = min(albums.count - 1, center + 7)
         guard lo <= hi else { return }
@@ -235,6 +242,14 @@ final class CoverPreloadCoordinator {
                             _ = await CoverCache.shared.loadThumbnail(key)
                         }
                     }
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.neighborTask = nil
+                if let pending = self.neighborPendingCenter {
+                    self.neighborPendingCenter = nil
+                    self.preloadNeighbors(center: pending)
                 }
             }
         }
@@ -276,6 +291,10 @@ final class CoverCache {
     /// 800px 展示图（中心卡 / 锁屏共用同一份），按原始 coverUrl 索引。
     private let displayStore = NSCache<NSString, UIImage>()
     private let thumbnailStore = NSCache<NSString, UIImage>()
+    /// 同 key 缩略图加载去重：预载与可见卡同时请求同一张时只下载/解码
+    /// 一份，避免重复解码抢主线程与图片二次赋值。
+    private let thumbnailFlightLock = NSLock()
+    private var thumbnailFlights: [String: Task<UIImage?, Never>] = [:]
 
     private init() {
         displayStore.totalCostLimit = 128 * 1024 * 1024
@@ -351,6 +370,26 @@ final class CoverCache {
     /// 合并 hasCoverData + coverData 为一次 IO，磁盘命中不占下载槽位。
     func loadThumbnail(_ key: String) async -> UIImage? {
         // 1. 先检查内存缓存
+        if let image = cachedThumbnail(key) { return image }
+        if let image = cached(key) { return image }
+        // 同 key 在飞去重：后到者等同一份结果，不重复下载/解码。
+        let flight: Task<UIImage?, Never> = thumbnailFlightLock.withLock {
+            if let existing = thumbnailFlights[key] { return existing }
+            let task = Task<UIImage?, Never> { [weak self] in
+                guard let self else { return nil }
+                return await self.loadThumbnailUncached(key)
+            }
+            thumbnailFlights[key] = task
+            return task
+        }
+        let result = await flight.value
+        thumbnailFlightLock.withLock {
+            if thumbnailFlights[key] == flight { thumbnailFlights[key] = nil }
+        }
+        return result
+    }
+
+    private func loadThumbnailUncached(_ key: String) async -> UIImage? {
         if let image = cachedThumbnail(key) { return image }
         if let image = cached(key) { return image }
 
@@ -545,7 +584,13 @@ private struct CardCover<Content: View>: View {
     /// 当前 thumbnail/image 对应的 key；key 变化（换歌单）时清掉旧图，避免串图。
     @State private var loadedKey: String?
 
-    private var displayedImage: UIImage? { image ?? thumbnail }
+    /// 首帧同步读内存缓存：窗口移动新建卡片时 @State 为空，若等 .task
+    /// 异步赋值，已缓存的图也会先闪占位再淡入——这正是「周围封面刷新
+    /// 一次」的残留真因。同步兜底后已缓存封面首帧即显示，无占位无淡入。
+    private var displayedImage: UIImage? {
+        if loadedKey == key, let shown = image ?? thumbnail { return shown }
+        return CoverCache.shared.cached(key) ?? CoverCache.shared.cachedThumbnail(key)
+    }
 
     var body: some View {
         content(displayedImage)
@@ -566,9 +611,7 @@ private struct CardCover<Content: View>: View {
                     return
                 }
                 if thumbnail == nil, let cachedThumbnail = cache.cachedThumbnail(key) {
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        thumbnail = cachedThumbnail
-                    }
+                    thumbnail = cachedThumbnail
                 }
                 // 下载失败自动重试（退避）：重装后缓存全空、弱网超时
                 // 不能让占位图永久挂着。任务取消（滑走）即停。
@@ -576,9 +619,7 @@ private struct CardCover<Content: View>: View {
                 while thumbnail == nil, !Task.isCancelled, loadedKey == key {
                     if let quick = await cache.loadThumbnail(key) {
                         guard !Task.isCancelled, loadedKey == key else { return }
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            thumbnail = quick
-                        }
+                        thumbnail = quick
                         break
                     }
                     attempt += 1
@@ -619,7 +660,10 @@ struct Cover: View {
     @State private var loadedKey: String?
 
     var body: some View {
-        CoverImage(image: thumbnail)
+        // 首帧同步读缓存，切歌时已缓存封面直接显示，不闪占位不淡入。
+        CoverImage(image: (loadedKey == key ? thumbnail : nil)
+            ?? CoverCache.shared.cached(key)
+            ?? CoverCache.shared.cachedThumbnail(key))
         .task(id: key) {
             let cache = CoverCache.shared
             if loadedKey != key {
@@ -627,23 +671,17 @@ struct Cover: View {
                 thumbnail = nil
             }
             if let cached = cache.cached(key) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    thumbnail = cached
-                }
+                thumbnail = cached
                 return
             }
             if let cachedThumbnail = cache.cachedThumbnail(key) {
-                withAnimation(.easeOut(duration: 0.12)) {
-                    thumbnail = cachedThumbnail
-                }
+                thumbnail = cachedThumbnail
             }
             var attempt = 0
             while thumbnail == nil, !Task.isCancelled, loadedKey == key {
                 if let quick = await cache.loadThumbnail(key) {
                     guard !Task.isCancelled, loadedKey == key else { return }
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        thumbnail = quick
-                    }
+                    thumbnail = quick
                     break
                 }
                 attempt += 1
@@ -931,6 +969,10 @@ struct AlbumCarouselView: View {
         let isCenterCard = layout.isCenterCard
         let sideCardVisible = layout.sideCardVisible
         let reflectionVisible = layout.reflectionVisible
+        // A 方案:歌词状态侧卡只降亮度(黑色罩层)不降不透明度,
+        // 封面保持实心变暗,不透出背景互相透叠;非歌词状态不变。
+        let lyricsSideDim: CGFloat = (showLyrics && !isCenterCard) ? 0.55 : 0
+        let effectiveDim: CGFloat = max(dim, lyricsSideDim)
 
         CardCover(key: albums[i].coverUrl, isCenter: isCenterCard) { coverImage in
         ZStack(alignment: .top) {
@@ -939,10 +981,10 @@ struct AlbumCarouselView: View {
                 .frame(width: cardSize, height: cardSize)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .saturation(saturation)
-                .brightness(-Double(dim) * 0.10)
+                .brightness(-Double(effectiveDim) * 0.10)
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.black.opacity(dim))
+                        .fill(Color.black.opacity(effectiveDim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
@@ -950,9 +992,9 @@ struct AlbumCarouselView: View {
                         .fill(
                             LinearGradient(
                                 colors: [
-                                    Color.black.opacity(dim * 0.18),
+                                    Color.black.opacity(effectiveDim * 0.18),
                                     Color.clear,
-                                    Color.black.opacity(dim * 0.42)
+                                    Color.black.opacity(effectiveDim * 0.42)
                                 ],
                                 startPoint: .top,
                                 endPoint: .bottom
@@ -1035,12 +1077,15 @@ struct AlbumCarouselView: View {
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 12,
                                                   bottomTrailingRadius: 12, topTrailingRadius: 0))
                 .saturation(max(0.72, saturation * 0.90))
-                .brightness(-0.06 - Double(dim) * 0.06)
+                // 歌词状态两侧倒影以亮度压暗为主(与主封面 A 方案协调),
+                // 不再靠大幅降不透明度;倒影本身的地板渐隐保留。
+                .brightness(-0.06 - Double(effectiveDim) * 0.06
+                            - ((showLyrics && !isCenterCard) ? 0.30 : 0))
                 .contrast(1.06)
                 .blur(radius: min(0.35, 0.10 + af * 0.08))
                 // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
                 .opacity(max(0.16, 0.58 - Double(af) * 0.09) * (reflectionVisible ? 1 : 0)
-                         * (showLyrics ? (isCenterCard ? 0 : 0.45) : 1))
+                         * (showLyrics ? (isCenterCard ? 0 : 0.75) : 1))
                 .mask {
                     LinearGradient(
                         stops: [
@@ -1069,8 +1114,9 @@ struct AlbumCarouselView: View {
         .onTapGesture { handleTap(i: i) }
         .allowsHitTesting(!showLyrics)
         .position(x: xPos, y: yPos)
-        .opacity((isCenterCard || sideCardVisible)
-                 ? (showLyrics && !isCenterCard ? 0.35 : 1) : 0)
+        // 整卡不透明度只管显隐;歌词侧卡压暗走亮度罩层(A 方案),不透背景。
+        .opacity((isCenterCard || sideCardVisible) ? 1 : 0)
+        .animation(.easeInOut(duration: 0.35), value: showLyrics)
         .animation(.easeOut(duration: af < 1.5 ? 0.34 : 0.40).delay(af < 1.5 ? 0 : 0.06), value: transitionStage)
         .zIndex(Double(100) - af * 10)
     }
