@@ -191,7 +191,9 @@ final class NeteaseAPI {
     // MARK: - 喜欢的音乐
 
     private func parseSong(_ t: [String: Any]) -> NeteaseSong? {
-        guard let id = t["id"] as? Int, let name = t["name"] as? String else { return nil }
+        // 搜索接口的 id 可能以 NSNumber 形态返回,与喜欢列表统一兼容。
+        guard let id = (t["id"] as? Int) ?? (t["id"] as? NSNumber)?.intValue,
+              let name = t["name"] as? String else { return nil }
         let ar = (t["ar"] as? [[String: Any]])?.first
         let al = t["al"] as? [String: Any]
         // dt 为歌曲时长（毫秒）；缺失/非正时为 nil，缓存时长校验放行。
@@ -200,7 +202,7 @@ final class NeteaseAPI {
             id:            id,
             name:          name,
             artist:        ar?["name"]   as? String ?? "",
-            albumId:       al?["id"]     as? Int    ?? 0,
+            albumId:       (al?["id"] as? Int) ?? (al?["id"] as? NSNumber)?.intValue ?? 0,
             albumName:     al?["name"]   as? String ?? "",
             albumCoverUrl: al?["picUrl"] as? String ?? "",
             durationSeconds: dtMs > 0 ? Double(dtMs) / 1000 : nil
@@ -249,6 +251,18 @@ final class NeteaseAPI {
             return tracks.compactMap(parseSong)
         }
         return trackIds.compactMap { byId[$0] }
+    }
+
+    /// 关键词搜索单曲（cloudsearch，type=1）。返回结构与喜欢列表一致
+    /// （ar/al/dt），直接复用 parseSong，播放/歌词/上报走现有链路。
+    func searchSongs(keyword: String, limit: Int = 30) async throws -> [NeteaseSong] {
+        let res = try await post(path: "/cloudsearch/get/web",
+                                 body: ["s": keyword, "type": 1, "limit": limit,
+                                        "offset": 0, "total": true])
+        let result = res["result"] as? [String: Any]
+        let songs = result?["songs"] as? [[String: Any]] ?? []
+        var seen = Set<Int>()
+        return songs.compactMap(parseSong).filter { seen.insert($0.id).inserted }
     }
 
     func fetchSongURL(id: Int) async throws -> SongPlaybackSource? {
