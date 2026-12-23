@@ -8,6 +8,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
+    @State private var showLyrics = false
     @State private var locateTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
@@ -41,6 +42,15 @@ struct ContentView: View {
                 AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, onUserInteraction: { scheduleImmersiveHide() })
                     .id(store.uid)
                     .ignoresSafeArea()
+            }
+
+            // 歌词层盖住轮播区，播放栏仍在它上面。
+            if showLyrics, let song = store.currentSong {
+                LyricsView(song: song) {
+                    withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(5)
             }
 
             VStack(spacing: 0) {
@@ -143,6 +153,16 @@ struct ContentView: View {
         }
         .statusBarHidden(isImmersiveHidden)
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
+        // 下滑封面打开歌词：simultaneousGesture 与轮播拖动/点按并行，
+        // 只认明显纵向滑动（纵向 >70pt 且大于横向 1.6 倍），
+        // 不拦截左右滑封面与点按播放。
+        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
+            let dy = v.translation.height
+            let dx = abs(v.translation.width)
+            guard !showLyrics, store.currentSong != nil,
+                  dy > 70, dy > dx * 1.6 else { return }
+            withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
+        })
         .simultaneousGesture(TapGesture(count: 2).onEnded {
             if isImmersiveHidden {
                 revealImmersiveUI(reschedule: false)
