@@ -161,6 +161,11 @@ final class CoverPreloadCoordinator {
 
     private var albums: [NeteaseAlbum] = []
     private var preloadTask: Task<Void, Never>?
+    /// 邻卡（中心 ±7）缩略图进内存的预载任务：与 ±50 窗口落盘预载分开，
+    /// 播放时也不暂停——可见范围的封面提前解码进内存，滑动/切歌时不再
+    /// 逐个晚到淡入（周围封面「刷新一次」的真因）。
+    private var neighborTask: Task<Void, Never>?
+    private var neighborCenter: Int?
     private var playbackBusy = false
     private var generation = 0
     private var currentCenter = 0
@@ -173,6 +178,8 @@ final class CoverPreloadCoordinator {
         self.albums = albums
         self.progressHandler = onProgress
         restartWindow()
+        neighborCenter = nil
+        preloadNeighbors(center: currentCenter)
     }
 
     func setPlaybackBusy(_ busy: Bool) {
@@ -187,13 +194,50 @@ final class CoverPreloadCoordinator {
     }
 
     /// 中心位置变化时更新预加载窗口，超出 5 张才重启任务，避免频繁取消重建。
+    /// 邻卡进内存预载不受 5 张阈值限制：每次落点变化都跟上（同中心去重），
+    /// 播放中也照常跑。
     func updateCenter(_ center: Int) {
+        preloadNeighbors(center: center)
         guard abs(center - currentCenter) > 5 else { return }
         currentCenter = center
         generation += 1
         preloadTask?.cancel()
         preloadTask = nil
         restartWindow()
+    }
+
+    /// 中心 ±7 张缩略图提前下载+解码进内存缓存，按距中心近到远。
+    /// 与可见卡共用 CoverCache.loadThumbnail（下载池去重、优先级已由
+    /// updatePriorities 登记），已在内存的直接跳过；新落点取消旧任务，
+    /// 避免快甩时堆积无用下载。
+    private func preloadNeighbors(center: Int) {
+        guard !albums.isEmpty, neighborCenter != center else { return }
+        neighborCenter = center
+        neighborTask?.cancel()
+        let lo = max(0, center - 7)
+        let hi = min(albums.count - 1, center + 7)
+        guard lo <= hi else { return }
+        let keys = Array(lo...hi)
+            .sorted { abs($0 - center) < abs($1 - center) }
+            .map { albums[$0].coverUrl }
+            .filter { !$0.isEmpty }
+        neighborTask = Task(priority: .utility) {
+            // 4 路并发：够快又不和可见卡/音频抢带宽。
+            var index = 0
+            while index < keys.count {
+                guard !Task.isCancelled else { return }
+                let batch = Array(keys[index..<min(index + 4, keys.count)])
+                index += batch.count
+                await withTaskGroup(of: Void.self) { group in
+                    for key in batch {
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            _ = await CoverCache.shared.loadThumbnail(key)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func restartWindow() {
@@ -235,7 +279,9 @@ final class CoverCache {
 
     private init() {
         displayStore.totalCostLimit = 128 * 1024 * 1024
-        thumbnailStore.totalCostLimit = 48 * 1024 * 1024
+        // 96MB：密集版一次可见 15 张，48MB 滑过几十首就淘汰、滑回要
+        // 重新解码淡入；加大后邻卡预载的缩略图能常驻内存。
+        thumbnailStore.totalCostLimit = 96 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
         // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
         // session + 自有 Covers 目录），150MB 足够；网易云 API 用自有
