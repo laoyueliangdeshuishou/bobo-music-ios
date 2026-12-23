@@ -652,6 +652,29 @@ struct AlbumCarouselView: View {
                     }
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
+
+                    // 中心专辑标题:倒影下方,滑动中淡出、停稳淡入。
+                    // 只在竖屏显示(横屏倒影下方是播放栏),不拦截任何手势。
+                    if verticalSizeClass != .compact, albums.indices.contains(center) {
+                        let totalH = cardSize + reflectGap + reflectH
+                        let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
+                        let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
+                        VStack(spacing: 3) {
+                            Text(albums[center].name)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text(albums[center].artist)
+                                .font(.system(size: 13))
+                                .foregroundColor(.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
+                        .frame(width: min(320, geo.size.width - 80))
+                        .opacity(Double(settled))
+                        .position(x: geo.size.width / 2,
+                                  y: cardCenterY + totalH / 2 + 30)
+                        .allowsHitTesting(false)
+                    }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
