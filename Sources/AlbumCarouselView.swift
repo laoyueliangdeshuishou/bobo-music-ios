@@ -717,6 +717,9 @@ struct AlbumCarouselView: View {
                         .animation(.easeInOut(duration: 0.42), value: isImmersive)
                         .position(x: geo.size.width / 2,
                                   y: isLandscape ? coverBottomY - 24 : cardCenterY + totalH / 2 + 30)
+                        // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
+                        // 否则横屏叠字会被中心封面盖住。
+                        .zIndex(200)
                         .allowsHitTesting(false)
                     }
                 }
