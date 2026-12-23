@@ -34,6 +34,19 @@ enum PlayerBarStyle: String, CaseIterable {
     }
 }
 
+/// 搜索范围，设置里可切换，默认只搜我的歌单（喜欢列表）。
+enum SearchScope: String, CaseIterable {
+    case myPlaylist
+    case global
+
+    var title: String {
+        switch self {
+        case .myPlaylist: return "我的歌单"
+        case .global: return "全局搜索"
+        }
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
@@ -42,6 +55,37 @@ final class AppStore: ObservableObject {
     @Published var uid = 0
     @Published var albums: [NeteaseAlbum] = []
     @Published var songs: [NeteaseSong] = []
+    /// 搜索结果:搜索态下轮播数据源切到这里,退出切回喜欢列表。
+    @Published var searchSongs: [NeteaseSong] = []
+    var searchAlbums: [NeteaseAlbum] {
+        var seen = Set<Int>()
+        return searchSongs.compactMap { s in
+            seen.insert(s.id).inserted
+                ? NeteaseAlbum(id: s.id, name: s.name, coverUrl: s.albumCoverUrl, artist: s.artist)
+                : nil
+        }
+    }
+    /// 当前播放队列:从搜索结果点播时为搜索顺序,从歌单点播时为喜欢
+    /// 列表;上一首/下一首/自动下一首/预加载都按它走。当前歌曲不在
+    /// 队列里时回退喜欢列表。
+    private var playbackQueue: [NeteaseSong] = []
+    private var effectiveQueue: [NeteaseSong] {
+        if let cur = currentSong, playbackQueue.contains(where: { $0.id == cur.id }) {
+            return playbackQueue
+        }
+        return songs
+    }
+    /// 轮播封面 id 查歌曲:先搜索结果后喜欢列表。
+    func song(forAlbumID id: Int) -> NeteaseSong? {
+        searchSongs.first(where: { $0.id == id }) ?? songs.first(where: { $0.id == id })
+    }
+    /// 退出搜索时:当前歌曲在喜欢列表里就切回歌单顺序;不在则保留
+    /// 搜索队列,让正在放的歌播完后仍能顺着接下去,不中断播放。
+    func exitSearchPlaybackQueue() {
+        if let cur = currentSong, songs.contains(where: { $0.id == cur.id }) {
+            playbackQueue = []
+        }
+    }
     @Published var currentSong: NeteaseSong? = nil {
         didSet {
             // 持久化当前歌曲,退出重进后播放栏恢复为这首(暂停态,不自动播放)。
@@ -89,6 +133,32 @@ final class AppStore: ObservableObject {
     /// 播放栏样式（玻璃流光 / 黑胶唱片 / 悬浮胶囊），设置里切换并持久化。
     @Published var playerBarStyle = PlayerBarStyle(rawValue: UserDefaults.standard.string(forKey: "bobo_player_bar_style") ?? "") ?? .glass {
         didSet { UserDefaults.standard.set(playerBarStyle.rawValue, forKey: "bobo_player_bar_style") }
+    }
+    /// 搜索范围（我的歌单 / 全局搜索），设置里切换并持久化，默认我的歌单。
+    @Published var searchScope = SearchScope(rawValue: UserDefaults.standard.string(forKey: "bobo_search_scope") ?? "") ?? .myPlaylist {
+        didSet { UserDefaults.standard.set(searchScope.rawValue, forKey: "bobo_search_scope") }
+    }
+
+    /// 我的歌单本地搜索:在喜欢列表里按歌名/歌手/专辑名匹配,
+    /// 歌名命中优先于歌手、歌手优先于专辑,同级保持歌单原顺序;
+    /// 无匹配返回空数组(界面不弹文字提示,轮播保持现状)。
+    func searchMyPlaylist(keyword: String) -> [NeteaseSong] {
+        let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return [] }
+        func rank(_ song: NeteaseSong) -> Int? {
+            if song.name.localizedCaseInsensitiveContains(key) { return 0 }
+            if song.artist.localizedCaseInsensitiveContains(key) { return 1 }
+            if song.albumName.localizedCaseInsensitiveContains(key) { return 2 }
+            return nil
+        }
+        var seen = Set<Int>()
+        return songs.enumerated()
+            .compactMap { index, song -> (Int, Int, NeteaseSong)? in
+                guard seen.insert(song.id).inserted, let r = rank(song) else { return nil }
+                return (r, index, song)
+            }
+            .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            .map { $0.2 }
     }
     /// 服务器下发的远程配置（开关/公告/最低版本）。启动先用缓存，后台刷新；
     /// 服务器暂停或断网时保持缓存/默认值，绝不影响播放。
@@ -269,7 +339,9 @@ final class AppStore: ObservableObject {
         likedRefreshFailedAt[uid] = Date()
     }
 
-    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual, startAt: Double = 0) {
+    func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual, startAt: Double = 0,
+              queue: [NeteaseSong]? = nil) {
+        if let queue { playbackQueue = queue }
         if origin == .manual {
             manualTrackChangeToken += 1
             consecutiveAutoSkipFailures = 0
@@ -319,7 +391,7 @@ final class AppStore: ObservableObject {
                     if let playingID = AudioPlayer.shared.currentItemTrackID {
                         rollbackSong = (previousSong?.id == playingID)
                             ? previousSong
-                            : songs.first { $0.id == playingID }
+                            : (playbackQueue + songs).first { $0.id == playingID }
                     }
                     if let rollbackSong {
                         currentSong = rollbackSong
@@ -366,31 +438,34 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // 播完一首自动接下一首（按喜欢列表的顺序）
+    // 播完一首自动接下一首（按当前播放队列顺序:搜索态为搜索结果顺序）
     func playNext(origin: TrackChangeOrigin = .manual) {
+        let queue = effectiveQueue
         guard let cur = currentSong,
-              let i = songs.firstIndex(where: { $0.id == cur.id }) else { return }
-        guard i + 1 < songs.count else {
+              let i = queue.firstIndex(where: { $0.id == cur.id }) else { return }
+        guard i + 1 < queue.count else {
             AudioPlayer.shared.stop()
             return
         }
-        play(songs[i + 1], origin: origin)
+        play(queue[i + 1], origin: origin, queue: queue)
     }
 
     // 上一首:已播放超过 3 秒,或已经是第一首时,回到本曲开头
     func playPrevious() {
+        let queue = effectiveQueue
         guard let cur = currentSong,
-              let i = songs.firstIndex(where: { $0.id == cur.id }) else { return }
+              let i = queue.firstIndex(where: { $0.id == cur.id }) else { return }
         if AudioPlayer.shared.currentSeconds > 3 || i == 0 {
             AudioPlayer.shared.seek(to: 0)
             AudioPlayer.shared.resume()
             return
         }
-        play(songs[i - 1])
+        play(queue[i - 1], queue: queue)
     }
 
     func nextSongAfter(_ song: NeteaseSong) -> NeteaseSong? {
-        guard let i = songs.firstIndex(where: { $0.id == song.id }), i + 1 < songs.count else { return nil }
-        return songs[i + 1]
+        let queue = effectiveQueue
+        guard let i = queue.firstIndex(where: { $0.id == song.id }), i + 1 < queue.count else { return nil }
+        return queue[i + 1]
     }
 }

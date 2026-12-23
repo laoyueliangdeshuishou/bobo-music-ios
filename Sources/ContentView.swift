@@ -21,6 +21,23 @@ struct ContentView: View {
     /// 最近一次双击切换歌词的时间：同一次双击不再触发沉浸 UI 切换。
     @State private var lastLyricsToggle = Date.distantPast
     @ObservedObject private var player = AudioPlayer.shared
+    /// 搜索态:播放栏搜索图标旁出现 ✕,轮播显示搜索结果;
+    /// 点 ✕ 才退出,播放中的搜索歌曲不中断。
+    @State private var isSearchMode = false
+    /// 输入框只在输入状态显示:失焦/点别处/滑动封面/开始播放自动隐藏,
+    /// 再点搜索图标重新出现。
+    @State private var showSearchField = false
+    @State private var searchText = ""
+    @State private var searchTask: Task<Void, Never>?
+    @FocusState private var searchFieldFocused: Bool
+
+    /// 搜索态且有结果时轮播显示搜索结果,否则显示喜欢列表。
+    private var displayAlbums: [NeteaseAlbum] {
+        isSearchMode && !store.searchSongs.isEmpty ? store.searchAlbums : store.albums
+    }
+    private var effectiveSearchMode: Bool {
+        isSearchMode && !store.searchSongs.isEmpty
+    }
 
     var body: some View {
         ZStack {
@@ -46,7 +63,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, onUserInteraction: { scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, onUserInteraction: { hideSearchField(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
             }
@@ -54,8 +71,18 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Spacer()
 
+                if showSearchField {
+                    searchField
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 10)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 if let song = store.currentSong {
-                    NowPlayingBar(song: song, isImmersiveHidden: isImmersiveHidden, onLocate: { locateTick += 1 })
+                    NowPlayingBar(song: song, isImmersiveHidden: isImmersiveHidden, onLocate: { locateTick += 1 },
+                                  isSearchMode: isSearchMode,
+                                  onSearch: { openSearchField() },
+                                  onExitSearch: { exitSearch() })
                         .padding(.horizontal, 16)
                         // 横屏整体下移:播放栏贴近底边一点,给封面顶部让位。
                         .padding(.bottom, verticalSizeClass == .compact ? 6 : 14)
@@ -195,6 +222,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
+            if isPlaying { hideSearchField() }
             if isPlaying {
                 immersiveUIHeldUntilDoubleTap = false
                 scheduleImmersiveHide()
@@ -254,6 +282,20 @@ struct ContentView: View {
         .onChange(of: store.currentSong?.id) { _ in
             preloadNext()
         }
+        .onChange(of: searchFieldFocused) { focused in
+            if !focused { showSearchField = false }
+        }
+        .onChange(of: searchText) { text in
+            scheduleSearch(text)
+        }
+        .onChange(of: store.searchScope) { _ in
+            // 搜索态下在设置里切换范围:立即按当前关键词按新范围重搜;
+            // 非搜索态只影响下一次搜索。
+            if isSearchMode, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                scheduleSearch(searchText, immediate: true)
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: showSearchField)
     }
 
     /// 以 UIKit 窗口场景的实际方向为准，避免首次自动旋转时
@@ -275,6 +317,8 @@ struct ContentView: View {
 
     private func scheduleImmersiveHide() {
         immersiveTask?.cancel()
+        // 输入状态不自动隐藏界面,键盘与输入框保持可见。
+        guard !showSearchField else { return }
         guard !immersiveUIHeldUntilDoubleTap else { return }
         guard store.autoHideLandscapeUI else {
             restoreImmersiveUI()
@@ -407,6 +451,93 @@ struct ContentView: View {
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.46)) { transitionStage = .reflection }
+        }
+    }
+
+    // MARK: - 搜索
+
+    /// 与播放栏一样长、左右对齐的输入框,叠在播放栏上方。
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(.white.opacity(0.65))
+            TextField("搜索歌曲、歌手", text: $searchText)
+                .focused($searchFieldFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .foregroundColor(.white)
+                .onSubmit { scheduleSearch(searchText, immediate: true) }
+        }
+        .padding(.horizontal, 18)
+        .frame(height: 46)
+        .frame(maxWidth: 400)
+        .background { GlassBarBackground(radius: 23) }
+        .frame(maxWidth: .infinity, alignment: .center)
+    }
+
+    private func openSearchField() {
+        isSearchMode = true
+        restoreImmersiveUI()
+        immersiveTask?.cancel()
+        showSearchField = true
+        DispatchQueue.main.async { searchFieldFocused = true }
+    }
+
+    private func hideSearchField() {
+        guard showSearchField else { return }
+        showSearchField = false
+        searchFieldFocused = false
+    }
+
+    /// 点 ✕ 退出搜索:轮播回歌单,正在放的歌继续不中断。
+    private func exitSearch() {
+        searchTask?.cancel()
+        hideSearchField()
+        isSearchMode = false
+        searchText = ""
+        store.searchSongs = []
+        store.exitSearchPlaybackQueue()
+        scheduleImmersiveHide()
+    }
+
+    /// 输入防抖约 500ms 自动搜,回车立即搜;无结果不弹文字提示,
+    /// 轮播保持现状(空结果时 displayAlbums 回退喜欢列表,不崩溃)。
+    /// 范围按设置:我的歌单本地匹配喜欢列表,全局走网易云搜索。
+    private func scheduleSearch(_ text: String, immediate: Bool = false) {
+        searchTask?.cancel()
+        let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSearchMode else { return }
+        if keyword.isEmpty {
+            store.searchSongs = []
+            return
+        }
+        let scope = store.searchScope
+        searchTask = Task { @MainActor in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            if scope == .myPlaylist {
+                guard !Task.isCancelled, isSearchMode, store.searchScope == scope,
+                      searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
+                else { return }
+                store.searchSongs = store.searchMyPlaylist(keyword: keyword)
+                return
+            }
+            do {
+                let results = try await NeteaseAPI.shared.searchSongs(keyword: keyword)
+                guard !Task.isCancelled, isSearchMode, store.searchScope == scope,
+                      searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
+                else { return }
+                store.searchSongs = results
+            } catch APIError.sessionExpired {
+                guard !Task.isCancelled else { return }
+                store.errorText = "登录已过期，请点左上角重新登录"
+            } catch {
+                guard !Task.isCancelled else { return }
+                store.errorText = "搜索失败，请稍后再试"
+            }
         }
     }
 
@@ -636,6 +767,10 @@ struct NowPlayingBar: View {
     let song: NeteaseSong
     var isImmersiveHidden = false
     var onLocate: () -> Void = {}
+    /// 搜索态:搜索图标右边出现 ✕ 退出图标,平常只有搜索一个图标。
+    var isSearchMode = false
+    var onSearch: () -> Void = {}
+    var onExitSearch: () -> Void = {}
     @EnvironmentObject var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
@@ -674,6 +809,33 @@ struct NowPlayingBar: View {
             updateDiscRotation(playing: playing)
         }
         .onAppear { updateDiscRotation(playing: player.isPlaying) }
+    }
+
+    /// 搜索纯图标(上一首左边)+ 搜索态才出现的 ✕。
+    private var searchButtons: some View {
+        HStack(spacing: 0) {
+            Button { onSearch() } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(width: 36, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("搜索")
+            if isSearchMode {
+                Button { onExitSearch() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(Color(red: 1.0, green: 0.56, blue: 0.64))
+                        .frame(width: 32, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("退出搜索")
+                .transition(.opacity.combined(with: .scale(scale: 0.7)))
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(.white)
+        .animation(.easeInOut(duration: 0.22), value: isSearchMode)
     }
 
     // MARK: 玻璃流光（原样式）
@@ -758,7 +920,9 @@ struct NowPlayingBar: View {
                     .padding(.horizontal, 2)
                 }
 
-                HStack(spacing: isCompactLandscape ? 22 : 34) {
+                HStack(spacing: isCompactLandscape ? 10 : 16) {
+                    searchButtons
+
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
                             .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
@@ -825,7 +989,7 @@ struct NowPlayingBar: View {
     }
 
     private var vinylBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button { onLocate() } label: {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !discSpinning)) { context in
                     Cover(key: song.albumCoverUrl)
@@ -856,17 +1020,18 @@ struct NowPlayingBar: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            transportButton("backward.end.fill", size: 19, label: "上一首") { store.playPrevious() }
+            searchButtons
+            transportButton("backward.end.fill", size: 19, label: "上一首", width: 36) { store.playPrevious() }
             Button { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 25, weight: .semibold))
                     .foregroundColor(.white)
-                    .frame(width: 48, height: 46)
+                    .frame(width: 44, height: 46)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
-            transportButton("forward.end.fill", size: 19, label: "下一首") { store.playNext() }
+            transportButton("forward.end.fill", size: 19, label: "下一首", width: 36) { store.playNext() }
         }
         .padding(.horizontal, 14)
         .padding(.top, isCompactLandscape ? 7 : 12)
@@ -920,7 +1085,7 @@ struct NowPlayingBar: View {
     // MARK: 悬浮胶囊
 
     private var capsuleBar: some View {
-        HStack(spacing: 11) {
+        HStack(spacing: 7) {
             Button { onLocate() } label: {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: 44, height: 44)
@@ -941,7 +1106,8 @@ struct NowPlayingBar: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            transportButton("backward.end.fill", size: 18, label: "上一首") { store.playPrevious() }
+            searchButtons
+            transportButton("backward.end.fill", size: 18, label: "上一首", width: 36) { store.playPrevious() }
 
             ZStack {
                 Circle()
@@ -963,7 +1129,7 @@ struct NowPlayingBar: View {
             }
             .frame(width: 48, height: 48)
 
-            transportButton("forward.end.fill", size: 18, label: "下一首") { store.playNext() }
+            transportButton("forward.end.fill", size: 18, label: "下一首", width: 36) { store.playNext() }
         }
         .padding(8)
         .padding(.trailing, 4)
@@ -973,12 +1139,13 @@ struct NowPlayingBar: View {
     }
 
     private func transportButton(_ systemName: String, size: CGFloat, label: String,
+                                 width: CGFloat = 40,
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: size, weight: .medium))
                 .foregroundColor(.white)
-                .frame(width: 40, height: 44)
+                .frame(width: width, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

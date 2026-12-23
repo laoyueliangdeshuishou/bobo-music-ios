@@ -703,6 +703,9 @@ struct AlbumCarouselView: View {
     /// 歌词状态:双击中心封面切换。歌词只占中心封面方块那一块,
     /// 两侧封面与倒影保留变暗,中心标题保留,不是单开一页。
     @Binding var showLyrics: Bool
+    /// 搜索态:albums 为搜索结果。搜索态不写上次中心位置持久化,
+    /// 避免污染歌单位置;点播队列为搜索结果顺序。
+    var isSearchMode: Bool = false
     var onUserInteraction: () -> Void = {}
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
@@ -731,6 +734,7 @@ struct AlbumCarouselView: View {
          locateTick: Int = 0,
          isImmersive: Bool = false,
          showLyrics: Binding<Bool>,
+         isSearchMode: Bool = false,
          onUserInteraction: @escaping () -> Void = {},
          onLyricsToggle: @escaping () -> Void = {}) {
         self.albums = albums
@@ -738,6 +742,7 @@ struct AlbumCarouselView: View {
         self.locateTick = locateTick
         self.isImmersive = isImmersive
         self._showLyrics = showLyrics
+        self.isSearchMode = isSearchMode
         self.onUserInteraction = onUserInteraction
         self.onLyricsToggle = onLyricsToggle
         // 首次渲染就定位到上次退出的中心封面,不先闪首页再跳;
@@ -863,6 +868,18 @@ struct AlbumCarouselView: View {
                 animateTo(idx)
             }
             .onChange(of: locateTick) { _ in locateCurrent() }
+            .onChange(of: albums) { _ in
+                // 搜索结果到达/更换:中心重置到首条结果。
+                guard isSearchMode, !albums.isEmpty else { return }
+                snapTask?.cancel()
+                pos = 0
+                center = 0
+                prefetch(around: 0)
+            }
+            .onChange(of: isSearchMode) { searching in
+                // 退出搜索回歌单:恢复到当前歌曲或上次中心位置。
+                if !searching { syncPos() }
+            }
         }
     }
 
@@ -1127,13 +1144,14 @@ struct AlbumCarouselView: View {
         onUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
-        guard let song = store.songs.first(where: { $0.id == albums[i].id }) else { return }
+        guard let song = store.song(forAlbumID: albums[i].id) else { return }
+        let queue = isSearchMode ? store.searchSongs : store.songs
         if af >= 0.5 {
             // 侧边封面单击立即播放,不参与双击消歧。
             pendingCenterTap?.cancel()
             lastCenterTap = .distantPast
             animateTo(i)
-            store.play(song)
+            store.play(song, queue: queue)
             return
         }
         // 中心封面:双击切换歌词,单击播放/暂停。
@@ -1144,7 +1162,7 @@ struct AlbumCarouselView: View {
             pendingCenterTap = nil
             lastCenterTap = .distantPast
             // 中心不是当前播放歌曲时先播它,歌词才对得上。
-            if store.currentSong?.id != song.id { store.play(song) }
+            if store.currentSong?.id != song.id { store.play(song, queue: queue) }
             onLyricsToggle()
             withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
             return
@@ -1157,7 +1175,7 @@ struct AlbumCarouselView: View {
             if store.currentSong?.id == song.id {
                 AudioPlayer.shared.toggle()
             } else {
-                store.play(song)
+                store.play(song, queue: queue)
             }
         }
     }
@@ -1213,7 +1231,7 @@ struct AlbumCarouselView: View {
                 }
                 // 吸附停稳后结束浏览态,播放中标题再淡出,暂停则保持显示。
                 // 滑动停稳即持久化中心位置,退出重进恢复到这里。
-                if albums.indices.contains(snapped) {
+                if albums.indices.contains(snapped), !isSearchMode {
                     store.persistCenterSongID(albums[snapped].id)
                 }
                 browseEndTask?.cancel()
@@ -1244,7 +1262,7 @@ struct AlbumCarouselView: View {
 
     private func animateTo(_ idx: Int) {
         guard albums.indices.contains(idx) else { return }
-        store.persistCenterSongID(albums[idx].id)
+        if !isSearchMode { store.persistCenterSongID(albums[idx].id) }
         snapTask?.cancel()
         withAnimation(.interactiveSpring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12)) {
             pos    = CGFloat(idx)

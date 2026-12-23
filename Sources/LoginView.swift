@@ -171,6 +171,42 @@ struct LoginView: View {
                 }
             }
             .padding(.vertical, 10)
+            Divider().overlay(Color.white.opacity(0.13))
+            VStack(alignment: .leading, spacing: 8) {
+                Text("搜索范围")
+                    .font(.system(size: 15, weight: .medium))
+                HStack(spacing: 3) {
+                    ForEach(SearchScope.allCases, id: \.self) { scope in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                store.searchScope = scope
+                            }
+                        } label: {
+                            Text(scope.title)
+                                .font(.system(size: 12, weight: store.searchScope == scope ? .semibold : .regular))
+                                .foregroundColor(store.searchScope == scope ? .black : .white.opacity(0.75))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background {
+                                    if store.searchScope == scope {
+                                        Capsule().fill(
+                                            LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
+                                                           startPoint: .top, endPoint: .bottom))
+                                    }
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background {
+                    Capsule().fill(Color.white.opacity(0.10))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                }
+            }
+            .padding(.vertical, 10)
         }
         .toggleStyle(LiquidGlassToggleStyle())
         .foregroundColor(.white)
