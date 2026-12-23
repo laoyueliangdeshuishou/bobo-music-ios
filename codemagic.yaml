@@ -7,7 +7,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
-      xcode: latest
+      xcode: 26.3  # 与 GitHub 主线一致（macos-15 镜像最新 Xcode）；不要用 latest，会跳到下一个大版本
       vars:
         APP_NAME: BOBO_MUSIC
     scripts:
@@ -55,6 +55,7 @@ workflows:
         script: |
           #!/bin/bash
           set -o pipefail
+          xcodebuild -version
           xcodebuild \
             -project BOBO_MUSIC.xcodeproj \
             -scheme BOBO_MUSIC \
@@ -64,7 +65,11 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            2>&1 | tee build.log
+            2>&1 | tee build.log || {
+              echo "===== 构建错误摘要 ====="
+              grep -E "error:|ld: |Undefined symbol|clang: error|BUILD FAILED|The following build commands failed" build.log | tail -50
+              exit 65
+            }
       - name: Package IPA
         script: |
           #!/bin/bash
