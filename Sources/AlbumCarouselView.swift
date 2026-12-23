@@ -627,6 +627,7 @@ struct AlbumCarouselView: View {
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var player = AudioPlayer.shared
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var pos:          CGFloat = 0
@@ -686,13 +687,13 @@ struct AlbumCarouselView: View {
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
 
-                    // 中心专辑标题:竖屏在倒影下方,横屏叠在中心封面底部
-                    // (倒影下方是播放栏没地方);滑动中淡出、停稳淡入,
-                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;歌词状态下横屏叠字
-                    // 会遮挡歌词,一并隐藏(竖屏标题在倒影下方保留)。不拦截手势。
+                    // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
+                    // 倒影下方不再显示;滑动中淡出、停稳淡入,
+                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;暂停且封面状态才显示,
+                    // 播放/歌词状态隐藏,不遮挡歌词。不拦截手势。
                     // 歌词只占中心封面方块:与中心卡片同位置同尺寸
                     // (含沉浸缩放),背景透明纯黑,上下渐隐。
-                    // 两侧封面/倒影/中心标题都保留(变暗见 cardView)。
+                    // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
                     if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
@@ -715,35 +716,35 @@ struct AlbumCarouselView: View {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
                         let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
-                        let isLandscape = verticalSizeClass == .compact
                         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
                         let cardScale = isImmersive ? immersiveFitScale : 1
                         // 封面下沿在卡片坐标系中的位置(卡片中心为原点)
                         let coverBottomY = cardCenterY + (cardSize - totalH / 2) * cardScale
                         VStack(spacing: 2) {
                             Text(albums[center].name)
-                                .font(.system(size: isLandscape ? 14 : 17, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                             Text(albums[center].artist)
-                                .font(.system(size: isLandscape ? 11 : 13))
+                                .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.62))
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, isLandscape ? 10 : 0)
-                        .padding(.vertical, isLandscape ? 14 : 0)
-                        .frame(width: isLandscape ? cardSize * cardScale : min(320, geo.size.width - 80))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 14)
+                        .frame(width: cardSize * cardScale)
                         .background {
-                            if isLandscape {
-                                LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                                               startPoint: .top, endPoint: .bottom)
-                            }
+                            LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                           startPoint: .top, endPoint: .bottom)
                         }
-                        .opacity(Double(settled) * (isImmersive ? 0 : 1) * (showLyrics && isLandscape ? 0 : 1))
+                        // 暂停且封面状态才显示;播放淡出、歌词状态隐藏
+                        // (竖横屏同规则),沉浸隐藏一并淡出。
+                        .opacity(Double(settled) * (isImmersive ? 0 : 1)
+                                 * (showLyrics ? 0 : 1) * (player.isPlaying ? 0 : 1))
                         .animation(.easeInOut(duration: 0.42), value: isImmersive)
                         .animation(.easeInOut(duration: 0.35), value: showLyrics)
-                        .position(x: geo.size.width / 2,
-                                  y: isLandscape ? coverBottomY - 24 : cardCenterY + totalH / 2 + 30)
+                        .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+                        .position(x: geo.size.width / 2, y: coverBottomY - 24)
                         // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
                         // 否则横屏叠字会被中心封面盖住。
                         .zIndex(200)
