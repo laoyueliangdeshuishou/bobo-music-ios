@@ -682,26 +682,41 @@ struct AlbumCarouselView: View {
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
 
-                    // 中心专辑标题:倒影下方,滑动中淡出、停稳淡入。
-                    // 只在竖屏显示(横屏倒影下方是播放栏),不拦截任何手势。
-                    if verticalSizeClass != .compact, albums.indices.contains(center) {
+                    // 中心专辑标题:竖屏在倒影下方,横屏叠在中心封面底部
+                    // (倒影下方是播放栏没地方);滑动中淡出、停稳淡入,
+                    // 算进 UI 隐藏:沉浸隐藏时一起淡出。不拦截任何手势。
+                    if albums.indices.contains(center) {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
                         let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
-                        VStack(spacing: 3) {
+                        let isLandscape = verticalSizeClass == .compact
+                        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+                        let cardScale = isImmersive ? immersiveFitScale : 1
+                        // 封面下沿在卡片坐标系中的位置(卡片中心为原点)
+                        let coverBottomY = cardCenterY + (cardSize - totalH / 2) * cardScale
+                        VStack(spacing: 2) {
                             Text(albums[center].name)
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.system(size: isLandscape ? 14 : 17, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                             Text(albums[center].artist)
-                                .font(.system(size: 13))
-                                .foregroundColor(.white.opacity(0.55))
+                                .font(.system(size: isLandscape ? 11 : 13))
+                                .foregroundColor(.white.opacity(0.62))
                                 .lineLimit(1)
                         }
-                        .frame(width: min(320, geo.size.width - 80))
-                        .opacity(Double(settled))
+                        .padding(.horizontal, isLandscape ? 10 : 0)
+                        .padding(.vertical, isLandscape ? 14 : 0)
+                        .frame(width: isLandscape ? cardSize * cardScale : min(320, geo.size.width - 80))
+                        .background {
+                            if isLandscape {
+                                LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                               startPoint: .top, endPoint: .bottom)
+                            }
+                        }
+                        .opacity(Double(settled) * (isImmersive ? 0 : 1))
+                        .animation(.easeInOut(duration: 0.42), value: isImmersive)
                         .position(x: geo.size.width / 2,
-                                  y: cardCenterY + totalH / 2 + 30)
+                                  y: isLandscape ? coverBottomY - 24 : cardCenterY + totalH / 2 + 30)
                         .allowsHitTesting(false)
                     }
                 }
