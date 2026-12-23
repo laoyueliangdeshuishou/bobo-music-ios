@@ -51,6 +51,11 @@ workflows:
           JSON
       - name: Generate Xcode project
         script: xcodegen generate
+      - name: Install Metal toolchain
+        script: |
+          # Xcode 26 起 Metal 工具链是单独组件，Codemagic 镜像未预装；
+          # BorderBeamKit 含 .metal 着色器，缺它编译直接失败。
+          xcodebuild -downloadComponent MetalToolchain
       - name: Build unsigned
         script: |
           #!/bin/bash
