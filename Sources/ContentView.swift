@@ -54,7 +54,8 @@ struct ContentView: View {
                 if let song = store.currentSong {
                     NowPlayingBar(song: song, isImmersiveHidden: isImmersiveHidden, onLocate: { locateTick += 1 })
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
+                        // 横屏整体下移:播放栏贴近底边一点,给封面顶部让位。
+                        .padding(.bottom, verticalSizeClass == .compact ? 6 : 14)
                         .opacity(isImmersiveHidden ? 0 : 1)
                         .allowsHitTesting(!isImmersiveHidden)
                         .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)

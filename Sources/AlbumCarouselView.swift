@@ -674,6 +674,14 @@ struct AlbumCarouselView: View {
     /// 又不至于翻很多张时滑太多次（原 68 放大 1.4 倍偏飘）。
     private let ptPerUnit:    CGFloat = 84
 
+    /// 轮播纵向偏移:横屏未隐藏 UI 时整体下移一点,封面顶部不被遮挡;
+    /// 隐藏 UI(沉浸)时回到居中附近,靠现有 isImmersive 动画平滑过渡不跳变。
+    private func carouselYOffset(totalH: CGFloat) -> CGFloat {
+        if isImmersive { return 8 }
+        if verticalSizeClass == .compact { return -totalH * 0.08 + 18 }
+        return -totalH * 0.08
+    }
+
     private var pivotY: CGFloat {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
     }
@@ -718,7 +726,7 @@ struct AlbumCarouselView: View {
                     // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
                     if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
-                        let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
+                        let cardCenterY = geo.size.height / 2 + carouselYOffset(totalH: totalH)
                         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
                         let cardScale = (isImmersive ? immersiveFitScale : 1) * 1.08
                         // 封面方块中心相对卡片帧中心的偏移(倒影占下半)
@@ -831,7 +839,7 @@ struct AlbumCarouselView: View {
         let density: Double = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
         let mag: Double = (66 * af + 96 * (1 - exp(-1.6 * af))) * density
         let xPos: CGFloat = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
-        let yPos: CGFloat = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
+        let yPos: CGFloat = geo.size.height / 2 + carouselYOffset(totalH: totalH)
         let scale: CGFloat = af <= 1
             ? CGFloat(1.08 - 0.14 * af)
             : CGFloat(max(0.78, 0.94 - 0.03 * (af - 1)))
