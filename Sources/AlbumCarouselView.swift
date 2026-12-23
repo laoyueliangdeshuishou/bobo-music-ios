@@ -525,11 +525,20 @@ private struct CardCover<Content: View>: View {
                         thumbnail = cachedThumbnail
                     }
                 }
-                if thumbnail == nil, let quick = await cache.loadThumbnail(key) {
-                    guard !Task.isCancelled, loadedKey == key else { return }
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        thumbnail = quick
+                // 下载失败自动重试（退避）：重装后缓存全空、弱网超时
+                // 不能让占位图永久挂着。任务取消（滑走）即停。
+                var attempt = 0
+                while thumbnail == nil, !Task.isCancelled, loadedKey == key {
+                    if let quick = await cache.loadThumbnail(key) {
+                        guard !Task.isCancelled, loadedKey == key else { return }
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            thumbnail = quick
+                        }
+                        break
                     }
+                    attempt += 1
+                    if attempt > 8 { break }
+                    try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
                 }
                 // 侧卡到此为止，只用缩略图；已加载的展示图保留不降级。
                 guard isCenter, image == nil, !Task.isCancelled else { return }
@@ -578,11 +587,18 @@ struct Cover: View {
                     thumbnail = cachedThumbnail
                 }
             }
-            if let quick = await cache.loadThumbnail(key) {
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.16)) {
-                    thumbnail = quick
+            var attempt = 0
+            while thumbnail == nil, !Task.isCancelled {
+                if let quick = await cache.loadThumbnail(key) {
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        thumbnail = quick
+                    }
+                    break
                 }
+                attempt += 1
+                if attempt > 8 { break }
+                try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
             }
         }
     }
@@ -606,6 +622,9 @@ struct AlbumCarouselView: View {
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var lastTickDate: Date    = .distantPast
+    @State private var ambientColor: Color = .clear
+    @State private var ambientCache: [String: Color] = [:]
+    @State private var ambientTask: Task<Void, Never>?
     @State private var snapTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
 
@@ -629,6 +648,16 @@ struct AlbumCarouselView: View {
         } else {
             GeometryReader { geo in
                 ZStack {
+                    // 中心封面氛围光:主色光晕垫在卡片后面,换中心平滑过渡。
+                    Circle()
+                        .fill(ambientColor.opacity(0.38))
+                        .frame(width: 520, height: 520)
+                        .blur(radius: 90)
+                        .position(x: geo.size.width / 2,
+                                  y: geo.size.height / 2 - 60)
+                        .allowsHitTesting(false)
+                        .animation(.easeInOut(duration: 0.6), value: ambientColor)
+
                     ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
                     }
@@ -652,6 +681,47 @@ struct AlbumCarouselView: View {
                     }
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
+
+                    // 中心专辑标题:竖屏在倒影下方,横屏叠在中心封面底部
+                    // (倒影下方是播放栏没地方);滑动中淡出、停稳淡入,
+                    // 算进 UI 隐藏:沉浸隐藏时一起淡出。不拦截任何手势。
+                    if albums.indices.contains(center) {
+                        let totalH = cardSize + reflectGap + reflectH
+                        let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
+                        let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
+                        let isLandscape = verticalSizeClass == .compact
+                        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+                        let cardScale = isImmersive ? immersiveFitScale : 1
+                        // 封面下沿在卡片坐标系中的位置(卡片中心为原点)
+                        let coverBottomY = cardCenterY + (cardSize - totalH / 2) * cardScale
+                        VStack(spacing: 2) {
+                            Text(albums[center].name)
+                                .font(.system(size: isLandscape ? 14 : 17, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text(albums[center].artist)
+                                .font(.system(size: isLandscape ? 11 : 13))
+                                .foregroundColor(.white.opacity(0.62))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, isLandscape ? 10 : 0)
+                        .padding(.vertical, isLandscape ? 14 : 0)
+                        .frame(width: isLandscape ? cardSize * cardScale : min(320, geo.size.width - 80))
+                        .background {
+                            if isLandscape {
+                                LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                               startPoint: .top, endPoint: .bottom)
+                            }
+                        }
+                        .opacity(Double(settled) * (isImmersive ? 0 : 1))
+                        .animation(.easeInOut(duration: 0.42), value: isImmersive)
+                        .position(x: geo.size.width / 2,
+                                  y: isLandscape ? coverBottomY - 24 : cardCenterY + totalH / 2 + 30)
+                        // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
+                        // 否则横屏叠字会被中心封面盖住。
+                        .zIndex(200)
+                        .allowsHitTesting(false)
+                    }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
@@ -663,8 +733,14 @@ struct AlbumCarouselView: View {
             .onAppear {
                 syncPos()
                 SwipeFeedback.prepare()
+                CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
+                updateAmbient()
             }
-            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel() }
+            .onChange(of: center) { newCenter in
+                CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
+                updateAmbient()
+            }
+            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel(); ambientTask?.cancel() }
             .onChange(of: store.currentSong?.id) { newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
@@ -887,6 +963,49 @@ struct AlbumCarouselView: View {
             return maxPos + CGFloat(0.5 * (1 - exp(-Double(raw - maxPos) / 0.5)))
         }
         return raw
+    }
+
+    /// 取中心封面平均色作氛围光:结果按封面缓存,快甩时只算停稳的那张。
+    private func updateAmbient() {
+        guard albums.indices.contains(center) else { return }
+        let key = albums[center].coverUrl
+        if let cached = ambientCache[key] {
+            ambientColor = cached
+            return
+        }
+        ambientTask?.cancel()
+        ambientTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled,
+                  let image = await CoverCache.shared.loadThumbnail(key),
+                  !Task.isCancelled else { return }
+            let color = Self.averageColor(of: image)
+            ambientCache[key] = color
+            if albums.indices.contains(center), albums[center].coverUrl == key {
+                ambientColor = color
+            }
+        }
+    }
+
+    /// 1x1 缩放取平均色,适度提饱和并夹亮度,黑白封面保持灰调不刺眼。
+    private static func averageColor(of image: UIImage) -> Color {
+        guard let cg = image.cgImage else { return .clear }
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let ctx = CGContext(data: &pixel, width: 1, height: 1,
+                                  bitsPerComponent: 8, bytesPerRow: 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return .clear }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let ui = UIColor(red: CGFloat(pixel[0]) / 255,
+                         green: CGFloat(pixel[1]) / 255,
+                         blue: CGFloat(pixel[2]) / 255,
+                         alpha: 1)
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        return Color(hue: Double(h),
+                     saturation: Double(min(1, s * 1.4 + 0.12)),
+                     brightness: Double(min(0.78, max(0.38, b))))
     }
 
     private func animateTo(_ idx: Int) {
