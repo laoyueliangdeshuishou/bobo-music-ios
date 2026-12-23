@@ -612,6 +612,9 @@ struct AlbumCarouselView: View {
     /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
     var isImmersive: Bool = false
+    /// 歌词显示在封面区时为 true:只藏卡片/边缘渐变/中心标题,
+    /// 氛围光保留透出,歌词与封面共用同一块区域。
+    var hideCards: Bool = false
     var onUserInteraction: () -> Void = {}
     @EnvironmentObject private var store: AppStore
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -660,6 +663,7 @@ struct AlbumCarouselView: View {
 
                     ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
+                            .opacity(hideCards ? 0 : 1)
                     }
 
                     HStack(spacing: 0) {
@@ -680,12 +684,13 @@ struct AlbumCarouselView: View {
                         .frame(width: min(58, geo.size.width * 0.16))
                     }
                     .frame(height: geo.size.height)
+                    .opacity(hideCards ? 0 : 1)
                     .allowsHitTesting(false)
 
                     // 中心专辑标题:竖屏在倒影下方,横屏叠在中心封面底部
                     // (倒影下方是播放栏没地方);滑动中淡出、停稳淡入,
                     // 算进 UI 隐藏:沉浸隐藏时一起淡出。不拦截任何手势。
-                    if albums.indices.contains(center) {
+                    if !hideCards, albums.indices.contains(center) {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
                         let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
@@ -726,6 +731,7 @@ struct AlbumCarouselView: View {
                 .frame(width: geo.size.width, height: geo.size.height)
                 // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
                 .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55), value: isImmersive)
+                .animation(.easeInOut(duration: 0.35), value: hideCards)
                 .contentShape(Rectangle())
                 .gesture(dragGesture)
             }

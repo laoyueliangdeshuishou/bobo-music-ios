@@ -145,10 +145,12 @@ final class LyricsService {
     }
 }
 
-// MARK: - 歌词页
+// MARK: - 封面区歌词
 
-/// 盖住轮播区的歌词层：下滑封面打开，上滑顶部把手 / 点空白 / 点关闭按钮关闭。
-/// 播放栏仍在上层，不被遮挡。
+/// 歌词直接显示在封面轮播区域内（与轮播同一块 bounds），背景透明、
+/// 氛围光透出，没有页眉/把手/关闭按钮，不是单开一页。
+/// 下滑封面切进来，上滑切回封面：列表已滚到顶部时上滑关闭，
+/// 或明显快速上滑（甩动）关闭；正常翻歌词不会误关。
 struct LyricsView: View {
     let song: NeteaseSong
     var onClose: () -> Void
@@ -156,61 +158,26 @@ struct LyricsView: View {
     @ObservedObject private var player = AudioPlayer.shared
     @State private var state: LyricsState = .loading
     @State private var lastManualScroll = Date.distantPast
+    @State private var listAtTop = true
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.88)
-                .ignoresSafeArea()
-                .onTapGesture { onClose() }
-
-            VStack(spacing: 0) {
-                header
-                content
-            }
-        }
-        .task(id: song.id) {
-            state = .loading
-            state = await LyricsService.shared.lyrics(for: song)
-        }
-    }
-
-    private var header: some View {
-        VStack(spacing: 8) {
-            Capsule()
-                .fill(Color.white.opacity(0.35))
-                .frame(width: 40, height: 5)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(song.name)
-                        .font(.headline)
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text(song.artist)
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.55))
-                        .lineLimit(1)
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 与列表滚动并行判定上滑切回封面，不拦截滚动与点行。
+            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
+                let dy = v.translation.height
+                let dx = abs(v.translation.width)
+                guard dy < -70, -dy > dx * 1.6 else { return }
+                let fling = v.predictedEndTranslation.height < -320 && dy < -110
+                if listAtTop || fling || state == .none || state == .loading {
+                    onClose()
                 }
-                Spacer()
-                Button { onClose() } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(.white.opacity(0.55))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭歌词")
+            })
+            .task(id: song.id) {
+                state = .loading
+                listAtTop = true
+                state = await LyricsService.shared.lyrics(for: song)
             }
-        }
-        .padding(.horizontal, 24)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
-        .contentShape(Rectangle())
-        // 顶部区域上滑关闭（歌词列表本身的滚动不受影响）。
-        .gesture(DragGesture(minimumDistance: 20).onEnded { v in
-            if v.translation.height < -40,
-               abs(v.translation.height) > abs(v.translation.width) {
-                onClose()
-            }
-        })
     }
 
     @ViewBuilder
@@ -235,22 +202,39 @@ struct LyricsView: View {
                     .foregroundColor(.white.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture { onClose() }
         case .plain(let text):
             ScrollView {
-                Text(text)
-                    .font(.body)
-                    .foregroundColor(.white.opacity(0.85))
-                    .lineSpacing(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 24)
-                    .padding(.bottom, 110)
+                VStack(spacing: 0) {
+                    topSentinel
+                    Text(text)
+                        .font(.body)
+                        .foregroundColor(.white.opacity(0.85))
+                        .lineSpacing(8)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 36)
+                        .padding(.vertical, 24)
+                }
             }
+            .coordinateSpace(name: "lyricsScroll")
+            .scrollIndicators(.hidden)
         case .synced(let lines):
             syncedList(lines)
         }
+    }
+
+    /// 列表顶部哨兵：判断是否已滚到顶部（上滑关闭判定用）。
+    private var topSentinel: some View {
+        Color.clear.frame(height: 1)
+            .background(GeometryReader { geo in
+                Color.clear
+                    .onChange(of: geo.frame(in: .named("lyricsScroll")).minY) { y in
+                        listAtTop = y >= -4
+                    }
+                    .onAppear {
+                        listAtTop = geo.frame(in: .named("lyricsScroll")).minY >= -4
+                    }
+            })
     }
 
     private func currentIndex(in lines: [LyricLine]) -> Int {
@@ -266,7 +250,8 @@ struct LyricsView: View {
         let current = currentIndex(in: lines)
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .center, spacing: 18) {
+                    topSentinel
                     ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
                         Text(line.text)
                             .font(.system(size: i == current ? 22 : 17,
@@ -274,16 +259,18 @@ struct LyricsView: View {
                             .foregroundColor(i == current
                                 ? .white : .white.opacity(0.45))
                             .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
                             .onTapGesture { player.seek(to: line.time) }
                             .id(i)
                     }
                 }
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 36)
                 .padding(.vertical, 24)
-                .padding(.bottom, 110)
             }
+            .coordinateSpace(name: "lyricsScroll")
+            .scrollIndicators(.hidden)
             // 手动滚动后 4 秒内不自动跟随，避免跟用户抢滚动。
             .simultaneousGesture(DragGesture(minimumDistance: 10).onChanged { _ in
                 lastManualScroll = Date()

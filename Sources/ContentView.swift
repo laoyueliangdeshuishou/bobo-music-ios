@@ -39,17 +39,22 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, onUserInteraction: { scheduleImmersiveHide() })
+                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, hideCards: showLyrics, onUserInteraction: { scheduleImmersiveHide() })
                     .id(store.uid)
                     .ignoresSafeArea()
+                    .allowsHitTesting(!showLyrics)
             }
 
-            // 歌词层盖住轮播区，播放栏仍在它上面。
+            // 歌词就显示在封面轮播区域内:与轮播同一块 bounds、背景透明
+            // (氛围光透出),顶部与播放栏完全不变,不是单开一页。
+            // 上下内边距避开头像与播放栏,文字只在封面区内滚动。
             if showLyrics, let song = store.currentSong {
                 LyricsView(song: song) {
                     withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false }
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .padding(.top, verticalSizeClass == .compact ? 8 : 64)
+                .padding(.bottom, verticalSizeClass == .compact ? 84 : 108)
+                .transition(.opacity.combined(with: .offset(y: 24)))
                 .zIndex(5)
             }
 
