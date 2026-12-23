@@ -277,7 +277,7 @@ final class CoverCache {
             values[previewKey] = max(values[previewKey, default: 0], priority)
         }
         assign(center, 1000)
-        for distance in 1...5 {
+        for distance in 1...7 {
             assign(center - distance, 700 - distance * 40)
             assign(center + distance, 700 - distance * 40)
         }
@@ -667,9 +667,9 @@ struct AlbumCarouselView: View {
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
     private let reflectGap:   CGFloat = 2
-    private let spacing:      CGFloat = 96
-    private let anglePerUnit: Double  = 43
-    private let maxAngle:     Double  = 68
+    /// 密集 Cover Flow:侧卡转角加大到 62°,横向位置非线性压缩
+    /// (见 xOffset),中心卡放大、侧卡间距收紧,左右各可见 5-6 张。
+    private let maxAngle:     Double  = 62
     /// 手指移动多少 pt 走一张封面。卡间距 96，取 84 接近 1:1 跟手，
     /// 又不至于翻很多张时滑太多次（原 68 放大 1.4 倍偏飘）。
     private let ptPerUnit:    CGFloat = 84
@@ -694,7 +694,7 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(58, geo.size.width * 0.16))
+                        .frame(width: min(36, geo.size.width * 0.10))
 
                         Spacer(minLength: 0)
 
@@ -703,7 +703,7 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(58, geo.size.width * 0.16))
+                        .frame(width: min(36, geo.size.width * 0.10))
                     }
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
@@ -720,7 +720,7 @@ struct AlbumCarouselView: View {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
                         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
-                        let cardScale = isImmersive ? immersiveFitScale : 1
+                        let cardScale = (isImmersive ? immersiveFitScale : 1) * 1.08
                         // 封面方块中心相对卡片帧中心的偏移(倒影占下半)
                         let coverCenterY = cardCenterY - (reflectGap + reflectH) / 2 * cardScale
                         LyricsView(song: song) {
@@ -774,10 +774,11 @@ struct AlbumCarouselView: View {
         }
     }
 
-    /// 维持 ±5 张渲染范围，按距中心由近到远创建视图。
+    /// 密集版左右各可见 5-6 张,渲染范围扩大到 ±7,
+    /// 按距中心由近到远创建视图;侧卡只用缩略图,阴影随距离淡出省性能。
     private var visibleIndices: [Int] {
-        let lo = max(0, center - 5)
-        let hi = min(albums.count - 1, center + 5)
+        let lo = max(0, center - 7)
+        let hi = min(albums.count - 1, center + 7)
         guard lo <= hi else { return [] }
         return Array(lo...hi).sorted {
             let leftDistance = abs($0 - center)
@@ -793,7 +794,7 @@ struct AlbumCarouselView: View {
     private func cardView(i: Int, geo: GeometryProxy) -> some View {
         let frac     = CGFloat(i) - pos
         let af       = abs(Double(frac))
-        let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
+        let angle    = Angle(degrees: min(af, 1) * maxAngle * (frac > 0 ? -1 : 1))
         let totalH   = cardSize + reflectGap + reflectH
         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
         // 距中心连续因子(af 1→0 时 0→1,平滑阶跃):阴影/描边/沉浸缩放
@@ -803,16 +804,20 @@ struct AlbumCarouselView: View {
         let immersiveScale = isImmersive
             ? immersiveFitScale * CGFloat(0.94 + 0.06 * near)
             : 1.0
-        let xSpacing = isImmersive ? spacing * 0.92 : spacing
-        let xPos     = geo.size.width / 2 + frac * xSpacing
+        // 非线性横向压缩:第一张侧卡离中心约 143pt,之后每张只再外移
+        // 约 66pt 并逐渐收紧,形成唱片架式的密集纵深;横屏再密一点。
+        let isLandscapeLayout = verticalSizeClass == .compact
+        let density = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
+        let mag = (66 * af + 96 * (1 - exp(-1.6 * af))) * Double(density)
+        let xPos     = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
         // 沉浸时以“封面 + 倒影”的完整高度作为定位基准，整体垂直居中。
         // 仅将沉浸模式的封面与倒影整体轻微下移，其他尺寸与透视参数保持不变。
         let yPos     = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
-        let scale    = CGFloat(max(0.68, 1.0 - af * 0.13))
+        let scale    = CGFloat(af <= 1 ? 1.08 - 0.14 * af : max(0.78, 0.94 - 0.03 * (af - 1)))
         let depth    = CGFloat(min(1.0, af))
-        let vertical = depth * 9
-        let dim      = CGFloat(min(0.68, af * 0.24))
-        let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
+        let vertical = depth * 6
+        let dim      = CGFloat(min(0.62, af * 0.18))
+        let saturation = CGFloat(max(0.55, 1.0 - af * 0.09))
         let pop      = bounce ? CGFloat(1.0 + 0.07 * near) : CGFloat(1.0)
         let isCenterCard = af < 0.5
         let isPortraitLayout = verticalSizeClass != .compact
@@ -859,11 +864,11 @@ struct AlbumCarouselView: View {
                         )
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity(0.34 + 0.34 * near),
+                .shadow(color: .black.opacity((0.34 + 0.34 * near) * max(0, 1 - af / 3)),
                         radius: CGFloat(15 + 13 * near),
                         x: 0,
                         y: CGFloat(8 + 8 * near))
-                .shadow(color: .white.opacity(0.025 + 0.05 * near),
+                .shadow(color: .white.opacity((0.025 + 0.05 * near) * max(0, 1 - af / 3)),
                         radius: CGFloat(5 + 5 * near),
                         x: 0,
                         y: -2)
