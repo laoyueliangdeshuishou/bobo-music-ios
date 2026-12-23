@@ -12,6 +12,9 @@ struct ContentView: View {
     @State private var locateTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
+    /// 层级展开看门狗:与 transitionTask 独立,展开任务被任何路径取消时
+    /// 负责把 stage 强制推到 .reflection,不得长期只显中心封面。
+    @State private var transitionWatchdogTask: Task<Void, Never>?
     @State private var immersiveTask: Task<Void, Never>?
     @State private var isImmersiveHidden = false
     @State private var immersiveUIHeldUntilDoubleTap = false
@@ -168,7 +171,18 @@ struct ContentView: View {
             LoginView().environmentObject(store)
         }
         .onAppear(perform: bootstrap)
-        .onDisappear { immersiveTask?.cancel() }
+        .onDisappear {
+            immersiveTask?.cancel()
+            transitionWatchdogTask?.cancel()
+            transitionWatchdogTask = nil
+        }
+        .onChange(of: transitionStage) { stage in
+            // 只要进入未完全展开的阶段就武装看门狗:正常展开约 0.4 秒
+            // 到 .reflection,超时未到说明展开任务被取消/事件丢失,强制展开。
+            if stage == .center || stage == .near || stage == .far {
+                armTransitionWatchdog()
+            }
+        }
         .onChange(of: verticalSizeClass) { sizeClass in
             if sizeClass == .compact {
                 revealLandscapeLayers()
@@ -218,6 +232,7 @@ struct ContentView: View {
             if phase == .active {
                 store.refreshRemoteConfig()
                 if store.autoLandscapePlayback { requestLockedLandscape() }
+                armTransitionWatchdog()
                 if store.isLoggedIn {
                     loadLiked()
                     store.retryPendingPlayHistory()
@@ -311,10 +326,18 @@ struct ContentView: View {
         // 旋转完成 onChange 启动 reveal 展开任务;紧接着 scenePhase
         // 变 active 又调用本函数,若取消展开任务且 stage 还停在
         // .center,侧边封面就永远不显示(重启只看到主封面)。
-        if isLandscapeInterfaceActive {
+        // verticalSizeClass 已是 compact 说明布局已横屏,即使
+        // interfaceOrientation 还滞后报竖屏,也不能走下面取消展开
+        // 任务的路径:旋转完成后 sizeClass 不再变化、scenePhase 也
+        // 不再变化,stage 会永久卡在 .center 只显主封面(真机复现)。
+        if isLandscapeInterfaceActive || verticalSizeClass == .compact {
             PlaybackOrientation.apply(locked: true)
-            // .idle = 全部可见,不用展开;.center = 展开被打断,重新展开。
-            if transitionStage == .center { revealLandscapeLayers() }
+            // .idle/.reflection = 全部可见;中间阶段 = 展开被打断,重新展开。
+            if transitionStage == .center || transitionStage == .near
+                || transitionStage == .far {
+                revealLandscapeLayers()
+            }
+            armTransitionWatchdog()
             return
         }
         transitionTask?.cancel()
@@ -322,6 +345,41 @@ struct ContentView: View {
             transitionStage = .center
         }
         PlaybackOrientation.apply(locked: true)
+        armTransitionWatchdog()
+    }
+
+    /// 层级展开兜底:stage 停在 .center/.near/.far 超过约 2 秒就强制
+    /// 展开到 .reflection(侧卡+倒影全显)。合法停留只有旋转过渡的
+    /// 约 0.4 秒;歌词/沉浸不依赖 stage,不受影响。看门狗独立于
+    /// transitionTask,展开任务被方向请求/scenePhase 等路径取消时
+    /// 它不会被连带取消;重复武装不重置计时,避免事件连发推迟兜底。
+    private func armTransitionWatchdog() {
+        guard transitionWatchdogTask == nil else { return }
+        transitionWatchdogTask = Task { @MainActor in
+            defer { transitionWatchdogTask = nil }
+            for attempt in 0..<6 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled else { return }
+                guard transitionStage == .center || transitionStage == .near
+                        || transitionStage == .far else { return }
+                if attempt >= 2 {
+                    // 约 2.1 秒仍未展开:不再等任何事件,直接全显。
+                    withAnimation(.easeInOut(duration: 0.46)) {
+                        transitionStage = .reflection
+                    }
+                    return
+                }
+                if isLandscapeInterfaceActive || verticalSizeClass == .compact {
+                    revealLandscapeLayers()
+                }
+            }
+            if transitionStage == .center || transitionStage == .near
+                || transitionStage == .far {
+                withAnimation(.easeInOut(duration: 0.46)) {
+                    transitionStage = .reflection
+                }
+            }
+        }
     }
 
     /// 关闭锁定横屏后释放方向锁定,让 iOS 根据设备姿态自行决定方向。
