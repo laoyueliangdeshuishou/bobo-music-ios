@@ -674,7 +674,7 @@ struct AlbumCarouselView: View {
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
-    private let reflectGap:   CGFloat = 6
+    private let reflectGap:   CGFloat = 2
     private let spacing:      CGFloat = 96
     private let anglePerUnit: Double  = 43
     private let maxAngle:     Double  = 68
@@ -742,46 +742,6 @@ struct AlbumCarouselView: View {
                         .zIndex(150)
                     }
 
-                    if albums.indices.contains(captionCenter) {
-                        let totalH = cardSize + reflectGap + reflectH
-                        let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
-                        let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
-                        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
-                        let cardScale = isImmersive ? immersiveFitScale : 1
-                        // 封面下沿在卡片坐标系中的位置(卡片中心为原点)
-                        let coverBottomY = cardCenterY + (cardSize - totalH / 2) * cardScale
-                        VStack(spacing: 2) {
-                            Text(albums[captionCenter].name)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            Text(albums[captionCenter].artist)
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.62))
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 14)
-                        .frame(width: cardSize * cardScale)
-                        .background {
-                            LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                                           startPoint: .top, endPoint: .bottom)
-                        }
-                        // 滑动浏览期间强制可见(播放中也看得到);停稳后
-                        // 播放淡出、暂停保持;歌词状态隐藏(竖横屏同规则),
-                        // 沉浸隐藏一并淡出。
-                        .opacity((isBrowsing ? 1 : Double(settled) * (player.isPlaying ? 0 : 1))
-                                 * (isImmersive ? 0 : 1) * (showLyrics ? 0 : 1))
-                        .animation(.easeInOut(duration: 0.42), value: isImmersive)
-                        .animation(.easeInOut(duration: 0.35), value: showLyrics)
-                        .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
-                        .animation(.easeInOut(duration: 0.2), value: isBrowsing)
-                        .position(x: geo.size.width / 2, y: coverBottomY - 24)
-                        // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
-                        // 否则横屏叠字会被中心封面盖住。
-                        .zIndex(200)
-                        .allowsHitTesting(false)
-                    }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
@@ -924,13 +884,50 @@ struct AlbumCarouselView: View {
                 // 中心倒影完全去掉(见下),两侧封面与倒影保留变暗。
                 .opacity(showLyrics && isCenterCard ? 0 : 1)
 
+            // 中心标题贴在封面卡片内部(不再是固定屏幕中心的独立浮层):
+            // 跟随该卡片滑动/缩放/3D 旋转,暗罩与文字严格裁剪在
+            // 封面圆角矩形内,滑动时不会露黑块压住相邻封面。
+            // 暂停显示、滑动浏览强制可见、停稳后播放淡出;
+            // 歌词/沉浸隐藏,不拦截手势。长标题单行省略号截断。
+            if i == captionCenter {
+                let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
+                VStack(spacing: 2) {
+                    Text(albums[i].name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(albums[i].artist)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.62))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 14)
+                .frame(width: cardSize)
+                .background {
+                    LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .frame(width: cardSize, height: cardSize, alignment: .bottom)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .opacity((isBrowsing ? 1 : Double(settled) * (player.isPlaying ? 0 : 1))
+                         * (isImmersive ? 0 : 1) * (showLyrics ? 0 : 1))
+                .animation(.easeInOut(duration: 0.42), value: isImmersive)
+                .animation(.easeInOut(duration: 0.35), value: showLyrics)
+                .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+                .animation(.easeInOut(duration: 0.2), value: isBrowsing)
+                .allowsHitTesting(false)
+            }
+
             // 倒影（复用主封面同一 UIImage，不再单独挂加载任务）
             CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
                 .scaleEffect(y: -1)
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
                 .saturation(max(0.78, saturation * 0.94))
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
