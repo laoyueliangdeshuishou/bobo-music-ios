@@ -11,11 +11,19 @@ enum SwipeFeedback {
 
     static func prepare() { generator.prepare() }
 
-    /// 每滑过一张封面:中等强度触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)
-    static func tick() {
-        generator.impactOccurred(intensity: 1.0)
+    private static var lastSoundDate = Date.distantPast
+
+    /// 每滑过一张封面:触感 + 轻微的点击音(系统 Tock 音,遵循静音开关)。
+    /// 快甩时音效保留(IHOR 要求),只按速度缩放触感强度;
+    /// 音效加 35ms 最小间隔防重叠爆音,听感仍是连续咔哒声。
+    static func tick(intensity: CGFloat = 1.0) {
+        generator.impactOccurred(intensity: intensity)
         generator.prepare()
-        AudioServicesPlaySystemSound(1104)
+        let now = Date()
+        if now.timeIntervalSince(lastSoundDate) >= 0.035 {
+            lastSoundDate = now
+            AudioServicesPlaySystemSound(1104)
+        }
     }
 }
 
@@ -597,6 +605,7 @@ struct AlbumCarouselView: View {
     @State private var isDragging:   Bool    = false
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
+    @State private var lastTickDate: Date    = .distantPast
     @State private var snapTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
 
@@ -606,7 +615,9 @@ struct AlbumCarouselView: View {
     private let spacing:      CGFloat = 96
     private let anglePerUnit: Double  = 43
     private let maxAngle:     Double  = 68
-    private let ptPerUnit:    CGFloat = 68
+    /// 手指移动多少 pt 走一张封面。卡间距 96，取 84 接近 1:1 跟手，
+    /// 又不至于翻很多张时滑太多次（原 68 放大 1.4 倍偏飘）。
+    private let ptPerUnit:    CGFloat = 84
 
     private var pivotY: CGFloat {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
@@ -831,15 +842,18 @@ struct AlbumCarouselView: View {
                     Task { await CoverDataPool.shared.setDragging(true) }
                 }
                 let raw       = dragStartPos - v.translation.width / ptPerUnit
-                let newPos    = max(0, min(CGFloat(albums.count - 1), raw))
+                let newPos    = rubberBanded(raw)
                 let predictedRaw = dragStartPos - v.predictedEndTranslation.width / ptPerUnit
                 let predictedCenter = Int(max(0, min(CGFloat(albums.count - 1), predictedRaw)).rounded())
-                let newCenter = Int(newPos.rounded())
+                let newCenter = Int(max(0, min(CGFloat(albums.count - 1), newPos)).rounded())
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: predictedCenter, albums: albums)
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
                     center = newCenter
-                    SwipeFeedback.tick()
+                    // 过卡间隔越短甩得越快,触感越轻;音效始终保留。
+                    let interval = Date().timeIntervalSince(lastTickDate)
+                    lastTickDate = Date()
+                    SwipeFeedback.tick(intensity: interval < 0.06 ? 0.45 : interval < 0.12 ? 0.7 : 1.0)
                     prefetch(around: center, direction: direction)
                 }
                 pos = newPos
@@ -850,7 +864,7 @@ struct AlbumCarouselView: View {
                 Task { await CoverDataPool.shared.setDragging(false) }
                 let projected = pos - v.velocity.width / (ptPerUnit * 3.2)
                 let snapped = min(max(Int(projected.rounded()), 0), albums.count - 1)
-                if snapped != center { SwipeFeedback.tick() }
+                if snapped != center { SwipeFeedback.tick(intensity: 0.8) }
                 withAnimation(.interactiveSpring(response: 0.34, dampingFraction: 0.86, blendDuration: 0.12)) {
                     pos    = CGFloat(snapped)
                     center = snapped
@@ -862,6 +876,18 @@ struct AlbumCarouselView: View {
     }
 
     // MARK: 辅助
+
+    /// 边缘橡皮筋：越界拖动阻力渐增，松手由吸附弹簧弹回，不再硬钳住撞墙。
+    private func rubberBanded(_ raw: CGFloat) -> CGFloat {
+        let maxPos = CGFloat(albums.count - 1)
+        if raw < 0 {
+            return CGFloat(-0.5 * (1 - exp(Double(raw) / 0.5)))
+        }
+        if raw > maxPos {
+            return maxPos + CGFloat(0.5 * (1 - exp(-Double(raw - maxPos) / 0.5)))
+        }
+        return raw
+    }
 
     private func animateTo(_ idx: Int) {
         guard albums.indices.contains(idx) else { return }
