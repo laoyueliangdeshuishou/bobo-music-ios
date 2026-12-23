@@ -681,25 +681,25 @@ struct NowPlayingBar: View {
                 HStack(spacing: isCompactLandscape ? 22 : 34) {
                     Button { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 15 : 14, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 30, height: isCompactLandscape ? 30 : 30)
-                            .background { LiquidGlassCircle(diameter: isCompactLandscape ? 30 : 28) }
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
+                            .frame(width: 44, height: 40)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("上一首")
 
                     Button { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .semibold))
-                            .frame(width: isCompactLandscape ? 38 : 34, height: isCompactLandscape ? 34 : 34)
-                            .background { LiquidGlassCircle(diameter: isCompactLandscape ? 34 : 32) }
+                            .font(.system(size: isCompactLandscape ? 24 : 23, weight: .semibold))
+                            .frame(width: 48, height: 42)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
                     Button { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 15 : 14, weight: .medium))
-                            .frame(width: isCompactLandscape ? 34 : 30, height: isCompactLandscape ? 30 : 30)
-                            .background { LiquidGlassCircle(diameter: isCompactLandscape ? 30 : 28) }
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
+                            .frame(width: 44, height: 40)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("下一首")
                 }
@@ -779,12 +779,10 @@ struct NowPlayingBar: View {
             transportButton("backward.end.fill", size: 19, label: "上一首") { store.playPrevious() }
             Button { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.black)
-                    .frame(width: isCompactLandscape ? 40 : 46, height: isCompactLandscape ? 40 : 46)
-                    .background(Color(red: 0.824, green: 0.996, blue: 0.008), in: Circle())
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.30), radius: 8, y: 3)
+                    .font(.system(size: 25, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 48, height: 46)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -808,7 +806,7 @@ struct NowPlayingBar: View {
             ZStack(alignment: .bottomLeading) {
                 Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
                 Rectangle()
-                    .fill(Color(red: 0.824, green: 0.996, blue: 0.008))
+                    .fill(Color.white)
                     .frame(width: width * progress, height: 3)
             }
             .frame(height: 14, alignment: .bottom)
@@ -870,17 +868,15 @@ struct NowPlayingBar: View {
                     .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
                 Circle()
                     .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
-                    .stroke(Color(red: 0.824, green: 0.996, blue: 0.008),
+                    .stroke(Color.white,
                             style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Button { player.toggle() } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.black)
-                        .frame(width: 38, height: 38)
-                        .background(Color.white, in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.6), lineWidth: 0.8))
-                        .shadow(color: .black.opacity(0.30), radius: 8, y: 3)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -901,10 +897,10 @@ struct NowPlayingBar: View {
                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size - 3, weight: .medium))
+                .font(.system(size: size, weight: .medium))
                 .foregroundColor(.white)
-                .frame(width: 36, height: 40)
-                .background { LiquidGlassCircle(diameter: 32) }
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
