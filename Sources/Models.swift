@@ -42,7 +42,36 @@ final class AppStore: ObservableObject {
     @Published var uid = 0
     @Published var albums: [NeteaseAlbum] = []
     @Published var songs: [NeteaseSong] = []
-    @Published var currentSong: NeteaseSong? = nil
+    @Published var currentSong: NeteaseSong? = nil {
+        didSet {
+            // 持久化当前歌曲,退出重进后播放栏恢复为这首(暂停态,不自动播放)。
+            if let song = currentSong,
+               let data = try? JSONEncoder().encode(song) {
+                UserDefaults.standard.set(data, forKey: Self.lastCurrentSongKey)
+            }
+        }
+    }
+    private static let lastCurrentSongKey = "bobo_last_current_song"
+    private static let lastCenterSongIDKey = "bobo_last_center_song_id"
+    /// 上次退出时轮播中心封面的歌曲 ID;列表里找不到时回退首页。
+    var lastCenterSongID: Int? {
+        let id = UserDefaults.standard.integer(forKey: Self.lastCenterSongIDKey)
+        return id > 0 ? id : nil
+    }
+    func persistCenterSongID(_ id: Int) {
+        UserDefaults.standard.set(id, forKey: Self.lastCenterSongIDKey)
+    }
+    private var didRestoreLastSong = false
+    /// 列表加载后恢复上次播放歌曲到播放栏(暂停态,不自动播放);
+    /// 上次歌曲已不在列表里则不恢复。只恢复一次,后续刷新不覆盖。
+    func restoreLastSongIfNeeded() {
+        guard !didRestoreLastSong, currentSong == nil else { return }
+        didRestoreLastSong = true
+        guard let data = UserDefaults.standard.data(forKey: Self.lastCurrentSongKey),
+              let saved = try? JSONDecoder().decode(NeteaseSong.self, from: data),
+              let match = songs.first(where: { $0.id == saved.id }) else { return }
+        currentSong = match
+    }
     @Published var isLoading = false
     @Published var errorText = ""
     /// 播放历史自动同步在后台始终开启，不提供界面开关，也不读取旧的关闭状态。
@@ -64,19 +93,22 @@ final class AppStore: ObservableObject {
     /// 服务器下发的远程配置（开关/公告/最低版本）。启动先用缓存，后台刷新；
     /// 服务器暂停或断网时保持缓存/默认值，绝不影响播放。
     @Published var remoteConfig = BackendService.cachedConfig()
-    /// 已关闭的公告内容；同一条公告关闭后不再重复弹，新公告会重新出现。
-    @Published var dismissedAnnouncement = UserDefaults.standard.string(forKey: "bobo_dismissed_announcement") ?? "" {
-        didSet { UserDefaults.standard.set(dismissedAnnouncement, forKey: "bobo_dismissed_announcement") }
+    /// 已关闭的横幅文案（公告或版本提醒）；同一条关闭后不再重复弹，
+    /// 内容变化（新公告/新最低版本）会重新出现。
+    @Published var dismissedBanner = UserDefaults.standard.string(forKey: "bobo_dismissed_banner") ?? "" {
+        didSet { UserDefaults.standard.set(dismissedBanner, forKey: "bobo_dismissed_banner") }
     }
 
-    /// 首页顶部横幅文案：版本过低提醒优先，其次是未关闭的公告；都没有则为空。
+    /// 首页顶部横幅文案：版本过低提醒优先，其次是公告；已关闭的同一条不再显示。
     var bannerText: String {
+        let text: String
         if let minVersion = remoteConfig.minAppVersion, !minVersion.isEmpty,
            Self.appVersion.compare(minVersion, options: .numeric) == .orderedAscending {
-            return "当前版本较旧，建议更新到 \(minVersion) 或更高版本"
+            text = "当前版本较旧，建议更新到 \(minVersion) 或更高版本"
+        } else {
+            text = remoteConfig.announcement ?? ""
         }
-        let announcement = remoteConfig.announcement ?? ""
-        return announcement == dismissedAnnouncement ? "" : announcement
+        return text == dismissedBanner ? "" : text
     }
 
     private static var appVersion: String {
@@ -84,7 +116,7 @@ final class AppStore: ObservableObject {
     }
 
     func dismissBanner() {
-        dismissedAnnouncement = remoteConfig.announcement ?? ""
+        dismissedBanner = bannerText
     }
 
     /// 后台拉取远程配置；失败静默保持现有配置。
@@ -188,6 +220,7 @@ final class AppStore: ObservableObject {
         }
         songs = list
         albums = result
+        restoreLastSongIfNeeded()
     }
 
     /// 读取本地缓存,成功则立即显示

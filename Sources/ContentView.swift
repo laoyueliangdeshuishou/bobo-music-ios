@@ -8,12 +8,15 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
+    @State private var showLyrics = false
     @State private var locateTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
     @State private var immersiveTask: Task<Void, Never>?
     @State private var isImmersiveHidden = false
     @State private var immersiveUIHeldUntilDoubleTap = false
+    /// 最近一次双击切换歌词的时间：同一次双击不再触发沉浸 UI 切换。
+    @State private var lastLyricsToggle = Date.distantPast
     @ObservedObject private var player = AudioPlayer.shared
 
     var body: some View {
@@ -38,7 +41,9 @@ struct ContentView: View {
                 .foregroundColor(.white)
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
-                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, onUserInteraction: { scheduleImmersiveHide() })
+                // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
+                // 方块那一块,顶部与播放栏完全不变,不是单开一页。
+                AlbumCarouselView(albums: store.albums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, onUserInteraction: { scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
             }
@@ -118,12 +123,15 @@ struct ContentView: View {
                     Button { store.dismissBanner() } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.white.opacity(0.55))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("关闭公告")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
+                .padding(.vertical, 2)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
                 .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
@@ -143,14 +151,20 @@ struct ContentView: View {
         }
         .statusBarHidden(isImmersiveHidden)
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
+        // 双击沉浸 UI 切换。双击中心封面/歌词方块是切换歌词,
+        // 那次双击会先记录 lastLyricsToggle,这里延迟一小步判定,
+        // 同一次双击不重复触发沉浸切换。
         .simultaneousGesture(TapGesture(count: 2).onEnded {
-            if isImmersiveHidden {
-                revealImmersiveUI(reschedule: false)
-                immersiveUIHeldUntilDoubleTap = true
-            } else if immersiveUIHeldUntilDoubleTap {
-                immersiveUIHeldUntilDoubleTap = false
-                withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
-                    isImmersiveHidden = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+                guard Date().timeIntervalSince(lastLyricsToggle) > 0.25 else { return }
+                if isImmersiveHidden {
+                    revealImmersiveUI(reschedule: false)
+                    immersiveUIHeldUntilDoubleTap = true
+                } else if immersiveUIHeldUntilDoubleTap {
+                    immersiveUIHeldUntilDoubleTap = false
+                    withAnimation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55)) {
+                        isImmersiveHidden = true
+                    }
                 }
             }
         })

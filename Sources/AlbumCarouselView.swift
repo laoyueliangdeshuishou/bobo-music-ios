@@ -466,10 +466,11 @@ private struct CoverImage: View {
         ZStack {
             Rectangle().fill(Color(white: 0.13).opacity(0.32))
             if let image {
+                // 不加 opacity transition:缩略图升展示图时旧图直接被新图替换,
+                // 若交叉淡入会透出底下暗色占位,滑动停稳时闪黑一下。
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-                    .transition(.opacity)
             } else {
                 Rectangle()
                     .fill(
@@ -513,10 +514,8 @@ private struct CardCover<Content: View>: View {
                 // 已缓存展示图直接显示（不产生新流量），侧卡也不例外。
                 if let cached = cache.cached(key) {
                     if image !== cached {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            image = cached
-                            thumbnail = cached
-                        }
+                        image = cached
+                        thumbnail = cached
                     }
                     return
                 }
@@ -549,17 +548,14 @@ private struct CardCover<Content: View>: View {
                 }
                 guard !Task.isCancelled, loadedKey == key else { return }
                 if let cached = cache.cached(key) {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        image = cached
-                        thumbnail = cached
-                    }
+                    image = cached
+                    thumbnail = cached
                     return
                 }
                 if let display = await cache.load(key) {
                     guard !Task.isCancelled, loadedKey == key else { return }
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        image = display
-                    }
+                    // 保留缩略图直到展示图就绪后直接替换,不淡入、不露暗底。
+                    image = display
                 }
             }
     }
@@ -571,11 +567,19 @@ struct Cover: View {
     let key: String
     var placeholderTint: Color = .white.opacity(0.5)
     @State private var thumbnail: UIImage?
+    /// 当前 thumbnail 对应的 key。切歌 key 变化时必须清掉旧图，
+    /// 否则下载循环因 thumbnail 非 nil 永不执行，新封面未缓存时
+    /// 播放栏会一直挂着上一首的图（歌名已更新、封面没变）。
+    @State private var loadedKey: String?
 
     var body: some View {
         CoverImage(image: thumbnail)
         .task(id: key) {
             let cache = CoverCache.shared
+            if loadedKey != key {
+                loadedKey = key
+                thumbnail = nil
+            }
             if let cached = cache.cached(key) {
                 withAnimation(.easeOut(duration: 0.16)) {
                     thumbnail = cached
@@ -588,9 +592,9 @@ struct Cover: View {
                 }
             }
             var attempt = 0
-            while thumbnail == nil, !Task.isCancelled {
+            while thumbnail == nil, !Task.isCancelled, loadedKey == key {
                 if let quick = await cache.loadThumbnail(key) {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, loadedKey == key else { return }
                     withAnimation(.easeOut(duration: 0.16)) {
                         thumbnail = quick
                     }
@@ -612,25 +616,57 @@ struct AlbumCarouselView: View {
     /// 每次变化都表示"定位到当前播放歌曲"
     var locateTick: Int = 0
     var isImmersive: Bool = false
+    /// 歌词状态:双击中心封面切换。歌词只占中心封面方块那一块,
+    /// 两侧封面与倒影保留变暗,中心标题保留,不是单开一页。
+    @Binding var showLyrics: Bool
     var onUserInteraction: () -> Void = {}
+    /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
+    var onLyricsToggle: () -> Void = {}
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var player = AudioPlayer.shared
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var pos:          CGFloat = 0
     @State private var center:       Int     = 0
     @State private var isDragging:   Bool    = false
+    /// 左右滑动浏览中(含松手吸附动画):标题强制可见,停稳后才按播放状态淡出。
+    @State private var isBrowsing:   Bool    = false
+    @State private var browseEndTask: Task<Void, Never>?
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
     @State private var lastTickDate: Date    = .distantPast
-    @State private var ambientColor: Color = .clear
-    @State private var ambientCache: [String: Color] = [:]
-    @State private var ambientTask: Task<Void, Never>?
     @State private var snapTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
+    /// 中心封面单击/双击消歧:单击动作延迟 0.32 秒待确认不是双击,
+    /// 双击则取消单击动作改切歌词,不会误触发播放/暂停。
+    @State private var lastCenterTap = Date.distantPast
+    @State private var pendingCenterTap: Task<Void, Never>?
+
+    init(albums: [NeteaseAlbum],
+         transitionStage: PlaybackTransitionStage = .idle,
+         locateTick: Int = 0,
+         isImmersive: Bool = false,
+         showLyrics: Binding<Bool>,
+         onUserInteraction: @escaping () -> Void = {},
+         onLyricsToggle: @escaping () -> Void = {}) {
+        self.albums = albums
+        self.transitionStage = transitionStage
+        self.locateTick = locateTick
+        self.isImmersive = isImmersive
+        self._showLyrics = showLyrics
+        self.onUserInteraction = onUserInteraction
+        self.onLyricsToggle = onLyricsToggle
+        // 首次渲染就定位到上次退出的中心封面,不先闪首页再跳;
+        // 上次中心已不在列表里则回退首页。
+        let savedID = UserDefaults.standard.integer(forKey: "bobo_last_center_song_id")
+        let idx = albums.firstIndex(where: { $0.id == savedID }) ?? 0
+        _pos = State(initialValue: CGFloat(idx))
+        _center = State(initialValue: idx)
+    }
 
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
-    private let reflectGap:   CGFloat = 6
+    private let reflectGap:   CGFloat = 2
     private let spacing:      CGFloat = 96
     private let anglePerUnit: Double  = 43
     private let maxAngle:     Double  = 68
@@ -648,16 +684,6 @@ struct AlbumCarouselView: View {
         } else {
             GeometryReader { geo in
                 ZStack {
-                    // 中心封面氛围光:主色光晕垫在卡片后面,换中心平滑过渡。
-                    Circle()
-                        .fill(ambientColor.opacity(0.38))
-                        .frame(width: 520, height: 520)
-                        .blur(radius: 90)
-                        .position(x: geo.size.width / 2,
-                                  y: geo.size.height / 2 - 60)
-                        .allowsHitTesting(false)
-                        .animation(.easeInOut(duration: 0.6), value: ambientColor)
-
                     ForEach(visibleIndices, id: \.self) { i in
                         cardView(i: i, geo: geo)
                     }
@@ -682,68 +708,64 @@ struct AlbumCarouselView: View {
                     .frame(height: geo.size.height)
                     .allowsHitTesting(false)
 
-                    // 中心专辑标题:竖屏在倒影下方,横屏叠在中心封面底部
-                    // (倒影下方是播放栏没地方);滑动中淡出、停稳淡入,
-                    // 算进 UI 隐藏:沉浸隐藏时一起淡出。不拦截任何手势。
-                    if albums.indices.contains(center) {
+                    // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
+                    // 倒影下方不再显示;左右滑动浏览期间强制可见(播放中也看得到,
+                    // 相邻两卡标题交叉淡入淡出),停稳后播放中淡出、暂停保持;
+                    // 算进 UI 隐藏:沉浸隐藏时一起淡出;歌词状态隐藏,不遮挡歌词。
+                    // 不拦截手势。
+                    // 歌词只占中心封面方块:与中心卡片同位置同尺寸
+                    // (含沉浸缩放),背景透明纯黑,上下渐隐。
+                    // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
+                    if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
                         let cardCenterY = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
-                        let settled = max(0, 1 - abs(pos - CGFloat(center)) * 2)
-                        let isLandscape = verticalSizeClass == .compact
                         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
                         let cardScale = isImmersive ? immersiveFitScale : 1
-                        // 封面下沿在卡片坐标系中的位置(卡片中心为原点)
-                        let coverBottomY = cardCenterY + (cardSize - totalH / 2) * cardScale
-                        VStack(spacing: 2) {
-                            Text(albums[center].name)
-                                .font(.system(size: isLandscape ? 14 : 17, weight: .semibold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            Text(albums[center].artist)
-                                .font(.system(size: isLandscape ? 11 : 13))
-                                .foregroundColor(.white.opacity(0.62))
-                                .lineLimit(1)
+                        // 封面方块中心相对卡片帧中心的偏移(倒影占下半)
+                        let coverCenterY = cardCenterY - (reflectGap + reflectH) / 2 * cardScale
+                        LyricsView(song: song) {
+                            onLyricsToggle()
+                            withAnimation(.easeInOut(duration: 0.35)) { showLyrics = false }
                         }
-                        .padding(.horizontal, isLandscape ? 10 : 0)
-                        .padding(.vertical, isLandscape ? 14 : 0)
-                        .frame(width: isLandscape ? cardSize * cardScale : min(320, geo.size.width - 80))
-                        .background {
-                            if isLandscape {
-                                LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                                               startPoint: .top, endPoint: .bottom)
-                            }
-                        }
-                        .opacity(Double(settled) * (isImmersive ? 0 : 1))
-                        .animation(.easeInOut(duration: 0.42), value: isImmersive)
-                        .position(x: geo.size.width / 2,
-                                  y: isLandscape ? coverBottomY - 24 : cardCenterY + totalH / 2 + 30)
-                        // 卡片 zIndex 为 100 起,标题必须压在卡片之上,
-                        // 否则横屏叠字会被中心封面盖住。
-                        .zIndex(200)
-                        .allowsHitTesting(false)
+                        .frame(width: cardSize, height: cardSize)
+                        .scaleEffect(cardScale)
+                        .position(x: geo.size.width / 2, y: coverCenterY)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        .zIndex(150)
                     }
+
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
                 .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55), value: isImmersive)
+                .animation(.easeInOut(duration: 0.35), value: showLyrics)
                 .contentShape(Rectangle())
-                .gesture(dragGesture)
+                // 歌词状态下停用轮播拖动,避免中心与歌词歌曲对不上;
+                // 封面状态下拖动与原来完全一致。
+                .gesture(dragGesture, including: showLyrics ? .none : .all)
             }
             .clipped()
             .onAppear {
                 syncPos()
                 SwipeFeedback.prepare()
                 CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
-                updateAmbient()
             }
             .onChange(of: center) { newCenter in
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
-                updateAmbient()
             }
-            .onDisappear { snapTask?.cancel(); prefetchTask?.cancel(); ambientTask?.cancel() }
-            .onChange(of: store.currentSong?.id) { newId in
+            .onDisappear {
+                snapTask?.cancel(); prefetchTask?.cancel()
+                browseEndTask?.cancel()
+            }
+            .onChange(of: store.currentSong?.id) { oldId, newId in
                 guard let newId,
                       let idx = albums.firstIndex(where: { $0.id == newId }) else { return }
+                // 切歌跟随规则:中心本来就是上一首播放歌曲时才跟到新歌;
+                // 正在别处浏览(中心不是播放歌曲)时不抢位置,播放栏照常更新。
+                // 歌词状态保持现有行为(跟随切歌换新词)。
+                let centerWasPlayingSong = albums.indices.contains(center)
+                    && albums[center].id == oldId
+                guard showLyrics || centerWasPlayingSong else { return }
                 // 不仅比较整数 center，也校正连续 pos，避免拖动余量导致切歌后索引回弹。
                 guard abs(pos - CGFloat(idx)) > 0.001 || center != idx else { return }
                 animateTo(idx)
@@ -774,8 +796,12 @@ struct AlbumCarouselView: View {
         let angle    = Angle(degrees: min(af * anglePerUnit, maxAngle) * (frac > 0 ? -1 : 1))
         let totalH   = cardSize + reflectGap + reflectH
         let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        // 距中心连续因子(af 1→0 时 0→1,平滑阶跃):阴影/描边/沉浸缩放
+        // 全部按它插值,跨过中心判定线(af=0.5)时不再阶跃闪黑。
+        let nearT = min(1.0, max(0.0, 1.0 - af))
+        let near = nearT * nearT * (3 - 2 * nearT)
         let immersiveScale = isImmersive
-            ? immersiveFitScale * (af < 0.5 ? 1.0 : 0.94)
+            ? immersiveFitScale * CGFloat(0.94 + 0.06 * near)
             : 1.0
         let xSpacing = isImmersive ? spacing * 0.92 : spacing
         let xPos     = geo.size.width / 2 + frac * xSpacing
@@ -787,8 +813,7 @@ struct AlbumCarouselView: View {
         let vertical = depth * 9
         let dim      = CGFloat(min(0.68, af * 0.24))
         let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
-        let isNear   = af < 0.5
-        let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
+        let pop      = bounce ? CGFloat(1.0 + 0.07 * near) : CGFloat(1.0)
         let isCenterCard = af < 0.5
         let isPortraitLayout = verticalSizeClass != .compact
         let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
@@ -826,22 +851,64 @@ struct AlbumCarouselView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
-                                colors: [.white.opacity(isNear ? 0.15 : 0.045), .white.opacity(0.008)],
+                                colors: [.white.opacity(0.045 + 0.105 * near), .white.opacity(0.008)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: isNear ? 0.85 : 0.55
+                            lineWidth: CGFloat(0.55 + 0.30 * near)
                         )
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity(isNear ? 0.68 : 0.34),
-                        radius: isNear ? 28 : 15,
+                .shadow(color: .black.opacity(0.34 + 0.34 * near),
+                        radius: CGFloat(15 + 13 * near),
                         x: 0,
-                        y: isNear ? 16 : 8)
-                .shadow(color: .white.opacity(isNear ? 0.075 : 0.025),
-                        radius: isNear ? 10 : 5,
+                        y: CGFloat(8 + 8 * near))
+                .shadow(color: .white.opacity(0.025 + 0.05 * near),
+                        radius: CGFloat(5 + 5 * near),
                         x: 0,
                         y: -2)
+                // 歌词状态下藏中心封面方块本身,歌词显示在这一块;
+                // 中心倒影完全去掉(见下),两侧封面与倒影保留变暗。
+                .opacity(showLyrics && isCenterCard ? 0 : 1)
+
+            // 中心标题贴在封面卡片内部(不再是固定屏幕中心的独立浮层):
+            // 跟随该卡片滑动/缩放/3D 旋转,暗罩与文字严格裁剪在
+            // 封面圆角矩形内,滑动时不会露黑块压住相邻封面。
+            // 相邻两卡都渲染标题,透明度按距中心距离连续交叉淡入淡出
+            // (旧中心渐隐、新中心渐显),跨卡时暗罩不再硬切闪黑;
+            // 暂停显示、滑动浏览强制可见、停稳后播放淡出;
+            // 歌词/沉浸隐藏,不拦截手势。长标题单行省略号截断。
+            if af < 1 {
+                let captionVisibility = (isBrowsing || !player.isPlaying) ? 1.0 : 0.0
+                VStack(spacing: 2) {
+                    Text(albums[i].name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(albums[i].artist)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.62))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 14)
+                .frame(width: cardSize)
+                .background {
+                    LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .frame(width: cardSize, height: cardSize, alignment: .bottom)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .opacity(near * captionVisibility
+                         * (isImmersive ? 0 : 1) * (showLyrics ? 0 : 1))
+                .animation(.easeInOut(duration: 0.42), value: isImmersive)
+                .animation(.easeInOut(duration: 0.35), value: showLyrics)
+                .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+                .animation(.easeInOut(duration: 0.2), value: isBrowsing)
+                .allowsHitTesting(false)
+            }
 
             // 倒影（复用主封面同一 UIImage，不再单独挂加载任务）
             CoverImage(image: coverImage)
@@ -849,12 +916,14 @@ struct AlbumCarouselView: View {
                 .scaleEffect(y: -1)
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
                 .saturation(max(0.78, saturation * 0.94))
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
                 .blur(radius: 0.10 + af * 0.18)
-                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0))
+                // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
+                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0)
+                         * (showLyrics ? (isCenterCard ? 0 : 0.45) : 1))
                 .mask {
                     LinearGradient(
                         stops: [
@@ -881,8 +950,10 @@ struct AlbumCarouselView: View {
         .offset(y: isImmersive ? vertical * 0.72 : vertical)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
+        .allowsHitTesting(!showLyrics)
         .position(x: xPos, y: yPos)
-        .opacity(isCenterCard || sideCardVisible ? 1 : 0)
+        .opacity((isCenterCard || sideCardVisible)
+                 ? (showLyrics && !isCenterCard ? 0.35 : 1) : 0)
         .animation(.easeOut(duration: af < 1.5 ? 0.34 : 0.40).delay(af < 1.5 ? 0 : 0.06), value: transitionStage)
         .zIndex(Double(100) - af * 10)
     }
@@ -893,12 +964,38 @@ struct AlbumCarouselView: View {
         onUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
-        if af >= 0.5 { animateTo(i) }
         guard let song = store.songs.first(where: { $0.id == albums[i].id }) else { return }
-        if af < 0.5, store.currentSong?.id == song.id {
-            AudioPlayer.shared.toggle()
-        } else {
+        if af >= 0.5 {
+            // 侧边封面单击立即播放,不参与双击消歧。
+            pendingCenterTap?.cancel()
+            lastCenterTap = .distantPast
+            animateTo(i)
             store.play(song)
+            return
+        }
+        // 中心封面:双击切换歌词,单击播放/暂停。
+        // 用手动计时消歧,不加会拦截拖动的手势(吸取 PR #56 教训);
+        // 单击因此延迟约 0.32 秒,双击不会误触发播放/暂停。
+        if Date().timeIntervalSince(lastCenterTap) < 0.32 {
+            pendingCenterTap?.cancel()
+            pendingCenterTap = nil
+            lastCenterTap = .distantPast
+            // 中心不是当前播放歌曲时先播它,歌词才对得上。
+            if store.currentSong?.id != song.id { store.play(song) }
+            onLyricsToggle()
+            withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
+            return
+        }
+        lastCenterTap = Date()
+        pendingCenterTap?.cancel()
+        pendingCenterTap = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled else { return }
+            if store.currentSong?.id == song.id {
+                AudioPlayer.shared.toggle()
+            } else {
+                store.play(song)
+            }
         }
     }
 
@@ -909,7 +1006,13 @@ struct AlbumCarouselView: View {
             .onChanged { v in
                 if !isDragging {
                     onUserInteraction()
+                    // 开始滑动就取消待确认的中心单击,避免滑完又误播/误停。
+                    pendingCenterTap?.cancel()
+                    lastCenterTap = .distantPast
                     isDragging   = true
+                    // 滑动浏览期间标题强制可见,播放中也看得到歌名歌手。
+                    browseEndTask?.cancel()
+                    isBrowsing   = true
                     snapTask?.cancel()
                     prefetchTask?.cancel()
                     dragStartPos = pos
@@ -945,6 +1048,17 @@ struct AlbumCarouselView: View {
                     pos    = CGFloat(snapped)
                     center = snapped
                 }
+                // 吸附停稳后结束浏览态,播放中标题再淡出,暂停则保持显示。
+                // 滑动停稳即持久化中心位置,退出重进恢复到这里。
+                if albums.indices.contains(snapped) {
+                    store.persistCenterSongID(albums[snapped].id)
+                }
+                browseEndTask?.cancel()
+                browseEndTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled else { return }
+                    isBrowsing = false
+                }
                 prefetch(around: snapped)
                 // 拖动结束后，以落点为中心更新预加载窗口
                 CoverPreloadCoordinator.shared.updateCenter(snapped)
@@ -965,51 +1079,9 @@ struct AlbumCarouselView: View {
         return raw
     }
 
-    /// 取中心封面平均色作氛围光:结果按封面缓存,快甩时只算停稳的那张。
-    private func updateAmbient() {
-        guard albums.indices.contains(center) else { return }
-        let key = albums[center].coverUrl
-        if let cached = ambientCache[key] {
-            ambientColor = cached
-            return
-        }
-        ambientTask?.cancel()
-        ambientTask = Task {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled,
-                  let image = await CoverCache.shared.loadThumbnail(key),
-                  !Task.isCancelled else { return }
-            let color = Self.averageColor(of: image)
-            ambientCache[key] = color
-            if albums.indices.contains(center), albums[center].coverUrl == key {
-                ambientColor = color
-            }
-        }
-    }
-
-    /// 1x1 缩放取平均色,适度提饱和并夹亮度,黑白封面保持灰调不刺眼。
-    private static func averageColor(of image: UIImage) -> Color {
-        guard let cg = image.cgImage else { return .clear }
-        var pixel: [UInt8] = [0, 0, 0, 0]
-        guard let ctx = CGContext(data: &pixel, width: 1, height: 1,
-                                  bitsPerComponent: 8, bytesPerRow: 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return .clear }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        let ui = UIColor(red: CGFloat(pixel[0]) / 255,
-                         green: CGFloat(pixel[1]) / 255,
-                         blue: CGFloat(pixel[2]) / 255,
-                         alpha: 1)
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        return Color(hue: Double(h),
-                     saturation: Double(min(1, s * 1.4 + 0.12)),
-                     brightness: Double(min(0.78, max(0.38, b))))
-    }
-
     private func animateTo(_ idx: Int) {
         guard albums.indices.contains(idx) else { return }
+        store.persistCenterSongID(albums[idx].id)
         snapTask?.cancel()
         withAnimation(.interactiveSpring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12)) {
             pos    = CGFloat(idx)
@@ -1036,7 +1108,10 @@ struct AlbumCarouselView: View {
 
     private func syncPos() {
         let idx: Int
-        if let cur = store.currentSong,
+        if let savedID = store.lastCenterSongID,
+           let i = albums.firstIndex(where: { $0.id == savedID }) {
+            idx = i
+        } else if let cur = store.currentSong,
            let i = albums.firstIndex(where: { $0.id == cur.id }) {
             idx = i
         } else {
