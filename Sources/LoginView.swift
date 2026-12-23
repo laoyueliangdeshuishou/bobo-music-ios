@@ -73,21 +73,48 @@ struct LoginView: View {
                     .foregroundColor(.white)
             }
 
-            VStack(spacing: 12) {
+            VStack(spacing: 0) {
                 Toggle("锁定横屏模式", isOn: $store.autoLandscapePlayback)
+                Divider().overlay(Color.white.opacity(0.13))
                 Toggle("自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+                Divider().overlay(Color.white.opacity(0.13))
                 Toggle("播放光效", isOn: $store.playbackGlowEnabled)
-                HStack {
+                Divider().overlay(Color.white.opacity(0.13))
+                VStack(alignment: .leading, spacing: 8) {
                     Text("播放栏样式")
-                    Spacer()
-                    Picker("播放栏样式", selection: $store.playerBarStyle) {
+                        .font(.system(size: 15, weight: .medium))
+                    HStack(spacing: 3) {
                         ForEach(PlayerBarStyle.allCases, id: \.self) { style in
-                            Text(style.title).tag(style)
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    store.playerBarStyle = style
+                                }
+                            } label: {
+                                Text(style.title)
+                                    .font(.system(size: 12, weight: store.playerBarStyle == style ? .semibold : .regular))
+                                    .foregroundColor(store.playerBarStyle == style ? .black : .white.opacity(0.75))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .background {
+                                        if store.playerBarStyle == style {
+                                            Capsule().fill(
+                                                LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
+                                                               startPoint: .top, endPoint: .bottom))
+                                        }
+                                    }
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .padding(3)
+                    .background {
+                        Capsule().fill(Color.white.opacity(0.10))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                    }
                 }
+                .padding(.vertical, 10)
             }
             .toggleStyle(LiquidGlassToggleStyle())
             .foregroundColor(.white)
@@ -96,16 +123,22 @@ struct LoginView: View {
             .background { GlassBarBackground(radius: 22) }
             .padding(.horizontal, 28)
 
-            Button("退出登录") { showLogoutConfirmation = true }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 10)
-                .background {
-                    ZStack {
-                        GlassBarBackground(radius: 20)
-                        Capsule().fill(Color.red.opacity(0.28))
-                    }
-                }
-                .foregroundColor(.white)
+            HStack(spacing: 8) {
+                // 关闭设置页即强制刷新歌单(见 ContentView onChange showLogin)。
+                Button("刷新歌单") { dismiss() }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background { GlassBarBackground(radius: 20) }
+                    .foregroundColor(.white)
+                Button("退出登录") { showLogoutConfirmation = true }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background { GlassBarBackground(radius: 20) }
+                    .foregroundColor(Color(red: 1.0, green: 0.62, blue: 0.62))
+            }
+            .font(.system(size: 14, weight: .medium))
+            .buttonStyle(.plain)
+            .padding(.horizontal, 28)
         }
         .alert("退出登录？", isPresented: $showLogoutConfirmation) {
             Button("取消", role: .cancel) {}
@@ -210,15 +243,15 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
                 ZStack {
                     Capsule()
                         .fill(configuration.isOn
-                              ? Color.white.opacity(0.24)
-                              : Color(red: 0.12, green: 0.13, blue: 0.15).opacity(0.72))
+                              ? Color.white.opacity(0.90)
+                              : Color.white.opacity(0.25))
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay {
                             Capsule()
                                 .fill(
                                     LinearGradient(
                                         colors: configuration.isOn
-                                            ? [.white.opacity(0.48), .white.opacity(0.12), .black.opacity(0.07)]
+                                            ? [.white.opacity(0.25), .white.opacity(0.05), .black.opacity(0.05)]
                                             : [.white.opacity(0.19), .white.opacity(0.035), .black.opacity(0.20)],
                                         startPoint: .top,
                                         endPoint: .bottom
@@ -241,12 +274,14 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
                         }
 
                     Circle()
-                        .fill(.regularMaterial)
+                        .fill(configuration.isOn ? Color.black : Color.white)
                         .overlay {
                             Circle()
                                 .fill(
                                     LinearGradient(
-                                        colors: [.white.opacity(0.96), .white.opacity(0.56), .white.opacity(0.22)],
+                                        colors: configuration.isOn
+                                            ? [.white.opacity(0.28), .white.opacity(0.05), .black.opacity(0.10)]
+                                            : [.white.opacity(0.96), .white.opacity(0.56), .white.opacity(0.22)],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing
                                     )
@@ -264,11 +299,10 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
                                 .strokeBorder(.white.opacity(0.76), lineWidth: 0.65)
                         }
                         .shadow(color: .black.opacity(0.28), radius: 3.5, x: 0, y: 2)
-                        .frame(width: 24, height: 24)
-                        .scaleEffect(x: configuration.isOn ? 1.16 : 1.0, y: 1.0)
-                        .offset(x: configuration.isOn ? 16 : -16)
+                        .frame(width: 22, height: 22)
+                        .offset(x: configuration.isOn ? 9 : -9)
                 }
-                .frame(width: 62, height: 32)
+                .frame(width: 44, height: 26)
                 .shadow(color: .black.opacity(0.18), radius: 3, x: 0, y: 2)
                 .contentShape(Capsule())
             }
