@@ -571,11 +571,19 @@ struct Cover: View {
     let key: String
     var placeholderTint: Color = .white.opacity(0.5)
     @State private var thumbnail: UIImage?
+    /// 当前 thumbnail 对应的 key。切歌 key 变化时必须清掉旧图，
+    /// 否则下载循环因 thumbnail 非 nil 永不执行，新封面未缓存时
+    /// 播放栏会一直挂着上一首的图（歌名已更新、封面没变）。
+    @State private var loadedKey: String?
 
     var body: some View {
         CoverImage(image: thumbnail)
         .task(id: key) {
             let cache = CoverCache.shared
+            if loadedKey != key {
+                loadedKey = key
+                thumbnail = nil
+            }
             if let cached = cache.cached(key) {
                 withAnimation(.easeOut(duration: 0.16)) {
                     thumbnail = cached
@@ -588,9 +596,9 @@ struct Cover: View {
                 }
             }
             var attempt = 0
-            while thumbnail == nil, !Task.isCancelled {
+            while thumbnail == nil, !Task.isCancelled, loadedKey == key {
                 if let quick = await cache.loadThumbnail(key) {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, loadedKey == key else { return }
                     withAnimation(.easeOut(duration: 0.16)) {
                         thumbnail = quick
                     }
