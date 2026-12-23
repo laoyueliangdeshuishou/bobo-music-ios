@@ -605,7 +605,6 @@ struct AlbumCarouselView: View {
     @State private var isDragging:   Bool    = false
     @State private var dragStartPos: CGFloat = 0
     @State private var bounce:       Bool    = false
-    @State private var pressedIndex: Int?    = nil
     @State private var lastTickDate: Date    = .distantPast
     @State private var snapTask: Task<Void, Never>?
     @State private var prefetchTask: Task<Void, Never>?
@@ -713,8 +712,7 @@ struct AlbumCarouselView: View {
         let dim      = CGFloat(min(0.68, af * 0.24))
         let saturation = CGFloat(max(0.48, 1.0 - af * 0.12))
         let isNear   = af < 0.5
-        let pop      = ((isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0))
-            * (pressedIndex == i ? CGFloat(0.96) : CGFloat(1.0))
+        let pop      = (isNear && bounce) ? CGFloat(1.07) : CGFloat(1.0)
         let isCenterCard = af < 0.5
         let isPortraitLayout = verticalSizeClass != .compact
         let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
@@ -806,10 +804,6 @@ struct AlbumCarouselView: View {
         .scaleEffect(scale * pop * immersiveScale)
         .offset(y: isImmersive ? vertical * 0.72 : vertical)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
-        .animation(.easeOut(duration: 0.12), value: pressedIndex)
-        .onLongPressGesture(minimumDuration: 0, maximumDistance: 30, pressing: { pressing in
-            pressedIndex = pressing ? i : nil
-        }, perform: {})
         .onTapGesture { handleTap(i: i) }
         .position(x: xPos, y: yPos)
         .opacity(isCenterCard || sideCardVisible ? 1 : 0)
