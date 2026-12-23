@@ -64,19 +64,22 @@ final class AppStore: ObservableObject {
     /// 服务器下发的远程配置（开关/公告/最低版本）。启动先用缓存，后台刷新；
     /// 服务器暂停或断网时保持缓存/默认值，绝不影响播放。
     @Published var remoteConfig = BackendService.cachedConfig()
-    /// 已关闭的公告内容；同一条公告关闭后不再重复弹，新公告会重新出现。
-    @Published var dismissedAnnouncement = UserDefaults.standard.string(forKey: "bobo_dismissed_announcement") ?? "" {
-        didSet { UserDefaults.standard.set(dismissedAnnouncement, forKey: "bobo_dismissed_announcement") }
+    /// 已关闭的横幅文案（公告或版本提醒）；同一条关闭后不再重复弹，
+    /// 内容变化（新公告/新最低版本）会重新出现。
+    @Published var dismissedBanner = UserDefaults.standard.string(forKey: "bobo_dismissed_banner") ?? "" {
+        didSet { UserDefaults.standard.set(dismissedBanner, forKey: "bobo_dismissed_banner") }
     }
 
-    /// 首页顶部横幅文案：版本过低提醒优先，其次是未关闭的公告；都没有则为空。
+    /// 首页顶部横幅文案：版本过低提醒优先，其次是公告；已关闭的同一条不再显示。
     var bannerText: String {
+        let text: String
         if let minVersion = remoteConfig.minAppVersion, !minVersion.isEmpty,
            Self.appVersion.compare(minVersion, options: .numeric) == .orderedAscending {
-            return "当前版本较旧，建议更新到 \(minVersion) 或更高版本"
+            text = "当前版本较旧，建议更新到 \(minVersion) 或更高版本"
+        } else {
+            text = remoteConfig.announcement ?? ""
         }
-        let announcement = remoteConfig.announcement ?? ""
-        return announcement == dismissedAnnouncement ? "" : announcement
+        return text == dismissedBanner ? "" : text
     }
 
     private static var appVersion: String {
@@ -84,7 +87,7 @@ final class AppStore: ObservableObject {
     }
 
     func dismissBanner() {
-        dismissedAnnouncement = remoteConfig.announcement ?? ""
+        dismissedBanner = bannerText
     }
 
     /// 后台拉取远程配置；失败静默保持现有配置。

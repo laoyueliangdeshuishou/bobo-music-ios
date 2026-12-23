@@ -123,12 +123,15 @@ struct ContentView: View {
                     Button { store.dismissBanner() } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.white.opacity(0.55))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("关闭公告")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
+                .padding(.vertical, 2)
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
                 .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
