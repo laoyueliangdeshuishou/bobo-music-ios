@@ -931,6 +931,10 @@ struct AlbumCarouselView: View {
         let isCenterCard = layout.isCenterCard
         let sideCardVisible = layout.sideCardVisible
         let reflectionVisible = layout.reflectionVisible
+        // A 方案:歌词状态侧卡只降亮度(黑色罩层)不降不透明度,
+        // 封面保持实心变暗,不透出背景互相透叠;非歌词状态不变。
+        let lyricsSideDim: CGFloat = (showLyrics && !isCenterCard) ? 0.55 : 0
+        let effectiveDim: CGFloat = max(dim, lyricsSideDim)
 
         CardCover(key: albums[i].coverUrl, isCenter: isCenterCard) { coverImage in
         ZStack(alignment: .top) {
@@ -939,10 +943,10 @@ struct AlbumCarouselView: View {
                 .frame(width: cardSize, height: cardSize)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .saturation(saturation)
-                .brightness(-Double(dim) * 0.10)
+                .brightness(-Double(effectiveDim) * 0.10)
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.black.opacity(dim))
+                        .fill(Color.black.opacity(effectiveDim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
@@ -950,9 +954,9 @@ struct AlbumCarouselView: View {
                         .fill(
                             LinearGradient(
                                 colors: [
-                                    Color.black.opacity(dim * 0.18),
+                                    Color.black.opacity(effectiveDim * 0.18),
                                     Color.clear,
-                                    Color.black.opacity(dim * 0.42)
+                                    Color.black.opacity(effectiveDim * 0.42)
                                 ],
                                 startPoint: .top,
                                 endPoint: .bottom
@@ -1035,12 +1039,15 @@ struct AlbumCarouselView: View {
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 12,
                                                   bottomTrailingRadius: 12, topTrailingRadius: 0))
                 .saturation(max(0.72, saturation * 0.90))
-                .brightness(-0.06 - Double(dim) * 0.06)
+                // 歌词状态两侧倒影以亮度压暗为主(与主封面 A 方案协调),
+                // 不再靠大幅降不透明度;倒影本身的地板渐隐保留。
+                .brightness(-0.06 - Double(effectiveDim) * 0.06
+                            - ((showLyrics && !isCenterCard) ? 0.30 : 0))
                 .contrast(1.06)
                 .blur(radius: min(0.35, 0.10 + af * 0.08))
                 // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
                 .opacity(max(0.16, 0.58 - Double(af) * 0.09) * (reflectionVisible ? 1 : 0)
-                         * (showLyrics ? (isCenterCard ? 0 : 0.45) : 1))
+                         * (showLyrics ? (isCenterCard ? 0 : 0.75) : 1))
                 .mask {
                     LinearGradient(
                         stops: [
@@ -1069,8 +1076,9 @@ struct AlbumCarouselView: View {
         .onTapGesture { handleTap(i: i) }
         .allowsHitTesting(!showLyrics)
         .position(x: xPos, y: yPos)
-        .opacity((isCenterCard || sideCardVisible)
-                 ? (showLyrics && !isCenterCard ? 0.35 : 1) : 0)
+        // 整卡不透明度只管显隐;歌词侧卡压暗走亮度罩层(A 方案),不透背景。
+        .opacity((isCenterCard || sideCardVisible) ? 1 : 0)
+        .animation(.easeInOut(duration: 0.35), value: showLyrics)
         .animation(.easeOut(duration: af < 1.5 ? 0.34 : 0.40).delay(af < 1.5 ? 0 : 0.06), value: transitionStage)
         .zIndex(Double(100) - af * 10)
     }
