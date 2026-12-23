@@ -584,6 +584,8 @@ struct NowPlayingBar: View {
     @State private var discStartDate: Date? = nil
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
+    /// 三样式等长居中,以悬浮胶囊长度为准,横竖屏一致。
+    private var barMaxWidth: CGFloat { 400 }
     /// 流光只在播放中、界面可见且 App 在前台时跑，锁屏后台与沉浸隐藏都不耗电。
     private var glowActive: Bool {
         player.isPlaying && store.playbackGlowEnabled && store.remoteConfig.glowEnabledByServer
@@ -727,7 +729,7 @@ struct NowPlayingBar: View {
         .padding(.horizontal, isCompactLandscape ? 13 : 12)
         .padding(.top, isCompactLandscape ? 0 : 8)
         .padding(.bottom, isCompactLandscape ? 0 : 8)
-        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .frame(maxWidth: barMaxWidth)
         .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
         .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
                     borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
@@ -805,7 +807,7 @@ struct NowPlayingBar: View {
         .padding(.horizontal, 14)
         .padding(.top, isCompactLandscape ? 7 : 12)
         .padding(.bottom, isCompactLandscape ? 10 : 15)
-        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .frame(maxWidth: barMaxWidth)
         .background { GlassBarBackground(radius: 20) }
         .overlay(alignment: .bottom) { edgeProgressControl }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -901,9 +903,8 @@ struct NowPlayingBar: View {
         }
         .padding(8)
         .padding(.trailing, 4)
-        .frame(maxWidth: isCompactLandscape ? 480 : .infinity)
+        .frame(maxWidth: barMaxWidth)
         .background { GlassBarBackground(radius: 32) }
-        .padding(.horizontal, isCompactLandscape ? 0 : 14)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
