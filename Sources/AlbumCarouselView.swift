@@ -649,6 +649,29 @@ struct AlbumCarouselView: View {
     @State private var lastCenterTap = Date.distantPast
     @State private var pendingCenterTap: Task<Void, Never>?
 
+    init(albums: [NeteaseAlbum],
+         transitionStage: PlaybackTransitionStage = .idle,
+         locateTick: Int = 0,
+         isImmersive: Bool = false,
+         showLyrics: Binding<Bool>,
+         onUserInteraction: @escaping () -> Void = {},
+         onLyricsToggle: @escaping () -> Void = {}) {
+        self.albums = albums
+        self.transitionStage = transitionStage
+        self.locateTick = locateTick
+        self.isImmersive = isImmersive
+        self._showLyrics = showLyrics
+        self.onUserInteraction = onUserInteraction
+        self.onLyricsToggle = onLyricsToggle
+        // 首次渲染就定位到上次退出的中心封面,不先闪首页再跳;
+        // 上次中心已不在列表里则回退首页。
+        let savedID = UserDefaults.standard.integer(forKey: "bobo_last_center_song_id")
+        let idx = albums.firstIndex(where: { $0.id == savedID }) ?? 0
+        _pos = State(initialValue: CGFloat(idx))
+        _center = State(initialValue: idx)
+        _captionCenter = State(initialValue: idx)
+    }
+
     private let cardSize:     CGFloat = 240
     private let reflectH:     CGFloat = 108
     private let reflectGap:   CGFloat = 6
@@ -1037,6 +1060,10 @@ struct AlbumCarouselView: View {
                 // 播放中标题再淡出,暂停则保持显示。
                 captionTask?.cancel()
                 captionCenter = snapped
+                // 滑动停稳即持久化中心位置,退出重进恢复到这里。
+                if albums.indices.contains(snapped) {
+                    store.persistCenterSongID(albums[snapped].id)
+                }
                 browseEndTask?.cancel()
                 browseEndTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 600_000_000)
@@ -1065,6 +1092,7 @@ struct AlbumCarouselView: View {
 
     private func animateTo(_ idx: Int) {
         guard albums.indices.contains(idx) else { return }
+        store.persistCenterSongID(albums[idx].id)
         snapTask?.cancel()
         withAnimation(.interactiveSpring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12)) {
             pos    = CGFloat(idx)
@@ -1091,7 +1119,10 @@ struct AlbumCarouselView: View {
 
     private func syncPos() {
         let idx: Int
-        if let cur = store.currentSong,
+        if let savedID = store.lastCenterSongID,
+           let i = albums.firstIndex(where: { $0.id == savedID }) {
+            idx = i
+        } else if let cur = store.currentSong,
            let i = albums.firstIndex(where: { $0.id == cur.id }) {
             idx = i
         } else {

@@ -42,7 +42,36 @@ final class AppStore: ObservableObject {
     @Published var uid = 0
     @Published var albums: [NeteaseAlbum] = []
     @Published var songs: [NeteaseSong] = []
-    @Published var currentSong: NeteaseSong? = nil
+    @Published var currentSong: NeteaseSong? = nil {
+        didSet {
+            // 持久化当前歌曲,退出重进后播放栏恢复为这首(暂停态,不自动播放)。
+            if let song = currentSong,
+               let data = try? JSONEncoder().encode(song) {
+                UserDefaults.standard.set(data, forKey: Self.lastCurrentSongKey)
+            }
+        }
+    }
+    private static let lastCurrentSongKey = "bobo_last_current_song"
+    private static let lastCenterSongIDKey = "bobo_last_center_song_id"
+    /// 上次退出时轮播中心封面的歌曲 ID;列表里找不到时回退首页。
+    var lastCenterSongID: Int? {
+        let id = UserDefaults.standard.integer(forKey: Self.lastCenterSongIDKey)
+        return id > 0 ? id : nil
+    }
+    func persistCenterSongID(_ id: Int) {
+        UserDefaults.standard.set(id, forKey: Self.lastCenterSongIDKey)
+    }
+    private var didRestoreLastSong = false
+    /// 列表加载后恢复上次播放歌曲到播放栏(暂停态,不自动播放);
+    /// 上次歌曲已不在列表里则不恢复。只恢复一次,后续刷新不覆盖。
+    func restoreLastSongIfNeeded() {
+        guard !didRestoreLastSong, currentSong == nil else { return }
+        didRestoreLastSong = true
+        guard let data = UserDefaults.standard.data(forKey: Self.lastCurrentSongKey),
+              let saved = try? JSONDecoder().decode(NeteaseSong.self, from: data),
+              let match = songs.first(where: { $0.id == saved.id }) else { return }
+        currentSong = match
+    }
     @Published var isLoading = false
     @Published var errorText = ""
     /// 播放历史自动同步在后台始终开启，不提供界面开关，也不读取旧的关闭状态。
@@ -191,6 +220,7 @@ final class AppStore: ObservableObject {
         }
         songs = list
         albums = result
+        restoreLastSongIfNeeded()
     }
 
     /// 读取本地缓存,成功则立即显示
