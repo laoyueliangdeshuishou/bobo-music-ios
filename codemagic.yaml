@@ -1,0 +1,91 @@
+# BOBO-MUSIC 备用构建线（Codemagic 外线）
+# 放在仓库根目录。默认不自动触发，只在 Codemagic 页面手动 Start new build，
+# 选分支 + 本 workflow。产出与 GitHub 主线相同的未签名 BOBO_MUSIC.ipa。
+workflows:
+  bobo-music-backup:
+    name: BOBO-MUSIC backup IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        APP_NAME: BOBO_MUSIC
+    scripts:
+      - name: Calculate app version
+        script: |
+          #!/bin/bash
+          set -e
+          BUILD_NUMBER=$((1000 + ${BUILD_NUMBER:-1}))
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$CM_ENV"
+          echo "APP_VERSION=1.0.$BUILD_NUMBER" >> "$CM_ENV"
+          echo "Version: 1.0.$BUILD_NUMBER ($BUILD_NUMBER)"
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Install confirmed App Icon asset
+        script: |
+          #!/bin/bash
+          set -e
+          ICON_SOURCE="bobo_icon_gray8.png"
+          ICON_TARGET="Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          test -s "$ICON_SOURCE"
+          mkdir -p Assets.xcassets/AppIcon.appiconset
+          cp "$ICON_SOURCE" "$ICON_TARGET"
+          WIDTH=$(sips -g pixelWidth "$ICON_TARGET" | awk '/pixelWidth/ {print $2}')
+          HEIGHT=$(sips -g pixelHeight "$ICON_TARGET" | awk '/pixelHeight/ {print $2}')
+          test "$WIDTH" = "1024" && test "$HEIGHT" = "1024"
+          cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": {
+              "author": "xcode",
+              "version": 1
+            }
+          }
+          JSON
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Build unsigned
+        script: |
+          #!/bin/bash
+          set -o pipefail
+          xcodebuild \
+            -project BOBO_MUSIC.xcodeproj \
+            -scheme BOBO_MUSIC \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build.log
+      - name: Package IPA
+        script: |
+          #!/bin/bash
+          set -e
+          APP="build/Build/Products/Release-iphoneos/${APP_NAME}.app"
+          test -d "$APP"
+          if [ ! -f "$APP/Info.plist" ]; then
+            cp Info.plist "$APP/Info.plist"
+          fi
+          test -s "$APP/Assets.car"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon" "$APP/Info.plist" >/dev/null
+          plutil -replace CFBundleExecutable -string "$APP_NAME" "$APP/Info.plist"
+          plutil -replace CFBundleIdentifier -string "com.bobo.music" "$APP/Info.plist"
+          plutil -replace CFBundleName -string "$APP_NAME" "$APP/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$APP/Info.plist"
+          plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Info.plist"
+          rm -rf Payload BOBO_MUSIC.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          ditto -c -k --norsrc --noextattr --keepParent Payload BOBO_MUSIC.ipa
+          unzip -l BOBO_MUSIC.ipa | head -25
+    artifacts:
+      - BOBO_MUSIC.ipa
+      - build.log
