@@ -883,8 +883,8 @@ struct AlbumCarouselView: View {
                         radius: isNear ? 10 : 5,
                         x: 0,
                         y: -2)
-                // 歌词状态下只藏中心封面方块本身,歌词显示在这一块;
-                // 倒影保留变暗(见下),两侧封面保留变暗(见卡片 opacity)。
+                // 歌词状态下藏中心封面方块本身,歌词显示在这一块;
+                // 中心倒影完全去掉(见下),两侧封面与倒影保留变暗。
                 .opacity(showLyrics && isCenterCard ? 0 : 1)
 
             // 倒影（复用主封面同一 UIImage，不再单独挂加载任务）
@@ -898,7 +898,9 @@ struct AlbumCarouselView: View {
                 .brightness(-Double(dim) * 0.045)
                 .contrast(1.06)
                 .blur(radius: 0.10 + af * 0.18)
-                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0) * (showLyrics ? 0.45 : 1))
+                // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
+                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0)
+                         * (showLyrics ? (isCenterCard ? 0 : 0.45) : 1))
                 .mask {
                     LinearGradient(
                         stops: [

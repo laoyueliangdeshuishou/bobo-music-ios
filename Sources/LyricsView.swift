@@ -253,8 +253,13 @@ struct LyricsView: View {
         }
     }
 
+    /// 高亮提前量(秒):播放进度每 0.5 秒才发布一次,判定天然滞后
+    /// 平均约 0.25 秒,再加滚动动画,高亮会迟于歌声;提前 0.35 秒补偿。
+    /// 只影响高亮/自动滚动判定,点行 seek 目标时间不偏移。
+    private static let highlightLead: Double = 0.35
+
     private func currentIndex(in lines: [LyricLine]) -> Int {
-        let t = player.currentTime
+        let t = player.currentTime + Self.highlightLead
         var idx = 0
         for (i, line) in lines.enumerated() {
             if line.time <= t { idx = i } else { break }
