@@ -790,39 +790,93 @@ struct AlbumCarouselView: View {
 
     // MARK: 单张卡片
 
-    @ViewBuilder
-    private func cardView(i: Int, geo: GeometryProxy) -> some View {
-        let frac     = CGFloat(i) - pos
-        let af       = abs(Double(frac))
-        let angle    = Angle(degrees: min(af, 1) * maxAngle * (frac > 0 ? -1 : 1))
-        let totalH   = cardSize + reflectGap + reflectH
-        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
-        // 距中心连续因子(af 1→0 时 0→1,平滑阶跃):阴影/描边/沉浸缩放
-        // 全部按它插值,跨过中心判定线(af=0.5)时不再阶跃闪黑。
-        let nearT = min(1.0, max(0.0, 1.0 - af))
-        let near = nearT * nearT * (3 - 2 * nearT)
-        let immersiveScale = isImmersive
+    /// 卡片布局参数(显式类型拆分计算,避免 cardView 表达式过复杂
+    /// 导致编译器 type-check 超时)。
+    private struct CardLayout {
+        let frac: CGFloat
+        let af: Double
+        let angle: Angle
+        let totalH: CGFloat
+        let near: Double
+        let immersiveScale: CGFloat
+        let xPos: CGFloat
+        let yPos: CGFloat
+        let scale: CGFloat
+        let vertical: CGFloat
+        let dim: CGFloat
+        let saturation: CGFloat
+        let pop: CGFloat
+        let isCenterCard: Bool
+        let isPortraitLayout: Bool
+        let sideCardVisible: Bool
+        let reflectionVisible: Bool
+        let shadowDark: Double
+        let shadowLight: Double
+    }
+
+    private func cardLayout(i: Int, geo: GeometryProxy) -> CardLayout {
+        let frac: CGFloat = CGFloat(i) - pos
+        let af: Double = abs(Double(frac))
+        let angle = Angle(degrees: min(af, 1) * maxAngle * (frac > 0 ? -1 : 1))
+        let totalH: CGFloat = cardSize + reflectGap + reflectH
+        let immersiveFitScale: CGFloat = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        let nearT: Double = min(1.0, max(0.0, 1.0 - af))
+        let near: Double = nearT * nearT * (3 - 2 * nearT)
+        let immersiveScale: CGFloat = isImmersive
             ? immersiveFitScale * CGFloat(0.94 + 0.06 * near)
             : 1.0
         // 非线性横向压缩:第一张侧卡离中心约 143pt,之后每张只再外移
         // 约 66pt 并逐渐收紧,形成唱片架式的密集纵深;横屏再密一点。
-        let isLandscapeLayout = verticalSizeClass == .compact
-        let density = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
-        let mag = (66 * af + 96 * (1 - exp(-1.6 * af))) * Double(density)
-        let xPos     = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
-        // 沉浸时以“封面 + 倒影”的完整高度作为定位基准，整体垂直居中。
-        // 仅将沉浸模式的封面与倒影整体轻微下移，其他尺寸与透视参数保持不变。
-        let yPos     = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
-        let scale    = CGFloat(af <= 1 ? 1.08 - 0.14 * af : max(0.78, 0.94 - 0.03 * (af - 1)))
-        let depth    = CGFloat(min(1.0, af))
-        let vertical = depth * 6
-        let dim      = CGFloat(min(0.62, af * 0.18))
-        let saturation = CGFloat(max(0.55, 1.0 - af * 0.09))
-        let pop      = bounce ? CGFloat(1.0 + 0.07 * near) : CGFloat(1.0)
-        let isCenterCard = af < 0.5
-        let isPortraitLayout = verticalSizeClass != .compact
-        let sideCardVisible = isPortraitLayout || transitionStage == .idle || (af < 1.5 ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
-        let reflectionVisible = isPortraitLayout || transitionStage == .idle || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
+        let isLandscapeLayout: Bool = verticalSizeClass == .compact
+        let density: Double = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
+        let mag: Double = (66 * af + 96 * (1 - exp(-1.6 * af))) * density
+        let xPos: CGFloat = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
+        let yPos: CGFloat = geo.size.height / 2 + (isImmersive ? 8 : -totalH * 0.08)
+        let scale: CGFloat = af <= 1
+            ? CGFloat(1.08 - 0.14 * af)
+            : CGFloat(max(0.78, 0.94 - 0.03 * (af - 1)))
+        let depth: CGFloat = CGFloat(min(1.0, af))
+        let vertical: CGFloat = depth * 6
+        let dim: CGFloat = CGFloat(min(0.62, af * 0.18))
+        let saturation: CGFloat = CGFloat(max(0.55, 1.0 - af * 0.09))
+        let pop: CGFloat = bounce ? CGFloat(1.0 + 0.07 * near) : 1.0
+        let isCenterCard: Bool = af < 0.5
+        let isPortraitLayout: Bool = verticalSizeClass != .compact
+        let sideCardVisible: Bool = isPortraitLayout || transitionStage == .idle
+            || (af < 1.5
+                ? transitionStage.rawValue >= PlaybackTransitionStage.near.rawValue
+                : transitionStage.rawValue >= PlaybackTransitionStage.far.rawValue)
+        let reflectionVisible: Bool = isPortraitLayout || transitionStage == .idle
+            || transitionStage.rawValue >= PlaybackTransitionStage.reflection.rawValue
+        let shadowFade: Double = max(0, 1 - af / 3)
+        return CardLayout(
+            frac: frac, af: af, angle: angle, totalH: totalH, near: near,
+            immersiveScale: immersiveScale, xPos: xPos, yPos: yPos, scale: scale,
+            vertical: vertical, dim: dim, saturation: saturation, pop: pop,
+            isCenterCard: isCenterCard, isPortraitLayout: isPortraitLayout,
+            sideCardVisible: sideCardVisible, reflectionVisible: reflectionVisible,
+            shadowDark: (0.34 + 0.34 * near) * shadowFade,
+            shadowLight: (0.025 + 0.05 * near) * shadowFade)
+    }
+
+    @ViewBuilder
+    private func cardView(i: Int, geo: GeometryProxy) -> some View {
+        let layout = cardLayout(i: i, geo: geo)
+        let af = layout.af
+        let angle = layout.angle
+        let totalH = layout.totalH
+        let near = layout.near
+        let immersiveScale = layout.immersiveScale
+        let xPos = layout.xPos
+        let yPos = layout.yPos
+        let scale = layout.scale
+        let vertical = layout.vertical
+        let dim = layout.dim
+        let saturation = layout.saturation
+        let pop = layout.pop
+        let isCenterCard = layout.isCenterCard
+        let sideCardVisible = layout.sideCardVisible
+        let reflectionVisible = layout.reflectionVisible
 
         CardCover(key: albums[i].coverUrl, isCenter: isCenterCard) { coverImage in
         ZStack(alignment: .top) {
@@ -864,11 +918,11 @@ struct AlbumCarouselView: View {
                         )
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity((0.34 + 0.34 * near) * max(0, 1 - af / 3)),
+                .shadow(color: .black.opacity(layout.shadowDark),
                         radius: CGFloat(15 + 13 * near),
                         x: 0,
                         y: CGFloat(8 + 8 * near))
-                .shadow(color: .white.opacity((0.025 + 0.05 * near) * max(0, 1 - af / 3)),
+                .shadow(color: .white.opacity(layout.shadowLight),
                         radius: CGFloat(5 + 5 * near),
                         x: 0,
                         y: -2)
