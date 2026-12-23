@@ -665,8 +665,8 @@ struct AlbumCarouselView: View {
     }
 
     private let cardSize:     CGFloat = 240
-    private let reflectH:     CGFloat = 108
-    private let reflectGap:   CGFloat = 2
+    private let reflectH:     CGFloat = 118
+    private let reflectGap:   CGFloat = 0
     /// 密集 Cover Flow:侧卡转角加大到 62°,横向位置非线性压缩
     /// (见 xOffset),中心卡放大、侧卡间距收紧,左右各可见 5-6 张。
     private let maxAngle:     Double  = 62
@@ -921,21 +921,24 @@ struct AlbumCarouselView: View {
                 .scaleEffect(y: -1)
                 .frame(height: reflectH, alignment: .top)
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .saturation(max(0.78, saturation * 0.94))
-                .brightness(-Double(dim) * 0.045)
+                // 地板倒影:紧贴封面底边(gap=0)连成反光地板,
+                // 上沿方角与封面底无缝衔接,只有下角圆角;整体压暗。
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 12,
+                                                  bottomTrailingRadius: 12, topTrailingRadius: 0))
+                .saturation(max(0.72, saturation * 0.90))
+                .brightness(-0.06 - Double(dim) * 0.06)
                 .contrast(1.06)
-                .blur(radius: 0.10 + af * 0.18)
+                .blur(radius: min(0.35, 0.10 + af * 0.08))
                 // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
-                .opacity(max(0.30, 0.50 - Double(af) * 0.10) * (reflectionVisible ? 1 : 0)
+                .opacity(max(0.16, 0.58 - Double(af) * 0.09) * (reflectionVisible ? 1 : 0)
                          * (showLyrics ? (isCenterCard ? 0 : 0.45) : 1))
                 .mask {
                     LinearGradient(
                         stops: [
                             .init(color: .black, location: 0.0),
-                            .init(color: .black.opacity(0.88), location: 0.24),
-                            .init(color: .black.opacity(0.48), location: 0.58),
-                            .init(color: .black.opacity(0.16), location: 0.82),
+                            .init(color: .black.opacity(0.92), location: 0.18),
+                            .init(color: .black.opacity(0.55), location: 0.45),
+                            .init(color: .black.opacity(0.22), location: 0.72),
                             .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .top,
