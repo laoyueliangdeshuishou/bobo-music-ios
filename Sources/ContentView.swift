@@ -93,6 +93,10 @@ struct ContentView: View {
                 AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { hideSearchField(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
+                    // 搜索框显隐的动画绝不能波及轮播:滑动封面触发收键盘时,
+                    // 若卡片的 position/rotation3D 被隐式动画插值,封面会
+                    // 散开拉伸变形(真机录屏已证实)。这里明确关掉。
+                    .animation(nil, value: showSearchField)
             }
 
             VStack(spacing: 0) {
@@ -118,6 +122,10 @@ struct ContentView: View {
                         .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
                 }
             }
+            // 搜索框显隐动画只作用于底部这一摞(输入框+播放栏),
+            // 不再挂在根 ZStack 上——挂根上会把轮播卡片的
+            // position/rotation3D 一并隐式动画,滑动收键盘时封面散开拉伸。
+            .animation(.easeInOut(duration: 0.25), value: showSearchField)
         }
         // 账号入口独立悬浮在主界面上层，不参与轮播过渡阶段的显隐与布局计算。
         .overlay(alignment: .topLeading) {
@@ -161,6 +169,8 @@ struct ContentView: View {
                     .padding(.bottom, 96)
                     .allowsHitTesting(false)
                     .transition(.opacity)
+                    // 动画只挂浮层自身,不挂根视图,免得变化时波及轮播卡片变换。
+                    .animation(.easeInOut(duration: 0.25), value: store.errorText)
             }
         }
         // 服务器公告/版本提醒横幅：可关闭，同一条关闭后不再弹；沉浸隐藏时不显示。
@@ -191,10 +201,9 @@ struct ContentView: View {
                 .padding(.horizontal, 24)
                 .padding(.top, 64)
                 .transition(.opacity)
+                .animation(.easeInOut(duration: 0.25), value: store.bannerText)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: store.bannerText)
-        .animation(.easeInOut(duration: 0.25), value: store.errorText)
         .onChange(of: store.errorText) { text in
             guard !text.isEmpty else { return }
             Task { @MainActor in
@@ -315,7 +324,6 @@ struct ContentView: View {
         .onChange(of: searchText) { text in
             scheduleSearch(text)
         }
-        .animation(.easeInOut(duration: 0.25), value: showSearchField)
     }
 
     /// 以 UIKit 窗口场景的实际方向为准，避免首次自动旋转时
