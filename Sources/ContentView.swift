@@ -32,6 +32,10 @@ struct ContentView: View {
     /// 不持久化,退出搜索回默认。
     @State private var isGlobalSearch = false
     @State private var searchTask: Task<Void, Never>?
+    /// 滑动/点按封面后延迟 120ms 再收键盘的兜底任务(组合防御
+    /// 一层,几乎无感):让拖动起始帧先稳定,键盘事务不与拖动
+    /// 首帧状态变化同帧叠加。重新打开搜索框/退出搜索时取消。
+    @State private var hideSearchFieldTask: Task<Void, Never>?
     /// 新一轮搜索结果令牌:首批结果应用时递增,轮播据此重置中心;
     /// 续拉追加不递增,中心不跳。
     @State private var searchGeneration = 0
@@ -99,7 +103,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { hideSearchField(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
                     // 搜索框显隐的动画绝不能波及轮播:滑动封面触发收键盘时,
@@ -545,6 +549,7 @@ struct ContentView: View {
     }
 
     private func openSearchField() {
+        hideSearchFieldTask?.cancel()
         isSearchMode = true
         restoreImmersiveUI()
         immersiveTask?.cancel()
@@ -553,9 +558,23 @@ struct ContentView: View {
     }
 
     private func hideSearchField() {
+        hideSearchFieldTask?.cancel()
         guard showSearchField else { return }
         showSearchField = false
         searchFieldFocused = false
+    }
+
+    /// 滑动/点按封面触发的收键盘:延迟 120ms 兜底(组合防御),
+    /// 远短于 283 的停稳+450ms,几乎无感;期间重新打开搜索框
+    /// 或退出搜索会取消,不误收。
+    private func hideSearchFieldDeferred() {
+        guard showSearchField else { return }
+        hideSearchFieldTask?.cancel()
+        hideSearchFieldTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            hideSearchField()
+        }
     }
 
     /// 点 ✕ 退出搜索:轮播回歌单,正在放的歌继续不中断。
