@@ -253,16 +253,28 @@ final class NeteaseAPI {
         return trackIds.compactMap { byId[$0] }
     }
 
+    /// 全局搜索一页结果:songs 已按 id 去重,rawCount 为接口本页原始
+    /// 条数(续拉 offset 按它推进,去重不影响分页),total 为总条数
+    /// (接口缺失时为 nil,上层按本页是否满页判断还有没有下一页)。
+    struct SearchPage {
+        let songs: [NeteaseSong]
+        let rawCount: Int
+        let total: Int?
+    }
+
     /// 关键词搜索单曲（cloudsearch，type=1）。返回结构与喜欢列表一致
     /// （ar/al/dt），直接复用 parseSong，播放/歌词/上报走现有链路。
-    func searchSongs(keyword: String, limit: Int = 30) async throws -> [NeteaseSong] {
+    func searchSongs(keyword: String, limit: Int = 30, offset: Int = 0) async throws -> SearchPage {
         let res = try await post(path: "/cloudsearch/get/web",
                                  body: ["s": keyword, "type": 1, "limit": limit,
-                                        "offset": 0, "total": true])
+                                        "offset": offset, "total": true])
         let result = res["result"] as? [String: Any]
         let songs = result?["songs"] as? [[String: Any]] ?? []
+        let total = (result?["songCount"] as? Int)
+            ?? (result?["songCount"] as? NSNumber)?.intValue
         var seen = Set<Int>()
-        return songs.compactMap(parseSong).filter { seen.insert($0.id).inserted }
+        let parsed = songs.compactMap(parseSong).filter { seen.insert($0.id).inserted }
+        return SearchPage(songs: parsed, rawCount: songs.count, total: total)
     }
 
     func fetchSongURL(id: Int) async throws -> SongPlaybackSource? {

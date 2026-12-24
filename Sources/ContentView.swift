@@ -32,21 +32,45 @@ struct ContentView: View {
     /// 不持久化,退出搜索回默认。
     @State private var isGlobalSearch = false
     @State private var searchTask: Task<Void, Never>?
+    /// 新一轮搜索结果令牌:首批结果应用时递增,轮播据此重置中心;
+    /// 续拉追加不递增,中心不跳。
+    @State private var searchGeneration = 0
+    /// 全局搜索结果缓存(关键词 -> 已拉到的全部结果含续拉页),
+    /// 同一关键词重复搜秒出,不再请求接口。
+    @State private var globalSearchCache: [String: GlobalSearchCacheEntry] = [:]
+    /// 当前全局搜索的分页状态(关键词/下一页 offset/是否还有更多)。
+    @State private var globalKeyword = ""
+    @State private var globalNextOffset = 0
+    @State private var globalHasMore = false
+    @State private var isLoadingMoreGlobal = false
+    @State private var loadMoreTask: Task<Void, Never>?
+    /// 续拉失败冷却:失败后 10 秒内不再自动续拉,静默保留现有结果。
+    @State private var loadMoreFailedAt: Date?
     @FocusState private var searchFieldFocused: Bool
 
-    /// 搜索态且有结果时轮播显示搜索结果,否则显示喜欢列表。
+    private struct GlobalSearchCacheEntry {
+        var songs: [NeteaseSong]
+        var nextOffset: Int
+        var hasMore: Bool
+    }
+
+    /// 有关键词的搜索态就显示搜索结果(可为空,不闪回歌单);
+    /// 关键词为空时回歌单浏览。新结果到达前保留旧结果,不闪。
+    private var hasSearchKeyword: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     private var displayAlbums: [NeteaseAlbum] {
-        isSearchMode && !store.searchSongs.isEmpty ? store.searchAlbums : store.albums
+        effectiveSearchMode ? store.searchAlbums : store.albums
     }
     private var effectiveSearchMode: Bool {
-        isSearchMode && !store.searchSongs.isEmpty
+        isSearchMode && hasSearchKeyword
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if store.albums.isEmpty {
+            if store.albums.isEmpty && !effectiveSearchMode {
                 VStack(spacing: 16) {
                     if store.isLoading {
                         ThinkingOrb(state: .searching, size: .px64, theme: .dark)
@@ -66,7 +90,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, onUserInteraction: { hideSearchField(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { hideSearchField(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
             }
@@ -471,21 +495,17 @@ struct ContentView: View {
                 }
             } label: {
                 Text("全局")
-                    .font(.system(size: 13, weight: isGlobalSearch ? .semibold : .regular))
-                    .foregroundColor(isGlobalSearch ? .black : .white.opacity(0.65))
+                    .font(.system(size: 13, weight: isGlobalSearch ? .bold : .regular))
+                    .foregroundColor(isGlobalSearch ? .white : .white.opacity(0.55))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     .background {
-                        // 选中:白色玻璃底+黑字(与设置分段按钮选中态一致);
-                        // 未选:透明底+白色半透明字。
-                        if isGlobalSearch {
-                            Capsule().fill(
-                                LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
-                                               startPoint: .top, endPoint: .bottom))
-                        } else {
-                            Capsule().fill(Color.white.opacity(0.10))
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                        }
+                        // 始终透明底:选中靠白色加粗字+更亮描边区分,
+                        // 未选半透明字+淡描边。
+                        Capsule().fill(Color.clear)
+                            .overlay(Capsule().strokeBorder(
+                                Color.white.opacity(isGlobalSearch ? 0.9 : 0.25),
+                                lineWidth: isGlobalSearch ? 1.2 : 0.8))
                     }
                     .contentShape(Capsule())
             }
@@ -518,6 +538,11 @@ struct ContentView: View {
     /// 点 ✕ 退出搜索:轮播回歌单,正在放的歌继续不中断。
     private func exitSearch() {
         searchTask?.cancel()
+        loadMoreTask?.cancel()
+        isLoadingMoreGlobal = false
+        globalKeyword = ""
+        globalNextOffset = 0
+        globalHasMore = false
         hideSearchField()
         isSearchMode = false
         isGlobalSearch = false
@@ -527,42 +552,103 @@ struct ContentView: View {
         scheduleImmersiveHide()
     }
 
-    /// 输入防抖约 500ms 自动搜,回车立即搜;无结果不弹文字提示,
-    /// 轮播保持现状(空结果时 displayAlbums 回退喜欢列表,不崩溃)。
+    /// 本地搜打字即出结果(无防抖);全局搜防抖约 500ms 防风控,
+    /// 回车/切换「全局」立即搜,缓存命中秒出。无结果不弹文字提示,
+    /// 轮播显示空结果不闪回歌单;新结果到达前保留旧结果。
     /// 范围按搜索框「全局」开关:没选本地匹配喜欢列表,选了走网易云搜索。
     private func scheduleSearch(_ text: String, immediate: Bool = false) {
         searchTask?.cancel()
+        loadMoreTask?.cancel()
+        isLoadingMoreGlobal = false
         let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isSearchMode else { return }
         if keyword.isEmpty {
+            // 清空关键词回歌单浏览(displayAlbums 自动切回),旧结果清掉,
+            // 下次输入不挂着上一轮结果。
             store.searchSongs = []
+            globalKeyword = ""
+            globalHasMore = false
             return
         }
-        let global = isGlobalSearch
+        if !isGlobalSearch {
+            globalKeyword = ""
+            globalHasMore = false
+            store.searchSongs = store.searchMyPlaylist(keyword: keyword)
+            searchGeneration += 1
+            return
+        }
+        // 全局:缓存命中(含已续拉的页)直接应用,不请求接口。
+        if let cached = globalSearchCache[keyword] {
+            globalKeyword = keyword
+            globalNextOffset = cached.nextOffset
+            globalHasMore = cached.hasMore
+            store.searchSongs = cached.songs
+            searchGeneration += 1
+            return
+        }
         searchTask = Task { @MainActor in
             if !immediate {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled else { return }
             }
-            if !global {
-                guard !Task.isCancelled, isSearchMode, isGlobalSearch == global,
-                      searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
-                else { return }
-                store.searchSongs = store.searchMyPlaylist(keyword: keyword)
-                return
-            }
             do {
-                let results = try await NeteaseAPI.shared.searchSongs(keyword: keyword)
-                guard !Task.isCancelled, isSearchMode, isGlobalSearch == global,
+                let page = try await NeteaseAPI.shared.searchSongs(keyword: keyword)
+                guard !Task.isCancelled, isSearchMode, isGlobalSearch,
                       searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
                 else { return }
-                store.searchSongs = results
+                let hasMore = page.total.map { page.rawCount < $0 }
+                    ?? (page.rawCount >= 30)
+                globalSearchCache[keyword] = GlobalSearchCacheEntry(
+                    songs: page.songs, nextOffset: page.rawCount, hasMore: hasMore)
+                globalKeyword = keyword
+                globalNextOffset = page.rawCount
+                globalHasMore = hasMore
+                store.searchSongs = page.songs
+                searchGeneration += 1
             } catch APIError.sessionExpired {
                 guard !Task.isCancelled else { return }
                 store.errorText = "登录已过期，请点左上角重新登录"
             } catch {
                 guard !Task.isCancelled else { return }
                 store.errorText = "搜索失败，请稍后再试"
+            }
+        }
+    }
+
+    /// 全局搜索续拉:轮播中心距尾部 ≤5 时按 offset 拉下一页追加去重,
+    /// 不递增 searchGeneration,中心不跳;无更多停止;失败静默保留
+    /// 现有结果并进入 10 秒冷却,不弹错刷屏。
+    private func loadMoreGlobalIfNeeded() {
+        guard isSearchMode, isGlobalSearch, globalHasMore, !isLoadingMoreGlobal,
+              !globalKeyword.isEmpty,
+              searchText.trimmingCharacters(in: .whitespacesAndNewlines) == globalKeyword
+        else { return }
+        if let failedAt = loadMoreFailedAt, Date().timeIntervalSince(failedAt) < 10 {
+            return
+        }
+        let keyword = globalKeyword
+        let offset = globalNextOffset
+        isLoadingMoreGlobal = true
+        loadMoreTask = Task { @MainActor in
+            defer { isLoadingMoreGlobal = false }
+            do {
+                let page = try await NeteaseAPI.shared.searchSongs(
+                    keyword: keyword, offset: offset)
+                guard !Task.isCancelled, isSearchMode, isGlobalSearch,
+                      globalKeyword == keyword, globalNextOffset == offset
+                else { return }
+                var seen = Set(store.searchSongs.map(\.id))
+                let appended = page.songs.filter { seen.insert($0.id).inserted }
+                store.searchSongs += appended
+                globalNextOffset = offset + page.rawCount
+                globalHasMore = page.rawCount > 0
+                    && (page.total.map { globalNextOffset < $0 } ?? (page.rawCount >= 30))
+                globalSearchCache[keyword] = GlobalSearchCacheEntry(
+                    songs: store.searchSongs,
+                    nextOffset: globalNextOffset, hasMore: globalHasMore)
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadMoreFailedAt = Date()
             }
         }
     }
@@ -639,7 +725,7 @@ struct ContentView: View {
                 guard store.uid == uid else { return }
                 store.markLikedRefreshFailed(uid: uid)
                 // 已有缓存内容时,后台刷新失败不打扰用户
-                if store.albums.isEmpty {
+                if store.albums.isEmpty && !effectiveSearchMode {
                     store.errorText = "加载失败:\(error.localizedDescription)"
                 }
             }

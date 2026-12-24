@@ -706,6 +706,11 @@ struct AlbumCarouselView: View {
     /// 搜索态:albums 为搜索结果。搜索态不写上次中心位置持久化,
     /// 避免污染歌单位置;点播队列为搜索结果顺序。
     var isSearchMode: Bool = false
+    /// 新一轮搜索结果令牌:变化表示新关键词/新范围的首批结果到达,
+    /// 中心重置到首条;续拉追加不改令牌,中心不跳。
+    var searchGeneration: Int = 0
+    /// 搜索态中心距尾部 ≤5 时回调,上层据此续拉下一页(全局搜索)。
+    var onNearEnd: () -> Void = {}
     var onUserInteraction: () -> Void = {}
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
@@ -726,6 +731,9 @@ struct AlbumCarouselView: View {
     @State private var prefetchTask: Task<Void, Never>?
     /// 中心封面单击/双击消歧:单击动作延迟 0.32 秒待确认不是双击,
     /// 双击则取消单击动作改切歌词,不会误触发播放/暂停。
+    /// 已处理过的搜索令牌:空结果->有结果分支重现时 onChange 不一定
+    /// 触发,onAppear 靠它判断要不要重置中心;普通重现不跳位置。
+    @State private var lastSeenSearchGeneration = -1
     @State private var lastCenterTap = Date.distantPast
     @State private var pendingCenterTap: Task<Void, Never>?
 
@@ -735,6 +743,8 @@ struct AlbumCarouselView: View {
          isImmersive: Bool = false,
          showLyrics: Binding<Bool>,
          isSearchMode: Bool = false,
+         searchGeneration: Int = 0,
+         onNearEnd: @escaping () -> Void = {},
          onUserInteraction: @escaping () -> Void = {},
          onLyricsToggle: @escaping () -> Void = {}) {
         self.albums = albums
@@ -743,6 +753,8 @@ struct AlbumCarouselView: View {
         self.isImmersive = isImmersive
         self._showLyrics = showLyrics
         self.isSearchMode = isSearchMode
+        self.searchGeneration = searchGeneration
+        self.onNearEnd = onNearEnd
         self.onUserInteraction = onUserInteraction
         self.onLyricsToggle = onLyricsToggle
         // 首次渲染就定位到上次退出的中心封面,不先闪首页再跳;
@@ -843,12 +855,25 @@ struct AlbumCarouselView: View {
             }
             .clipped()
             .onAppear {
-                syncPos()
+                if isSearchMode {
+                    if lastSeenSearchGeneration != searchGeneration {
+                        // 从空结果切到有结果时本分支重新出现,onChange 令牌
+                        // 不一定触发,这里直接定位首条结果,不走歌单位置恢复。
+                        lastSeenSearchGeneration = searchGeneration
+                        pos = 0
+                        center = 0
+                        prefetch(around: 0)
+                    }
+                    notifyNearEndIfNeeded()
+                } else {
+                    syncPos()
+                }
                 SwipeFeedback.prepare()
                 CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
             }
             .onChange(of: center) { newCenter in
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
+                notifyNearEndIfNeeded()
             }
             .onDisappear {
                 snapTask?.cancel(); prefetchTask?.cancel()
@@ -868,19 +893,33 @@ struct AlbumCarouselView: View {
                 animateTo(idx)
             }
             .onChange(of: locateTick) { _ in locateCurrent() }
-            .onChange(of: albums) { _ in
-                // 搜索结果到达/更换:中心重置到首条结果。
+            .onChange(of: searchGeneration) { generation in
+                lastSeenSearchGeneration = generation
+                // 新一轮搜索结果到达:中心重置到首条结果。
+                // 续拉追加只变 albums 不变令牌,不会走到这里、中心不跳。
                 guard isSearchMode, !albums.isEmpty else { return }
                 snapTask?.cancel()
                 pos = 0
                 center = 0
                 prefetch(around: 0)
+                notifyNearEndIfNeeded()
+            }
+            .onChange(of: albums) { _ in
+                // 续拉追加后若仍贴近尾部(如整页去重后条数没涨),再报一次;
+                // 上层有在拉/无更多/失败冷却守卫,不会重复请求。
+                notifyNearEndIfNeeded()
             }
             .onChange(of: isSearchMode) { searching in
                 // 退出搜索回歌单:恢复到当前歌曲或上次中心位置。
                 if !searching { syncPos() }
             }
         }
+    }
+
+    /// 搜索态中心距尾部 ≤5 时通知上层续拉;非搜索态不报。
+    private func notifyNearEndIfNeeded() {
+        guard isSearchMode, !albums.isEmpty, albums.count - 1 - center <= 5 else { return }
+        onNearEnd()
     }
 
     /// 密集版左右各可见 5-6 张,渲染范围扩大到 ±7,
