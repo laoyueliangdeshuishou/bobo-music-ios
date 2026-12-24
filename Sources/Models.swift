@@ -128,12 +128,23 @@ final class AppStore: ObservableObject {
     }
 
     /// 本地搜索归一化索引:歌单约数千首,歌名/歌手/专辑的归一化结果
-    /// 只算一次并缓存,songs 变化时失效,避免每次按键对全歌单重复 folding。
+    /// 与拼音全拼/首字母只算一次并缓存,songs 变化时失效,避免每次
+    /// 按键对全歌单重复 folding 与拼音转换,保证打字即出不卡。
     private struct SearchIndexEntry {
         let song: NeteaseSong
         let name: String
         let artist: String
         let album: String
+        /// 拼音全拼(无空格无声调),如晴天 -> qingtian;英文原样并入。
+        let namePinyin: String
+        let artistPinyin: String
+        let albumPinyin: String
+        /// 拼音首字母串,如周杰伦 -> zjl,晴天 -> qt。
+        let nameInitials: String
+        let artistInitials: String
+        let albumInitials: String
+        /// 英文容错的候选词:原文拉丁词 + 拼音音节/全拼。
+        let latinWords: [String]
     }
     private var searchIndex: [SearchIndexEntry]?
 
@@ -146,10 +157,110 @@ final class AppStore: ObservableObject {
             locale: nil)
     }
 
+    /// 拼音形态:原生 CFStringTransform 汉字转拼音再去声调,不引第三方库。
+    /// 输入为已归一化字段;音节以空格分隔,全拼为音节连写,首字母为
+    /// 每音节首字母连写。英文/数字原样保留为音节。
+    private static func pinyinForms(_ normalized: String)
+        -> (full: String, initials: String, syllables: [String]) {
+        let mutable = NSMutableString(string: normalized)
+        CFStringTransform(mutable as CFMutableString, nil,
+                          kCFStringTransformMandarinLatin, false)
+        CFStringTransform(mutable as CFMutableString, nil,
+                          kCFStringTransformStripDiacritics, false)
+        let syllables = (mutable as String).lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        return (full: syllables.joined(),
+                initials: syllables.compactMap { $0.first }
+                    .map(String.init).joined(),
+                syllables: syllables)
+    }
+
+    /// 跳字(子序列)匹配:token 的字符按顺序出现在 target 中即命中,
+    /// 如 qtn 命中 qingtian、周伦命中周杰伦。
+    private static func isSubsequence(_ token: String, of target: String) -> Bool {
+        guard token.count <= target.count else { return false }
+        var index = target.startIndex
+        for ch in token {
+            var found = false
+            while index < target.endIndex {
+                let current = target[index]
+                index = target.index(after: index)
+                if current == ch { found = true; break }
+            }
+            if !found { return false }
+        }
+        return true
+    }
+
+    /// 有界编辑距离:只判是否在 limit 内,行最小值超限即提前放弃,
+    /// 全歌单逐词比对也不拖慢打字。
+    private static func editDistanceWithin(_ token: String, _ word: String,
+                                           limit: Int) -> Bool {
+        let a = Array(token)
+        let b = Array(word)
+        guard abs(a.count - b.count) <= limit else { return false }
+        var prev = Array(0...b.count)
+        var cur = [Int](repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            cur[0] = i
+            var rowMin = cur[0]
+            for j in 1...b.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                             prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+                rowMin = min(rowMin, cur[j])
+            }
+            if rowMin > limit { return false }
+            swap(&prev, &cur)
+        }
+        return prev[b.count] <= limit
+    }
+
+    /// 单个查询词对一条索引的模糊等级(精确命中不走这里):
+    /// 1 拼音全拼前缀 > 2 拼音包含/首字母 > 3 跳字 > 4 英文编辑距离。
+    /// 无模糊命中返回 nil。中文打错字不强求,只有跳字能兜。
+    private static func fuzzyLevel(token: String,
+                                   entry: SearchIndexEntry) -> Int? {
+        let isLatinToken = token.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber)
+        }
+        let pinyins = [entry.namePinyin, entry.artistPinyin, entry.albumPinyin]
+        if isLatinToken {
+            if pinyins.contains(where: { $0.hasPrefix(token) }) { return 1 }
+            let initials = [entry.nameInitials, entry.artistInitials,
+                            entry.albumInitials]
+            if pinyins.contains(where: { $0.contains(token) })
+                || initials.contains(where: { $0.contains(token) }) {
+                return 2
+            }
+        }
+        if isSubsequence(token, of: entry.name)
+            || isSubsequence(token, of: entry.artist)
+            || isSubsequence(token, of: entry.album)
+            || (isLatinToken && pinyins.contains {
+                isSubsequence(token, of: $0)
+            }) {
+            return 3
+        }
+        if isLatinToken, token.count >= 4 {
+            let limit = token.count >= 7 ? 2 : 1
+            if entry.latinWords.contains(where: {
+                editDistanceWithin(token, $0, limit: limit)
+            }) {
+                return 4
+            }
+        }
+        return nil
+    }
+
     /// 我的歌单本地搜索:空格分词多关键词 AND(每个词都要在歌名/歌手/
     /// 专辑任一字段命中,如「周杰伦 晴天」),归一化后匹配(繁简/全半角/
-    /// 大小写/音调不敏感)。排序:歌名精确或前缀 > 歌名全命中 >
-    /// 歌名+歌手命中 > 含专辑命中,同级保持歌单原顺序,按 id 去重。
+    /// 大小写/音调不敏感)。精确命中之外有模糊层:拼音全拼/首字母
+    /// (qingtian、qt、zjl)、跳字(qtn)、英文编辑距离容错,每个词独立
+    /// 判定精确或模糊,全部命中才入选。排序:精确永远在模糊前面
+    /// (歌名精确或前缀 > 歌名全命中 > 歌名+歌手命中 > 含专辑命中 >
+    /// 拼音前缀 > 拼音包含/首字母 > 跳字 > 编辑距离),多词以最差词
+    /// 等级为准,同级保持歌单原顺序,按 id 去重。
     /// 无匹配返回空数组(界面不弹文字提示)。
     func searchMyPlaylist(keyword: String) -> [NeteaseSong] {
         let tokens = Self.normalizedForSearch(keyword)
@@ -157,12 +268,47 @@ final class AppStore: ObservableObject {
             .map(String.init)
         guard !tokens.isEmpty else { return [] }
         if searchIndex == nil {
+            // 歌手/专辑大量重复,拼音形态按字段串缓存,只算一次。
+            var formsCache: [String: (full: String, initials: String,
+                                       syllables: [String])] = [:]
+            func forms(_ normalized: String)
+                -> (full: String, initials: String, syllables: [String]) {
+                if let cached = formsCache[normalized] { return cached }
+                let made = Self.pinyinForms(normalized)
+                formsCache[normalized] = made
+                return made
+            }
             searchIndex = songs.map { song in
-                SearchIndexEntry(
+                let name = Self.normalizedForSearch(song.name)
+                let artist = Self.normalizedForSearch(song.artist)
+                let album = Self.normalizedForSearch(song.albumName)
+                let nameForms = forms(name)
+                let artistForms = forms(artist)
+                let albumForms = forms(album)
+                var words = Set<String>()
+                for field in [name, artist, album] {
+                    for word in field.split(
+                        whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    where word.count >= 3 && word.allSatisfy({
+                        $0.isASCII && ($0.isLetter || $0.isNumber)
+                    }) {
+                        words.insert(String(word))
+                    }
+                }
+                for form in [nameForms, artistForms, albumForms] {
+                    words.formUnion(form.syllables.filter { $0.count >= 3 })
+                    if form.full.count >= 3 { words.insert(form.full) }
+                }
+                return SearchIndexEntry(
                     song: song,
-                    name: Self.normalizedForSearch(song.name),
-                    artist: Self.normalizedForSearch(song.artist),
-                    album: Self.normalizedForSearch(song.albumName))
+                    name: name, artist: artist, album: album,
+                    namePinyin: nameForms.full,
+                    artistPinyin: artistForms.full,
+                    albumPinyin: albumForms.full,
+                    nameInitials: nameForms.initials,
+                    artistInitials: artistForms.initials,
+                    albumInitials: albumForms.initials,
+                    latinWords: Array(words))
             }
         }
         guard let index = searchIndex else { return [] }
@@ -174,19 +320,31 @@ final class AppStore: ObservableObject {
             var allInName = true
             var allInNameOrArtist = true
             var matched = true
+            /// 最差的模糊等级;全词精确时为 nil,走原精确分级。
+            var worstFuzzy: Int?
             for token in tokens {
                 let inName = entry.name.contains(token)
                 let inArtist = inName || entry.artist.contains(token)
-                if !inName { allInName = false }
-                if !inArtist { allInNameOrArtist = false }
-                if !inArtist, !entry.album.contains(token) {
+                if inArtist || entry.album.contains(token) {
+                    if !inName { allInName = false }
+                    if !inArtist { allInNameOrArtist = false }
+                    continue
+                }
+                allInName = false
+                allInNameOrArtist = false
+                guard let level = Self.fuzzyLevel(token: token,
+                                                  entry: entry) else {
                     matched = false
                     break
                 }
+                worstFuzzy = max(worstFuzzy ?? level, level)
             }
             guard matched else { continue }
             let tier: Int
-            if entry.name == joined || entry.name.hasPrefix(joined)
+            if let worstFuzzy {
+                // 模糊整体排在全部精确等级(0-3)之后,内部按等级。
+                tier = 3 + worstFuzzy
+            } else if entry.name == joined || entry.name.hasPrefix(joined)
                 || (allInName && entry.name.hasPrefix(tokens[0])) {
                 tier = 0
             } else if allInName {
