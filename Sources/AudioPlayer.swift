@@ -3,14 +3,27 @@ import Combine
 import MediaPlayer
 import UIKit
 
+/// 播放进度时钟:每 0.5 秒更新一次,只让进度条/歌词等小视图观察。
+/// 若挂在 AudioPlayer 上,ContentView/轮播/播放栏整体观察 player 时
+/// 每次进度更新都会牵连整页重绘,是全程一卡一卡的主因之一。
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var currentTime: Double = 0
+}
+
 @MainActor
 final class AudioPlayer: ObservableObject {
     static let shared = AudioPlayer()
 
     @Published private(set) var isPlaying = false
     @Published private(set) var isStopped = true
-    @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
+    /// 进度单独发布,观察范围隔离到进度小视图(见 PlaybackClock)。
+    let clock = PlaybackClock()
+    private(set) var currentTime: Double {
+        get { clock.currentTime }
+        set { clock.currentTime = newValue }
+    }
 
     // 媒体服务重置后旧播放器失效，须能整体重建，故为 var
     private var player = AVPlayer()

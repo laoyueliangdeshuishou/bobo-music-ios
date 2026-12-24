@@ -1,13 +1,13 @@
 import Foundation
 
-struct NeteaseAlbum: Identifiable, Hashable, Codable {
+struct NeteaseAlbum: Identifiable, Hashable, Codable, Sendable {
     let id: Int
     let name: String
     let coverUrl: String
     let artist: String
 }
 
-struct NeteaseSong: Identifiable, Hashable, Codable {
+struct NeteaseSong: Identifiable, Hashable, Codable, Sendable {
     let id: Int
     let name: String
     let artist: String
@@ -45,18 +45,22 @@ final class AppStore: ObservableObject {
     @Published var uid = 0
     @Published var albums: [NeteaseAlbum] = []
     @Published var songs: [NeteaseSong] = [] {
-        didSet { searchIndex = nil }
+        didSet { rebuildSearchIndexInBackground() }
     }
     /// 搜索结果:搜索态下轮播数据源切到这里,退出切回喜欢列表。
-    @Published var searchSongs: [NeteaseSong] = []
-    var searchAlbums: [NeteaseAlbum] {
-        var seen = Set<Int>()
-        return searchSongs.compactMap { s in
-            seen.insert(s.id).inserted
-                ? NeteaseAlbum(id: s.id, name: s.name, coverUrl: s.albumCoverUrl, artist: s.artist)
-                : nil
+    @Published var searchSongs: [NeteaseSong] = [] {
+        didSet {
+            // 搜索封面列表只在结果变化时算一次,不再每次界面重绘
+            // 都对结果全量去重重建数组。
+            var seen = Set<Int>()
+            searchAlbums = searchSongs.compactMap { s in
+                seen.insert(s.id).inserted
+                    ? NeteaseAlbum(id: s.id, name: s.name, coverUrl: s.albumCoverUrl, artist: s.artist)
+                    : nil
+            }
         }
     }
+    @Published private(set) var searchAlbums: [NeteaseAlbum] = []
     /// 当前播放队列:从搜索结果点播时为搜索顺序,从歌单点播时为喜欢
     /// 列表;上一首/下一首/自动下一首/预加载都按它走。当前歌曲不在
     /// 队列里时回退喜欢列表。
@@ -130,7 +134,7 @@ final class AppStore: ObservableObject {
     /// 本地搜索归一化索引:歌单约数千首,歌名/歌手/专辑的归一化结果
     /// 与拼音全拼/首字母只算一次并缓存,songs 变化时失效,避免每次
     /// 按键对全歌单重复 folding 与拼音转换,保证打字即出不卡。
-    private struct SearchIndexEntry {
+    private struct SearchIndexEntry: Sendable {
         let song: NeteaseSong
         let name: String
         let artist: String
@@ -147,9 +151,32 @@ final class AppStore: ObservableObject {
         let latinWords: [String]
     }
     private var searchIndex: [SearchIndexEntry]?
+    /// 后台建索引任务与代次:歌单变化即在后台预建拼音索引,
+    /// 首次搜索不用在主线程同步算数千首的 CFStringTransform;
+    /// 代次防止旧歌单的索引覆盖新歌单。
+    private var searchIndexTask: Task<[SearchIndexEntry], Never>?
+    private var searchIndexGeneration = 0
+
+    private func rebuildSearchIndexInBackground() {
+        searchIndexGeneration += 1
+        let generation = searchIndexGeneration
+        let list = songs
+        searchIndex = nil
+        searchIndexTask?.cancel()
+        guard !list.isEmpty else { searchIndexTask = nil; return }
+        let task = Task.detached(priority: .utility) {
+            Self.buildSearchIndex(list)
+        }
+        searchIndexTask = task
+        Task { @MainActor [weak self] in
+            let index = await task.value
+            guard let self, self.searchIndexGeneration == generation else { return }
+            self.searchIndex = index
+        }
+    }
 
     /// 归一化:繁转简 + 大小写/全半角/音调符号 folding,查询词与字段同口径。
-    private static func normalizedForSearch(_ text: String) -> String {
+    private nonisolated static func normalizedForSearch(_ text: String) -> String {
         let simplified = text.applyingTransform(
             StringTransform(rawValue: "Traditional-Simplified"), reverse: false) ?? text
         return simplified.folding(
@@ -160,7 +187,7 @@ final class AppStore: ObservableObject {
     /// 拼音形态:原生 CFStringTransform 汉字转拼音再去声调,不引第三方库。
     /// 输入为已归一化字段;音节以空格分隔,全拼为音节连写,首字母为
     /// 每音节首字母连写。英文/数字原样保留为音节。
-    private static func pinyinForms(_ normalized: String)
+    private nonisolated static func pinyinForms(_ normalized: String)
         -> (full: String, initials: String, syllables: [String]) {
         let mutable = NSMutableString(string: normalized)
         CFStringTransform(mutable as CFMutableString, nil,
@@ -178,7 +205,7 @@ final class AppStore: ObservableObject {
 
     /// 跳字(子序列)匹配:token 的字符按顺序出现在 target 中即命中,
     /// 如 qtn 命中 qingtian、周伦命中周杰伦。
-    private static func isSubsequence(_ token: String, of target: String) -> Bool {
+    private nonisolated static func isSubsequence(_ token: String, of target: String) -> Bool {
         guard token.count <= target.count else { return false }
         var index = target.startIndex
         for ch in token {
@@ -195,7 +222,7 @@ final class AppStore: ObservableObject {
 
     /// 有界编辑距离:只判是否在 limit 内,行最小值超限即提前放弃,
     /// 全歌单逐词比对也不拖慢打字。
-    private static func editDistanceWithin(_ token: String, _ word: String,
+    private nonisolated static func editDistanceWithin(_ token: String, _ word: String,
                                            limit: Int) -> Bool {
         let a = Array(token)
         let b = Array(word)
@@ -219,7 +246,7 @@ final class AppStore: ObservableObject {
     /// 单个查询词对一条索引的模糊等级(精确命中不走这里):
     /// 1 拼音全拼前缀 > 2 拼音包含/首字母 > 3 跳字 > 4 英文编辑距离。
     /// 无模糊命中返回 nil。中文打错字不强求,只有跳字能兜。
-    private static func fuzzyLevel(token: String,
+    private nonisolated static func fuzzyLevel(token: String,
                                    entry: SearchIndexEntry) -> Int? {
         let isLatinToken = token.allSatisfy {
             $0.isASCII && ($0.isLetter || $0.isNumber)
@@ -262,100 +289,130 @@ final class AppStore: ObservableObject {
     /// 拼音前缀 > 拼音包含/首字母 > 跳字 > 编辑距离),多词以最差词
     /// 等级为准,同级保持歌单原顺序,按 id 去重。
     /// 无匹配返回空数组(界面不弹文字提示)。
-    func searchMyPlaylist(keyword: String) -> [NeteaseSong] {
+    func searchMyPlaylist(keyword: String) async -> [NeteaseSong] {
         let tokens = Self.normalizedForSearch(keyword)
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
         guard !tokens.isEmpty else { return [] }
-        if searchIndex == nil {
-            // 歌手/专辑大量重复,拼音形态按字段串缓存,只算一次。
-            var formsCache: [String: (full: String, initials: String,
-                                       syllables: [String])] = [:]
-            func forms(_ normalized: String)
-                -> (full: String, initials: String, syllables: [String]) {
-                if let cached = formsCache[normalized] { return cached }
-                let made = Self.pinyinForms(normalized)
-                formsCache[normalized] = made
-                return made
-            }
-            searchIndex = songs.map { song in
-                let name = Self.normalizedForSearch(song.name)
-                let artist = Self.normalizedForSearch(song.artist)
-                let album = Self.normalizedForSearch(song.albumName)
-                let nameForms = forms(name)
-                let artistForms = forms(artist)
-                let albumForms = forms(album)
-                var words = Set<String>()
-                for field in [name, artist, album] {
-                    for word in field.split(
-                        whereSeparator: { !$0.isLetter && !$0.isNumber })
-                    where word.count >= 3 && word.allSatisfy({
-                        $0.isASCII && ($0.isLetter || $0.isNumber)
-                    }) {
-                        words.insert(String(word))
-                    }
-                }
-                for form in [nameForms, artistForms, albumForms] {
-                    words.formUnion(form.syllables.filter { $0.count >= 3 })
-                    if form.full.count >= 3 { words.insert(form.full) }
-                }
-                return SearchIndexEntry(
-                    song: song,
-                    name: name, artist: artist, album: album,
-                    namePinyin: nameForms.full,
-                    artistPinyin: artistForms.full,
-                    albumPinyin: albumForms.full,
-                    nameInitials: nameForms.initials,
-                    artistInitials: artistForms.initials,
-                    albumInitials: albumForms.initials,
-                    latinWords: Array(words))
-            }
-        }
-        guard let index = searchIndex else { return [] }
-        let joined = tokens.joined(separator: " ")
-        var seen = Set<Int>()
-        var ranked: [(Int, Int, NeteaseSong)] = []
-        for (position, entry) in index.enumerated() {
-            guard seen.insert(entry.song.id).inserted else { continue }
-            var allInName = true
-            var allInNameOrArtist = true
-            var matched = true
-            /// 最差的模糊等级;全词精确时为 nil,走原精确分级。
-            var worstFuzzy: Int?
-            for token in tokens {
-                let inName = entry.name.contains(token)
-                let inArtist = inName || entry.artist.contains(token)
-                if inArtist || entry.album.contains(token) {
-                    if !inName { allInName = false }
-                    if !inArtist { allInNameOrArtist = false }
-                    continue
-                }
-                allInName = false
-                allInNameOrArtist = false
-                guard let level = Self.fuzzyLevel(token: token,
-                                                  entry: entry) else {
-                    matched = false
-                    break
-                }
-                worstFuzzy = max(worstFuzzy ?? level, level)
-            }
-            guard matched else { continue }
-            let tier: Int
-            if let worstFuzzy {
-                // 模糊整体排在全部精确等级(0-3)之后,内部按等级。
-                tier = 3 + worstFuzzy
-            } else if entry.name == joined || entry.name.hasPrefix(joined)
-                || (allInName && entry.name.hasPrefix(tokens[0])) {
-                tier = 0
-            } else if allInName {
-                tier = 1
-            } else if allInNameOrArtist {
-                tier = 2
+        // 索引未就绪时等后台构建完成(不阻塞主线程,界面不顿);
+        // 扫描本身也放后台逐字全量跑,打字不卡。歌单中途变化则
+        // 用新索引重跑一次,结果口径与排序与原来完全一致。
+        while true {
+            let generation = searchIndexGeneration
+            let index: [SearchIndexEntry]
+            if let ready = searchIndex {
+                index = ready
+            } else if let task = searchIndexTask {
+                index = await task.value
+                if searchIndexGeneration == generation { searchIndex = index }
             } else {
-                tier = 3
+                return []
             }
-            ranked.append((tier, position, entry.song))
+            let results = await Task.detached(priority: .userInitiated) {
+                Self.rankSearchResults(index: index, tokens: tokens)
+            }.value
+            if searchIndexGeneration == generation { return results }
         }
+    }
+
+    /// 后台构建归一+拼音索引:歌手/专辑大量重复,拼音形态按字段串
+    /// 缓存只算一次。纯计算不碰界面状态,可在后台线程跑。
+    private nonisolated static func buildSearchIndex(
+        _ songs: [NeteaseSong]
+    ) -> [SearchIndexEntry] {
+        // 歌手/专辑大量重复,拼音形态按字段串缓存,只算一次。
+        var formsCache: [String: (full: String, initials: String,
+                                   syllables: [String])] = [:]
+        func forms(_ normalized: String)
+            -> (full: String, initials: String, syllables: [String]) {
+            if let cached = formsCache[normalized] { return cached }
+            let made = Self.pinyinForms(normalized)
+            formsCache[normalized] = made
+            return made
+        }
+        return songs.map { song in
+            let name = Self.normalizedForSearch(song.name)
+            let artist = Self.normalizedForSearch(song.artist)
+            let album = Self.normalizedForSearch(song.albumName)
+            let nameForms = forms(name)
+            let artistForms = forms(artist)
+            let albumForms = forms(album)
+            var words = Set<String>()
+            for field in [name, artist, album] {
+                for word in field.split(
+                    whereSeparator: { !$0.isLetter && !$0.isNumber })
+                where word.count >= 3 && word.allSatisfy({
+                    $0.isASCII && ($0.isLetter || $0.isNumber)
+                }) {
+                    words.insert(String(word))
+                }
+            }
+            for form in [nameForms, artistForms, albumForms] {
+                words.formUnion(form.syllables.filter { $0.count >= 3 })
+                if form.full.count >= 3 { words.insert(form.full) }
+            }
+            return SearchIndexEntry(
+                song: song,
+                name: name, artist: artist, album: album,
+                namePinyin: nameForms.full,
+                artistPinyin: artistForms.full,
+                albumPinyin: albumForms.full,
+                nameInitials: nameForms.initials,
+                artistInitials: artistForms.initials,
+                albumInitials: albumForms.initials,
+                latinWords: Array(words))
+        }
+    }
+
+    /// 后台扫描排序:精确等级 0-3 永远在模糊 4-7 前面,多词以最差
+    /// 词等级为准,同级保持歌单原顺序,按 id 去重(与原实现一致)。
+    private nonisolated static func rankSearchResults(
+        index: [SearchIndexEntry], tokens: [String]
+    ) -> [NeteaseSong] {
+    let joined = tokens.joined(separator: " ")
+    var seen = Set<Int>()
+    var ranked: [(Int, Int, NeteaseSong)] = []
+    for (position, entry) in index.enumerated() {
+        guard seen.insert(entry.song.id).inserted else { continue }
+        var allInName = true
+        var allInNameOrArtist = true
+        var matched = true
+        /// 最差的模糊等级;全词精确时为 nil,走原精确分级。
+        var worstFuzzy: Int?
+        for token in tokens {
+            let inName = entry.name.contains(token)
+            let inArtist = inName || entry.artist.contains(token)
+            if inArtist || entry.album.contains(token) {
+                if !inName { allInName = false }
+                if !inArtist { allInNameOrArtist = false }
+                continue
+            }
+            allInName = false
+            allInNameOrArtist = false
+            guard let level = Self.fuzzyLevel(token: token,
+                                              entry: entry) else {
+                matched = false
+                break
+            }
+            worstFuzzy = max(worstFuzzy ?? level, level)
+        }
+        guard matched else { continue }
+        let tier: Int
+        if let worstFuzzy {
+            // 模糊整体排在全部精确等级(0-3)之后,内部按等级。
+            tier = 3 + worstFuzzy
+        } else if entry.name == joined || entry.name.hasPrefix(joined)
+            || (allInName && entry.name.hasPrefix(tokens[0])) {
+            tier = 0
+        } else if allInName {
+            tier = 1
+        } else if allInNameOrArtist {
+            tier = 2
+        } else {
+            tier = 3
+        }
+        ranked.append((tier, position, entry.song))
+    }
         return ranked
             .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
             .map { $0.2 }

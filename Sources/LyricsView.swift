@@ -154,7 +154,7 @@ struct LyricsView: View {
     let song: NeteaseSong
     var onClose: () -> Void
 
-    @ObservedObject private var player = AudioPlayer.shared
+    @ObservedObject private var clock = AudioPlayer.shared.clock
     @State private var state: LyricsState = .loading
     @State private var lastManualScroll = Date.distantPast
     /// 点行 seek 与双击切回消歧：单击延迟 0.32 秒待确认不是双击，
@@ -204,7 +204,7 @@ struct LyricsView: View {
         pendingSeek = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 320_000_000)
             guard !Task.isCancelled else { return }
-            player.seek(to: time)
+            AudioPlayer.shared.seek(to: time)
         }
     }
 
@@ -259,7 +259,7 @@ struct LyricsView: View {
     private static let highlightLead: Double = 0.35
 
     private func currentIndex(in lines: [LyricLine]) -> Int {
-        let t = player.currentTime + Self.highlightLead
+        let t = clock.currentTime + Self.highlightLead
         var idx = 0
         for (i, line) in lines.enumerated() {
             if line.time <= t { idx = i } else { break }

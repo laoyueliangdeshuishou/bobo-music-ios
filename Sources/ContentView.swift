@@ -20,7 +20,10 @@ struct ContentView: View {
     @State private var immersiveUIHeldUntilDoubleTap = false
     /// 最近一次双击切换歌词的时间：同一次双击不再触发沉浸 UI 切换。
     @State private var lastLyricsToggle = Date.distantPast
-    @ObservedObject private var player = AudioPlayer.shared
+    /// 不整体观察 player:进度每 0.5 秒发布,若 ContentView 观察它,
+    /// 整页(含轮播)会被牵连重绘。这里只订阅 isPlaying 变化,
+    /// 其余状态在事件回调里直接读。
+    private let player = AudioPlayer.shared
     /// 搜索态:播放栏搜索图标旁出现 ✕,轮播显示搜索结果;
     /// 点 ✕ 才退出,播放中的搜索歌曲不中断。
     @State private var isSearchMode = false
@@ -270,7 +273,7 @@ struct ContentView: View {
                 scheduleImmersiveHide()
             }
         }
-        .onChange(of: player.isPlaying) { isPlaying in
+        .onReceive(player.$isPlaying) { isPlaying in
             if isPlaying { hideSearchField() }
             if isPlaying {
                 immersiveUIHeldUntilDoubleTap = false
@@ -615,8 +618,16 @@ struct ContentView: View {
         if !isGlobalSearch {
             globalKeyword = ""
             globalHasMore = false
-            store.searchSongs = store.searchMyPlaylist(keyword: keyword)
-            searchGeneration += 1
+            // 本地搜索在后台建索引/扫描,主线程不顿;结果回来时
+            // 校验关键词仍是当前输入,旧结果不覆盖新输入。
+            searchTask = Task { @MainActor in
+                let results = await store.searchMyPlaylist(keyword: keyword)
+                guard !Task.isCancelled, isSearchMode, !isGlobalSearch,
+                      searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
+                else { return }
+                store.searchSongs = results
+                searchGeneration += 1
+            }
             return
         }
         // 全局:缓存命中(含已续拉的页)直接应用,不请求接口。
@@ -983,8 +994,6 @@ struct NowPlayingBar: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var player = AudioPlayer.shared
-    @State private var isScrubbing = false
-    @State private var previewTime: Double = 0
     /// 黑胶唱片旋转角度累积：暂停时冻结当前角度，恢复时接着转，不跳变。
     @State private var discBaseAngle: Double = 0
     @State private var discStartDate: Date? = nil
@@ -999,10 +1008,6 @@ struct NowPlayingBar: View {
             && scenePhase == .active && !reduceMotion
     }
     private var coverSize: CGFloat { isCompactLandscape ? 43 : 50 }
-    private var total: Double { max(player.duration, 0.01) }
-    private var displayedTime: Double {
-        isScrubbing ? previewTime : min(max(player.currentTime, 0), total)
-    }
 
     var body: some View {
         Group {
@@ -1092,40 +1097,8 @@ struct NowPlayingBar: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
 
-                if isCompactLandscape {
-                    HStack(spacing: 7) {
-                        Text(Self.format(displayedTime))
-                            .font(.system(size: 8, weight: .regular, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.58))
-                            .fixedSize()
-                        progressControl
-                            .frame(maxWidth: .infinity)
-                        Text(Self.format(player.duration))
-                            .font(.system(size: 8, weight: .regular, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.58))
-                            .fixedSize()
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 10)
-                    .padding(.horizontal, 3)
-                } else {
-                    HStack(spacing: 8) {
-                        Text(Self.format(displayedTime))
-                            .font(.system(size: 9, weight: .regular, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.58))
-                            .frame(width: 30, alignment: .leading)
-                        progressControl
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 3)
-                        Text(Self.format(player.duration))
-                            .font(.system(size: 9, weight: .regular, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.58))
-                            .frame(width: 30, alignment: .trailing)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 12)
-                    .padding(.horizontal, 2)
-                }
+                GlassProgressRow(isCompactLandscape: isCompactLandscape,
+                                 duration: player.duration)
 
                 HStack(spacing: isCompactLandscape ? 10 : 16) {
                     searchButtons
@@ -1245,48 +1218,9 @@ struct NowPlayingBar: View {
         .padding(.bottom, isCompactLandscape ? 10 : 15)
         .frame(maxWidth: barMaxWidth)
         .background { GlassBarBackground(radius: 20) }
-        .overlay(alignment: .bottom) { edgeProgressControl }
+        .overlay(alignment: .bottom) { EdgeProgressControl(duration: player.duration) }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
-    }
-
-    /// 黑胶样式贴在栏底边的进度，可拖动跳转。
-    private var edgeProgressControl: some View {
-        GeometryReader { geometry in
-            let width = max(geometry.size.width, 1)
-            let progress = min(max(displayedTime / total, 0), 1)
-            ZStack(alignment: .bottomLeading) {
-                Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
-                Rectangle()
-                    .fill(Color.white)
-                    .frame(width: width * progress, height: 3)
-            }
-            .frame(height: 14, alignment: .bottom)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard player.duration > 0 else { return }
-                        isScrubbing = true
-                        previewTime = min(max(value.location.x / width, 0), 1) * total
-                    }
-                    .onEnded { value in
-                        guard player.duration > 0 else {
-                            isScrubbing = false
-                            return
-                        }
-                        let finalTime = min(max(value.location.x / width, 0), 1) * total
-                        previewTime = finalTime
-                        isScrubbing = false
-                        player.seek(to: finalTime)
-                    }
-            )
-            .accessibilityElement()
-            .accessibilityLabel("播放进度")
-            .accessibilityValue("\(Self.format(displayedTime)) / \(Self.format(player.duration))")
-        }
-        .frame(height: 14)
-        .disabled(player.duration <= 0)
     }
 
     // MARK: 悬浮胶囊
@@ -1316,25 +1250,17 @@ struct NowPlayingBar: View {
             searchButtons
             transportButton("backward.end.fill", size: 18, label: "上一首", width: 36) { store.playPrevious() }
 
-            ZStack {
-                Circle()
-                    .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
-                Circle()
-                    .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
-                    .stroke(Color.white,
-                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                Button { player.toggle() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+            CapsuleProgressRing(duration: player.duration) {
+            Button { player.toggle() } label: {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
             }
-            .frame(width: 48, height: 48)
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+            }
 
             transportButton("forward.end.fill", size: 18, label: "下一首", width: 36) { store.playNext() }
         }
@@ -1357,6 +1283,67 @@ struct NowPlayingBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+
+    static func format(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let s = Int(seconds)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+
+// MARK: - 进度小视图(只观察进度时钟,隔离 0.5 秒一次的进度刷新)
+
+/// 玻璃样式的时间+进度行:拖动状态自持,进度更新只重绘这一行,
+/// 不牵连播放栏本体、流光与轮播。视觉与原来完全一致。
+private struct GlassProgressRow: View {
+    let isCompactLandscape: Bool
+    let duration: Double
+    @ObservedObject private var clock = AudioPlayer.shared.clock
+    @State private var isScrubbing = false
+    @State private var previewTime: Double = 0
+
+    private var total: Double { max(duration, 0.01) }
+    private var displayedTime: Double {
+        isScrubbing ? previewTime : min(max(clock.currentTime, 0), total)
+    }
+
+    var body: some View {
+        if isCompactLandscape {
+            HStack(spacing: 7) {
+                Text(NowPlayingBar.format(displayedTime))
+                    .font(.system(size: 8, weight: .regular, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.58))
+                    .fixedSize()
+                progressControl
+                    .frame(maxWidth: .infinity)
+                Text(NowPlayingBar.format(duration))
+                    .font(.system(size: 8, weight: .regular, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.58))
+                    .fixedSize()
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 10)
+            .padding(.horizontal, 3)
+        } else {
+            HStack(spacing: 8) {
+                Text(NowPlayingBar.format(displayedTime))
+                    .font(.system(size: 9, weight: .regular, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.58))
+                    .frame(width: 30, alignment: .leading)
+                progressControl
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 3)
+                Text(NowPlayingBar.format(duration))
+                    .font(.system(size: 9, weight: .regular, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.58))
+                    .frame(width: 30, alignment: .trailing)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 12)
+            .padding(.horizontal, 2)
+        }
     }
 
     private var progressControl: some View {
@@ -1387,12 +1374,12 @@ struct NowPlayingBar: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        guard player.duration > 0 else { return }
+                        guard duration > 0 else { return }
                         isScrubbing = true
                         previewTime = min(max(value.location.x / width, 0), 1) * total
                     }
                     .onEnded { value in
-                        guard player.duration > 0 else {
+                        guard duration > 0 else {
                             isScrubbing = false
                             return
                         }
@@ -1400,20 +1387,88 @@ struct NowPlayingBar: View {
                         let finalTime = finalProgress * total
                         previewTime = finalTime
                         isScrubbing = false
-                        player.seek(to: finalTime)
+                        AudioPlayer.shared.seek(to: finalTime)
                     }
             )
             .accessibilityElement()
             .accessibilityLabel("播放进度")
-            .accessibilityValue("\(Self.format(displayedTime)) / \(Self.format(player.duration))")
+            .accessibilityValue("\(NowPlayingBar.format(displayedTime)) / \(NowPlayingBar.format(duration))")
         }
         .frame(height: isCompactLandscape ? 8 : 10)
-        .disabled(player.duration <= 0)
+        .disabled(duration <= 0)
+    }
+}
+
+/// 黑胶样式贴在栏底边的进度，可拖动跳转。只观察进度时钟。
+private struct EdgeProgressControl: View {
+    let duration: Double
+    @ObservedObject private var clock = AudioPlayer.shared.clock
+    @State private var isScrubbing = false
+    @State private var previewTime: Double = 0
+
+    private var total: Double { max(duration, 0.01) }
+    private var displayedTime: Double {
+        isScrubbing ? previewTime : min(max(clock.currentTime, 0), total)
     }
 
-    private static func format(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-        let s = Int(seconds)
-        return String(format: "%d:%02d", s / 60, s % 60)
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            let progress = min(max(displayedTime / total, 0), 1)
+            ZStack(alignment: .bottomLeading) {
+                Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
+                Rectangle()
+                    .fill(Color.white)
+                    .frame(width: width * progress, height: 3)
+            }
+            .frame(height: 14, alignment: .bottom)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard duration > 0 else { return }
+                        isScrubbing = true
+                        previewTime = min(max(value.location.x / width, 0), 1) * total
+                    }
+                    .onEnded { value in
+                        guard duration > 0 else {
+                            isScrubbing = false
+                            return
+                        }
+                        let finalTime = min(max(value.location.x / width, 0), 1) * total
+                        previewTime = finalTime
+                        isScrubbing = false
+                        AudioPlayer.shared.seek(to: finalTime)
+                    }
+            )
+            .accessibilityElement()
+            .accessibilityLabel("播放进度")
+            .accessibilityValue("\(NowPlayingBar.format(displayedTime)) / \(NowPlayingBar.format(duration))")
+        }
+        .frame(height: 14)
+        .disabled(duration <= 0)
+    }
+}
+
+/// 悬浮胶囊的环形进度+播放按钮:环只观察进度时钟。
+private struct CapsuleProgressRing<Content: View>: View {
+    let duration: Double
+    @ViewBuilder let content: () -> Content
+    @ObservedObject private var clock = AudioPlayer.shared.clock
+
+    var body: some View {
+        let total = max(duration, 0.01)
+        let displayedTime = min(max(clock.currentTime, 0), total)
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
+            Circle()
+                .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
+                .stroke(Color.white,
+                        style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            content()
+        }
+        .frame(width: 48, height: 48)
     }
 }
