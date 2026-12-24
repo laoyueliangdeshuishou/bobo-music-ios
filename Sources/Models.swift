@@ -41,7 +41,9 @@ final class AppStore: ObservableObject {
     @Published var avatarUrl = ""
     @Published var uid = 0
     @Published var albums: [NeteaseAlbum] = []
-    @Published var songs: [NeteaseSong] = []
+    @Published var songs: [NeteaseSong] = [] {
+        didSet { searchIndex = nil }
+    }
     /// 搜索结果:搜索态下轮播数据源切到这里,退出切回喜欢列表。
     @Published var searchSongs: [NeteaseSong] = []
     var searchAlbums: [NeteaseAlbum] {
@@ -122,24 +124,78 @@ final class AppStore: ObservableObject {
         didSet { UserDefaults.standard.set(playerBarStyle.rawValue, forKey: "bobo_player_bar_style") }
     }
 
-    /// 我的歌单本地搜索:在喜欢列表里按歌名/歌手/专辑名匹配,
-    /// 歌名命中优先于歌手、歌手优先于专辑,同级保持歌单原顺序;
-    /// 无匹配返回空数组(界面不弹文字提示,轮播保持现状)。
+    /// 本地搜索归一化索引:歌单约数千首,歌名/歌手/专辑的归一化结果
+    /// 只算一次并缓存,songs 变化时失效,避免每次按键对全歌单重复 folding。
+    private struct SearchIndexEntry {
+        let song: NeteaseSong
+        let name: String
+        let artist: String
+        let album: String
+    }
+    private var searchIndex: [SearchIndexEntry]?
+
+    /// 归一化:繁转简 + 大小写/全半角/音调符号 folding,查询词与字段同口径。
+    private static func normalizedForSearch(_ text: String) -> String {
+        let simplified = text.applyingTransform(
+            StringTransform(rawValue: "Traditional-Simplified"), reverse: false) ?? text
+        return simplified.folding(
+            options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+            locale: nil)
+    }
+
+    /// 我的歌单本地搜索:空格分词多关键词 AND(每个词都要在歌名/歌手/
+    /// 专辑任一字段命中,如「周杰伦 晴天」),归一化后匹配(繁简/全半角/
+    /// 大小写/音调不敏感)。排序:歌名精确或前缀 > 歌名全命中 >
+    /// 歌名+歌手命中 > 含专辑命中,同级保持歌单原顺序,按 id 去重。
+    /// 无匹配返回空数组(界面不弹文字提示)。
     func searchMyPlaylist(keyword: String) -> [NeteaseSong] {
-        let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return [] }
-        func rank(_ song: NeteaseSong) -> Int? {
-            if song.name.localizedCaseInsensitiveContains(key) { return 0 }
-            if song.artist.localizedCaseInsensitiveContains(key) { return 1 }
-            if song.albumName.localizedCaseInsensitiveContains(key) { return 2 }
-            return nil
-        }
-        var seen = Set<Int>()
-        return songs.enumerated()
-            .compactMap { index, song -> (Int, Int, NeteaseSong)? in
-                guard seen.insert(song.id).inserted, let r = rank(song) else { return nil }
-                return (r, index, song)
+        let tokens = Self.normalizedForSearch(keyword)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        guard !tokens.isEmpty else { return [] }
+        if searchIndex == nil {
+            searchIndex = songs.map { song in
+                SearchIndexEntry(
+                    song: song,
+                    name: Self.normalizedForSearch(song.name),
+                    artist: Self.normalizedForSearch(song.artist),
+                    album: Self.normalizedForSearch(song.albumName))
             }
+        }
+        guard let index = searchIndex else { return [] }
+        let joined = tokens.joined(separator: " ")
+        var seen = Set<Int>()
+        var ranked: [(Int, Int, NeteaseSong)] = []
+        for (position, entry) in index.enumerated() {
+            guard seen.insert(entry.song.id).inserted else { continue }
+            var allInName = true
+            var allInNameOrArtist = true
+            var matched = true
+            for token in tokens {
+                let inName = entry.name.contains(token)
+                let inArtist = inName || entry.artist.contains(token)
+                if !inName { allInName = false }
+                if !inArtist { allInNameOrArtist = false }
+                if !inArtist, !entry.album.contains(token) {
+                    matched = false
+                    break
+                }
+            }
+            guard matched else { continue }
+            let tier: Int
+            if entry.name == joined || entry.name.hasPrefix(joined)
+                || (allInName && entry.name.hasPrefix(tokens[0])) {
+                tier = 0
+            } else if allInName {
+                tier = 1
+            } else if allInNameOrArtist {
+                tier = 2
+            } else {
+                tier = 3
+            }
+            ranked.append((tier, position, entry.song))
+        }
+        return ranked
             .sorted { ($0.0, $0.1) < ($1.0, $1.1) }
             .map { $0.2 }
     }
