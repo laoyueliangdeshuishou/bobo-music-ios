@@ -476,12 +476,16 @@ struct ContentView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     .background {
-                        Capsule().fill(isGlobalSearch
-                            ? Color(red: 210.0 / 255, green: 254.0 / 255, blue: 2.0 / 255)  // #D2FE02
-                            : Color.white.opacity(0.10))
-                            .overlay(Capsule().strokeBorder(
-                                isGlobalSearch ? Color.clear : Color.white.opacity(0.25),
-                                lineWidth: 0.8))
+                        // 选中:白色玻璃底+黑字(与设置分段按钮选中态一致);
+                        // 未选:透明底+白色半透明字。
+                        if isGlobalSearch {
+                            Capsule().fill(
+                                LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
+                                               startPoint: .top, endPoint: .bottom))
+                        } else {
+                            Capsule().fill(Color.white.opacity(0.10))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
+                        }
                     }
                     .contentShape(Capsule())
             }
