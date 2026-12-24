@@ -37,6 +37,9 @@ enum PlayerBarStyle: String, CaseIterable {
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
+    /// 登录成功但凭证没能存进 Keychain:本次会话可用,下次打开
+    /// 可能需重新扫码。账号页明示,不能静默当作已保存。
+    @Published var loginSaveWarning = false
     @Published var username = ""
     @Published var avatarUrl = ""
     @Published var uid = 0

@@ -139,6 +139,25 @@ final class NeteaseAPI {
         req.httpBody = form.data(using: .utf8)
 
         let (data, response) = try await session.data(for: req)
+        // 手动收割 Set-Cookie 入共享存储:扫码 803 的 MUSIC_U 必须
+        // 真正落进 HTTPCookieStorage,后续 isLoggedIn/persistSession
+        // 才认得到。URLSession 本应自动存,但 cookie 的 domain/path/
+        // secure 属性与接受策略任一对不上就可能静默丢弃,导致服务端
+        // 已确认登录、本地却一直判未登录,这里兜底再存一遍。
+        if let http = response as? HTTPURLResponse {
+            var headerFields: [String: String] = [:]
+            for (key, value) in http.allHeaderFields {
+                if let key = key as? String, let value = value as? String {
+                    headerFields[key] = value
+                }
+            }
+            let harvested = HTTPCookie.cookies(
+                withResponseHeaderFields: headerFields, for: url)
+            if !harvested.isEmpty {
+                HTTPCookieStorage.shared.setCookies(
+                    harvested, for: url, mainDocumentURL: nil)
+            }
+        }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             let raw = String((String(data: data, encoding: .utf8) ?? "(空)").prefix(120))
             throw APIError.failed("无法解析响应: \(raw)")
@@ -166,7 +185,17 @@ final class NeteaseAPI {
     func fetchCurrentUser() async throws -> (uid: Int, name: String) {
         let res = try await post(path: "/nuser/account/get", body: [:])
         let profile = res["profile"] as? [String: Any]
-        let uid  = profile?["userId"]   as? Int    ?? 0
+        let account = res["account"] as? [String: Any]
+        // userId 形态不固定:Int/NSNumber/字符串都认,profile 缺失时
+        // 回退 account.id。解析不到 uid 会让扫码成功也进不了登录态。
+        func intValue(_ value: Any?) -> Int {
+            (value as? Int)
+                ?? (value as? NSNumber)?.intValue
+                ?? Int(value as? String ?? "")
+                ?? 0
+        }
+        let profileUID = intValue(profile?["userId"])
+        let uid  = profileUID > 0 ? profileUID : intValue(account?["id"])
         let name = profile?["nickname"] as? String ?? "用户"
         if uid > 0 {
             UserDefaults.standard.set(uid,  forKey: "netease_uid")
@@ -183,9 +212,13 @@ final class NeteaseAPI {
     }
 
     func isLoggedIn() -> Bool {
-        HTTPCookieStorage.shared
-            .cookies(for: URL(string: "https://music.163.com")!)?
-            .contains(where: { $0.name == "MUSIC_U" }) ?? false
+        // 扫全部 cookie 而非 cookies(for:):后者按 domain/path/secure
+        // 精确匹配请求 URL,MUSIC_U 若以 .163.com 等形态下发会被
+        // 漏判,服务端已登录、本地却显示未登录。
+        (HTTPCookieStorage.shared.cookies ?? []).contains {
+            $0.name == "MUSIC_U" && !$0.value.isEmpty
+                && $0.domain.contains("163.com")
+        }
     }
 
     // MARK: - 喜欢的音乐
@@ -214,7 +247,8 @@ final class NeteaseAPI {
                                 body: ["uid": uid, "limit": 1, "offset": 0])
         guard
             let lists = r1["playlist"] as? [[String: Any]],
-            let lid   = lists.first?["id"] as? Int
+            let lid   = (lists.first?["id"] as? Int)
+                ?? (lists.first?["id"] as? NSNumber)?.intValue
         else { throw APIError.failed("喜欢歌单列表缺失") }
 
         // 详情一次拉 1000 首，响应大、弱网慢，给 30 秒避免误杀。
@@ -226,7 +260,7 @@ final class NeteaseAPI {
 
         let tracks   = playlist["tracks"]   as? [[String: Any]] ?? []
         let trackIds = (playlist["trackIds"] as? [[String: Any]] ?? [])
-            .compactMap { $0["id"] as? Int }
+            .compactMap { ($0["id"] as? Int) ?? ($0["id"] as? NSNumber)?.intValue }
 
         var byId: [Int: NeteaseSong] = [:]
         for t in tracks {

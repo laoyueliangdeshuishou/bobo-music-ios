@@ -47,6 +47,9 @@ struct ContentView: View {
     /// 续拉失败冷却:失败后 10 秒内不再自动续拉,静默保留现有结果。
     @State private var loadMoreFailedAt: Date?
     @FocusState private var searchFieldFocused: Bool
+    /// 歌单加载中又收到强制刷新(登录成功/关设置页)时先记下,
+    /// 当前加载一结束立刻补跑,不能直接丢掉导致歌单一直空。
+    @State private var loadLikedPendingForce = false
     /// 键盘高度(手动跟随):根视图忽略键盘 safe area,避免键盘
     /// 升降时系统动画插值整个根布局、轮播 geo 尺寸随之变化,
     /// 卡片 position/rotation3D 被动画导致封面散开拉伸(真机录屏)。
@@ -97,11 +100,18 @@ struct ContentView: View {
                     }
                     Text(store.isLoading
                          ? "正在加载…"
-                         : (store.isLoggedIn ? "喜欢的音乐里还没有歌曲" : "点左上角登录网易云音乐"))
+                         : (store.isLoggedIn ? "歌单还没加载出来，点这里重试" : "点左上角登录网易云音乐"))
                         .font(.subheadline)
                         .opacity(0.6)
                 }
                 .foregroundColor(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if store.isLoggedIn && !store.isLoading {
+                        loadLiked(force: true)
+                    }
+                }
             } else {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
@@ -314,7 +324,13 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.isLoggedIn) { loggedIn in
-            if loggedIn && store.avatarUrl.isEmpty { refreshAvatar() }
+            if loggedIn {
+                if store.avatarUrl.isEmpty { refreshAvatar() }
+                // 登录成功立刻拉歌单(不等关 sheet):关 sheet 时
+                // onAppear/bootstrap 的时序曾把这次加载冲掉,
+                // 设置里已登录、主界面歌单却一直空。
+                loadLiked(force: true)
+            }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -720,10 +736,26 @@ struct ContentView: View {
 
     private func bootstrap() {
         store.refreshRemoteConfig()
-        store.isLoggedIn = NeteaseAPI.shared.isLoggedIn()
-        store.uid = NeteaseAPI.shared.savedUID ?? 0
-        store.username = UserDefaults.standard.string(forKey: "netease_name") ?? ""
-        store.avatarUrl = NeteaseAPI.shared.savedAvatar
+        // onAppear 在关 sheet/视图重现时都会再跑:已登录状态以
+        // 服务端确认结果为准,只许 cookie 判定把未登录提升为已
+        // 登录,不许把已登录冲回 false(cookie 形态对不上时曾
+        // 发生:设置里已登录、主界面变未登录空态、歌单不加载)。
+        if NeteaseAPI.shared.isLoggedIn() {
+            store.isLoggedIn = true
+        }
+        if let savedUID = NeteaseAPI.shared.savedUID {
+            store.uid = savedUID
+        } else if !store.isLoggedIn {
+            store.uid = 0
+        }
+        let savedName = UserDefaults.standard.string(forKey: "netease_name") ?? ""
+        if !savedName.isEmpty || !store.isLoggedIn {
+            store.username = savedName
+        }
+        let savedAvatar = NeteaseAPI.shared.savedAvatar
+        if !savedAvatar.isEmpty || !store.isLoggedIn {
+            store.avatarUrl = savedAvatar
+        }
         AudioPlayer.shared.onTrackEnded = { store.playNext(origin: .automatic) }
         if store.autoLandscapePlayback {
             requestLockedLandscape()
@@ -752,48 +784,85 @@ struct ContentView: View {
     }
 
     private func loadLiked(force: Bool = false) {
-        guard let uid = NeteaseAPI.shared.savedUID else { return }
-        guard !store.isLoading else { return }
+        // uid 以服务端确认的登录结果为准:savedUID 没落盘时用
+        // store.uid 兜底,不能 guard 直接 return 让歌单一直空。
+        let uid = NeteaseAPI.shared.savedUID
+            ?? (store.isLoggedIn && store.uid > 0 ? store.uid : nil)
+        guard let uid else {
+            if store.isLoggedIn {
+                store.errorText = "登录状态异常，请点左上角重新登录"
+            }
+            return
+        }
+        if store.isLoading {
+            // 加载中收到强制刷新先记下,结束立刻补跑,不丢请求。
+            if force { loadLikedPendingForce = true }
+            return
+        }
         // 回前台等自动刷新受 10 分钟节流；强制刷新（登录/设置关闭/
-        // 启动无缓存）不受限。
-        guard store.shouldRefreshLiked(uid: uid, force: force) else { return }
+        // 启动无缓存）不受限。歌单还空着时自动刷新也不受节流:
+        // 已登录就必须把歌单加载出来,不能被节流挡在空态。
+        let mustLoad = force || store.albums.isEmpty
+        guard store.shouldRefreshLiked(uid: uid, force: mustLoad) else { return }
         store.uid = uid
         store.isLoading = true
         store.errorText = ""
         Task { @MainActor in
-            defer { store.isLoading = false }
-            do {
-                let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
-                guard store.uid == uid, store.isLoggedIn else { return }
-                // 空结果且现有列表非空时不覆盖缓存/界面：接口异常返回空列表
-                // 不能把好缓存清掉。真取消全部喜欢时旧列表会残留，是防误清空的取舍。
-                if songs.isEmpty, !store.songs.isEmpty {
-                    store.markLikedRefreshFailed(uid: uid)
-                    store.errorText = "刷新失败，已保留本地曲库"
-                    return
-                }
-                // 仅成功且通过空结果保护后记录刷新时间。
-                store.markLikedRefreshSucceeded(uid: uid)
-                // 完整比较（含歌名/封面/时长）：无变化时不写盘、
-                // 不替换列表、不重新预加载封面，避免无谓开销与转盘刷新。
-                if songs != store.songs {
-                    store.saveCache(uid: uid, songs: songs)
-                    store.apply(songs: songs)
-                    startCoverPreload(store.albums)
-                }
-            } catch APIError.sessionExpired {
-                // 登录过期：保留现有列表与缓存，引导重新登录（左上角账号入口）。
-                guard store.uid == uid else { return }
-                store.markLikedRefreshFailed(uid: uid)
-                store.errorText = "登录已过期，请点左上角重新登录"
-            } catch {
-                guard store.uid == uid else { return }
-                store.markLikedRefreshFailed(uid: uid)
-                // 已有缓存内容时,后台刷新失败不打扰用户
-                if store.albums.isEmpty && !effectiveSearchMode {
-                    store.errorText = "加载失败:\(error.localizedDescription)"
+            defer {
+                store.isLoading = false
+                if loadLikedPendingForce {
+                    loadLikedPendingForce = false
+                    loadLiked(force: true)
                 }
             }
+            // 歌单为空时瞬时失败自动重试几次(4G/VPN 抖动常见),
+            // 不要一次失败就空着没下文;已有内容时失败静默保留。
+            var lastError: Error?
+            for attempt in 0..<3 {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+                do {
+                    let songs = try await NeteaseAPI.shared.fetchLikedSongs(uid: uid)
+                    guard store.uid == uid, store.isLoggedIn else { return }
+                    if songs.isEmpty {
+                        // 空结果不覆盖已有列表;歌单本就空时也不能
+                        // 当成功记节流,否则 10 分钟内不再自动加载。
+                        store.markLikedRefreshFailed(uid: uid)
+                        store.errorText = store.songs.isEmpty
+                            ? "歌单加载为空，点屏幕重试"
+                            : "刷新失败，已保留本地曲库"
+                        return
+                    }
+                    // 仅成功且通过空结果保护后记录刷新时间。
+                    store.markLikedRefreshSucceeded(uid: uid)
+                    // 完整比较（含歌名/封面/时长）：无变化时不写盘、
+                    // 不替换列表、不重新预加载封面，避免无谓开销与转盘刷新。
+                    if songs != store.songs {
+                        store.saveCache(uid: uid, songs: songs)
+                        store.apply(songs: songs)
+                        startCoverPreload(store.albums)
+                    }
+                    return
+                } catch APIError.sessionExpired {
+                    // 登录过期：保留现有列表与缓存，引导重新登录。
+                    guard store.uid == uid else { return }
+                    store.markLikedRefreshFailed(uid: uid)
+                    store.errorText = "登录已过期，请点左上角重新登录"
+                    return
+                } catch {
+                    lastError = error
+                    if !store.albums.isEmpty { break }
+                }
+            }
+            guard store.uid == uid, let lastError else { return }
+            store.markLikedRefreshFailed(uid: uid)
+            // 失败原因必须看得见:歌单空时明确提示且空态可点重试;
+            // 已有缓存内容时后台刷新失败不打扰用户。
+            if store.albums.isEmpty && !effectiveSearchMode {
+                store.errorText = "歌单加载失败，点屏幕重试"
+            }
+            _ = lastError
         }
     }
 

@@ -105,6 +105,12 @@ struct LoginView: View {
                 Text("网易云音乐账号 · 已登录")
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.6))
+                if store.loginSaveWarning {
+                    Text("登录状态保存失败，下次打开可能需要重新扫码")
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(red: 1.0, green: 0.62, blue: 0.62))
+                        .multilineTextAlignment(.center)
+                }
             }
             HStack(spacing: 8) {
                 // 关闭设置页即强制刷新歌单(见 ContentView onChange showLogin)。
@@ -211,10 +217,11 @@ struct LoginView: View {
         }
     }
 
-    private func success(_ uid: Int, _ name: String) {
-        store.isLoggedIn = true
+    private func success(_ uid: Int, _ name: String, _ persisted: Bool) {
         store.uid = uid
         store.username = name
+        store.loginSaveWarning = !persisted
+        store.isLoggedIn = true
         Task { store.avatarUrl = await NeteaseAPI.shared.fetchAvatarURL() }
         // 留在页面上显示账号信息,由用户点"完成"关闭
     }
@@ -237,6 +244,7 @@ struct LoginView: View {
         // 凭证在 Keychain：同步删除 Keychain 与旧明文条目。
         NeteaseAPI.clearSession()
         store.isLoggedIn = false
+        store.loginSaveWarning = false
         store.uid = 0
         store.username = ""
         store.avatarUrl = ""
@@ -315,7 +323,7 @@ final class QRLoginModel: ObservableObject {
     @Published var failed = false
     private var task: Task<Void, Never>?
 
-    func start(onSuccess: @escaping (Int, String) -> Void) {
+    func start(onSuccess: @escaping (Int, String, Bool) -> Void) {
         task?.cancel()
         task = Task { await run(onSuccess) }
     }
@@ -337,7 +345,7 @@ final class QRLoginModel: ObservableObject {
         return false
     }
 
-    private func run(_ onSuccess: (Int, String) -> Void) async {
+    private func run(_ onSuccess: (Int, String, Bool) -> Void) async {
         failed = false
         qr = nil
         status = "正在获取二维码…"
@@ -390,7 +398,7 @@ final class QRLoginModel: ObservableObject {
                     continue
                 }
                 consecutiveFailures = 0
-                switch p["code"] as? Int ?? 0 {
+                switch (p["code"] as? Int) ?? (p["code"] as? NSNumber)?.intValue ?? Int(p["code"] as? String ?? "") ?? 0 {
                 case 802:
                     status = "已扫码,请在手机上确认登录"
                 case 803:
@@ -418,8 +426,14 @@ final class QRLoginModel: ObservableObject {
                         }
                     }
                     guard let (uid, name) = user else { throw userError }
-                    NeteaseAPI.shared.persistSession()
-                    onSuccess(uid, name)
+                    // 凭证落 Keychain 重试几次(cookie 可能晚到一拍);
+                    // 仍失败也进登录态,但把结果告诉界面明示。
+                    var persisted = NeteaseAPI.shared.persistSession()
+                    for _ in 0..<2 where !persisted {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        persisted = NeteaseAPI.shared.persistSession()
+                    }
+                    onSuccess(uid, name, persisted)
                     return
                 case 800:
                     status = "二维码已过期,请点击刷新"
