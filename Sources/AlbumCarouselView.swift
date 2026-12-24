@@ -295,6 +295,14 @@ final class CoverCache {
     /// 一份，避免重复解码抢主线程与图片二次赋值。
     private let thumbnailFlightLock = NSLock()
     private var thumbnailFlights: [String: Task<UIImage?, Never>] = [:]
+    /// 带 param 的封面 URL 缓存:滑动时每过一张卡都要算 38 个
+    /// URLComponents 解析,同一封面反复算纯属浪费。
+    private let sizedURLLock = NSLock()
+    private var sizedURLCache: [String: String] = [:]
+    /// 优先级更新合并:拖动中中心连变 + onChange 与 prefetch 双路
+    /// 调用,合并为约 80ms 一次的最新值下发,不逐卡建字典发任务。
+    private var pendingPriorities: [String: Int]?
+    private var prioritiesScheduled = false
 
     private init() {
         displayStore.totalCostLimit = 128 * 1024 * 1024
@@ -350,12 +358,44 @@ final class CoverCache {
             assign(predictedCenter - distance, 300 - distance * 30)
             assign(predictedCenter + distance, 300 - distance * 30)
         }
-        Task { await CoverDataPool.shared.setPriorities(values) }
+        let shouldSchedule: Bool = sizedURLLock.withLock {
+            pendingPriorities = values
+            if prioritiesScheduled { return false }
+            prioritiesScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard let self else { return }
+            let latest: [String: Int]? = self.sizedURLLock.withLock {
+                self.prioritiesScheduled = false
+                let v = self.pendingPriorities
+                self.pendingPriorities = nil
+                return v
+            }
+            if let latest {
+                await CoverDataPool.shared.setPriorities(latest)
+            }
+        }
     }
 
     /// 网易云 CDN 支持 param=宽y高，按目标像素尺寸限流下载，不再传原图；
     /// 非网易云域名无法限流，回退原始 URL（仅靠解码上限省内存）。
     private func sizedCoverURL(for key: String, pixelSize: Int) -> String {
+        let cacheKey = "\(pixelSize)|\(key)"
+        if let cached = sizedURLLock.withLock({ sizedURLCache[cacheKey] }) {
+            return cached
+        }
+        let result = computeSizedCoverURL(for: key, pixelSize: pixelSize)
+        sizedURLLock.withLock {
+            if sizedURLCache.count > 4096 { sizedURLCache.removeAll() }
+            sizedURLCache[cacheKey] = result
+        }
+        return result
+    }
+
+    private func computeSizedCoverURL(for key: String, pixelSize: Int) -> String {
         guard var components = URLComponents(string: key),
               let host = components.host?.lowercased(),
               host.hasSuffix("music.126.net") else { return key }
@@ -715,8 +755,15 @@ struct AlbumCarouselView: View {
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
     @EnvironmentObject private var store: AppStore
-    @ObservedObject private var player = AudioPlayer.shared
+    /// 只订阅 isPlaying(标题显隐用):不整体观察 player,播放进度
+    /// 每 0.5 秒发布不会牵连轮播 15 张卡重绘。
+    @State private var isPlaying = AudioPlayer.shared.isPlaying
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    /// 窗口尺寸缓存:stableLayoutSize 原先每次 body 都扫描
+    /// connectedScenes/windows,拖动 120Hz 下纯属浪费;只在出现/
+    /// 方向变化/回前台时重取,键盘升降不触发(几何冻结不变)。
+    @State private var cachedLayoutSize: CGSize?
 
     @State private var pos:          CGFloat = 0
     @State private var center:       Int     = 0
@@ -798,6 +845,11 @@ struct AlbumCarouselView: View {
     /// bounds 不随键盘变化;横竖屏/分屏时随窗口尺寸更新
     /// (verticalSizeClass 变化会触发重渲染重新取尺寸)。
     private var stableLayoutSize: CGSize {
+        if let cachedLayoutSize { return cachedLayoutSize }
+        return Self.currentWindowSize
+    }
+
+    private static var currentWindowSize: CGSize {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive }
@@ -894,7 +946,22 @@ struct AlbumCarouselView: View {
                 for: UIResponder.keyboardWillHideNotification)) { note in
                 markKeyboardTransition(note)
             }
+            .onReceive(AudioPlayer.shared.$isPlaying) { playing in
+                if isPlaying != playing { isPlaying = playing }
+            }
+            .onChange(of: verticalSizeClass) { _ in
+                // 旋转后窗口 bounds 下一轮 runloop 才稳定,异步重取。
+                DispatchQueue.main.async {
+                    cachedLayoutSize = Self.currentWindowSize
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active {
+                    cachedLayoutSize = Self.currentWindowSize
+                }
+            }
             .onAppear {
+                cachedLayoutSize = Self.currentWindowSize
                 if isSearchMode {
                     if lastSeenSearchGeneration != searchGeneration {
                         // 从空结果切到有结果时本分支重新出现,onChange 令牌
@@ -1132,7 +1199,7 @@ struct AlbumCarouselView: View {
             // 暂停显示、滑动浏览强制可见、停稳后播放淡出;
             // 歌词/沉浸隐藏,不拦截手势。长标题单行省略号截断。
             if af < 1 {
-                let captionVisibility = (isBrowsing || !player.isPlaying) ? 1.0 : 0.0
+                let captionVisibility = (isBrowsing || !isPlaying) ? 1.0 : 0.0
                 VStack(spacing: 2) {
                     Text(albums[i].name)
                         .font(.system(size: 14, weight: .semibold))
@@ -1159,7 +1226,7 @@ struct AlbumCarouselView: View {
                          * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
                 .animation(.easeInOut(duration: 0.42), value: isImmersive)
                 .animation(.easeInOut(duration: 0.35), value: showLyrics)
-                .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+                .animation(.easeInOut(duration: 0.35), value: isPlaying)
                 .animation(.easeInOut(duration: 0.2), value: isBrowsing)
                 .allowsHitTesting(false)
             }
