@@ -706,6 +706,11 @@ struct AlbumCarouselView: View {
     /// 搜索态:albums 为搜索结果。搜索态不写上次中心位置持久化,
     /// 避免污染歌单位置;点播队列为搜索结果顺序。
     var isSearchMode: Bool = false
+    /// 新一轮搜索结果令牌:变化表示新关键词/新范围的首批结果到达,
+    /// 中心重置到首条;续拉追加不改令牌,中心不跳。
+    var searchGeneration: Int = 0
+    /// 搜索态中心距尾部 ≤5 时回调,上层据此续拉下一页(全局搜索)。
+    var onNearEnd: () -> Void = {}
     var onUserInteraction: () -> Void = {}
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
@@ -726,8 +731,16 @@ struct AlbumCarouselView: View {
     @State private var prefetchTask: Task<Void, Never>?
     /// 中心封面单击/双击消歧:单击动作延迟 0.32 秒待确认不是双击,
     /// 双击则取消单击动作改切歌词,不会误触发播放/暂停。
+    /// 已处理过的搜索令牌:空结果->有结果分支重现时 onChange 不一定
+    /// 触发,onAppear 靠它判断要不要重置中心;普通重现不跳位置。
+    @State private var lastSeenSearchGeneration = -1
     @State private var lastCenterTap = Date.distantPast
     @State private var pendingCenterTap: Task<Void, Never>?
+    /// 键盘升降动画进行中:此期间卡片变换屏蔽一切隐式动画,
+    /// 系统键盘事务不能插值 position/rotation3D 把封面拉散。
+    /// 键盘动画结束即解除,吸附弹簧/切歌动画不受影响。
+    @State private var keyboardTransitioning = false
+    @State private var keyboardTransitionTask: Task<Void, Never>?
 
     init(albums: [NeteaseAlbum],
          transitionStage: PlaybackTransitionStage = .idle,
@@ -735,6 +748,8 @@ struct AlbumCarouselView: View {
          isImmersive: Bool = false,
          showLyrics: Binding<Bool>,
          isSearchMode: Bool = false,
+         searchGeneration: Int = 0,
+         onNearEnd: @escaping () -> Void = {},
          onUserInteraction: @escaping () -> Void = {},
          onLyricsToggle: @escaping () -> Void = {}) {
         self.albums = albums
@@ -743,6 +758,8 @@ struct AlbumCarouselView: View {
         self.isImmersive = isImmersive
         self._showLyrics = showLyrics
         self.isSearchMode = isSearchMode
+        self.searchGeneration = searchGeneration
+        self.onNearEnd = onNearEnd
         self.onUserInteraction = onUserInteraction
         self.onLyricsToggle = onLyricsToggle
         // 首次渲染就定位到上次退出的中心封面,不先闪首页再跳;
@@ -775,14 +792,32 @@ struct AlbumCarouselView: View {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
     }
 
+    /// 几何冻结(A 方案):卡片位置/缩放/歌词块一律按窗口尺寸算,
+    /// 不用 GeometryReader 的 geo.size——键盘升降时 geo 高度被系统
+    /// 动画插值,卡片 position 随之被拉歪散开(真机录屏)。窗口
+    /// bounds 不随键盘变化;横竖屏/分屏时随窗口尺寸更新
+    /// (verticalSizeClass 变化会触发重渲染重新取尺寸)。
+    private var stableLayoutSize: CGSize {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first
+        if let window = scene?.windows.first(where: { $0.isKeyWindow })
+            ?? scene?.windows.first {
+            return window.bounds.size
+        }
+        return UIScreen.main.bounds.size
+    }
+
     var body: some View {
         if albums.isEmpty {
             Color.clear
         } else {
             GeometryReader { geo in
+                let layoutSize = stableLayoutSize
                 ZStack {
                     ForEach(visibleIndices, id: \.self) { i in
-                        cardView(i: i, geo: geo)
+                        cardView(i: i, layoutSize: layoutSize)
                     }
 
                     HStack(spacing: 0) {
@@ -791,7 +826,7 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(36, geo.size.width * 0.10))
+                        .frame(width: min(36, layoutSize.width * 0.10))
 
                         Spacer(minLength: 0)
 
@@ -800,9 +835,9 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(36, geo.size.width * 0.10))
+                        .frame(width: min(36, layoutSize.width * 0.10))
                     }
-                    .frame(height: geo.size.height)
+                    .frame(height: layoutSize.height)
                     .allowsHitTesting(false)
 
                     // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
@@ -815,8 +850,8 @@ struct AlbumCarouselView: View {
                     // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
                     if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
-                        let cardCenterY = geo.size.height / 2 + carouselYOffset(totalH: totalH)
-                        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+                        let cardCenterY = layoutSize.height / 2 + carouselYOffset(totalH: totalH)
+                        let immersiveFitScale = min(1.06, max(0.72, (layoutSize.height - 32) / totalH))
                         let cardScale = (isImmersive ? immersiveFitScale : 1) * 1.08
                         // 封面方块中心相对卡片帧中心的偏移(倒影占下半)
                         let coverCenterY = cardCenterY - (reflectGap + reflectH) / 2 * cardScale
@@ -826,7 +861,7 @@ struct AlbumCarouselView: View {
                         }
                         .frame(width: cardSize, height: cardSize)
                         .scaleEffect(cardScale)
-                        .position(x: geo.size.width / 2, y: coverCenterY)
+                        .position(x: layoutSize.width / 2, y: coverCenterY)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         .zIndex(150)
                     }
@@ -836,23 +871,55 @@ struct AlbumCarouselView: View {
                 // 沉浸布局由每张封面按可用高度自适应，不再整体放大并向上偏移。
                 .animation(.timingCurve(0.22, 0.72, 0.18, 1, duration: 0.55), value: isImmersive)
                 .animation(.easeInOut(duration: 0.35), value: showLyrics)
+                // 组合防御:键盘升降事务期间屏蔽轮播子树的隐式动画,
+                // 卡片 position/rotation3D/scale 只跟 pos 走,不被系统
+                // 键盘动画插值散开。吸附/切歌的 withAnimation 发生在
+                // 键盘动画结束后(标志已解除),不受误伤。
+                .transaction { transaction in
+                    if keyboardTransitioning {
+                        transaction.animation = nil
+                    }
+                }
                 .contentShape(Rectangle())
                 // 歌词状态下停用轮播拖动,避免中心与歌词歌曲对不上;
                 // 封面状态下拖动与原来完全一致。
                 .gesture(dragGesture, including: showLyrics ? .none : .all)
             }
             .clipped()
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIResponder.keyboardWillShowNotification)) { note in
+                markKeyboardTransition(note)
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIResponder.keyboardWillHideNotification)) { note in
+                markKeyboardTransition(note)
+            }
             .onAppear {
-                syncPos()
+                if isSearchMode {
+                    if lastSeenSearchGeneration != searchGeneration {
+                        // 从空结果切到有结果时本分支重新出现,onChange 令牌
+                        // 不一定触发,这里直接定位首条结果,不走歌单位置恢复。
+                        lastSeenSearchGeneration = searchGeneration
+                        pos = 0
+                        center = 0
+                        prefetch(around: 0)
+                    }
+                    notifyNearEndIfNeeded()
+                } else {
+                    syncPos()
+                }
                 SwipeFeedback.prepare()
                 CoverCache.shared.updatePriorities(center: center, predictedCenter: center, albums: albums)
             }
             .onChange(of: center) { newCenter in
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: newCenter, albums: albums)
+                notifyNearEndIfNeeded()
             }
             .onDisappear {
                 snapTask?.cancel(); prefetchTask?.cancel()
                 browseEndTask?.cancel()
+                keyboardTransitionTask?.cancel()
+                keyboardTransitioning = false
             }
             .onChange(of: store.currentSong?.id) { oldId, newId in
                 guard let newId,
@@ -868,19 +935,33 @@ struct AlbumCarouselView: View {
                 animateTo(idx)
             }
             .onChange(of: locateTick) { _ in locateCurrent() }
-            .onChange(of: albums) { _ in
-                // 搜索结果到达/更换:中心重置到首条结果。
+            .onChange(of: searchGeneration) { generation in
+                lastSeenSearchGeneration = generation
+                // 新一轮搜索结果到达:中心重置到首条结果。
+                // 续拉追加只变 albums 不变令牌,不会走到这里、中心不跳。
                 guard isSearchMode, !albums.isEmpty else { return }
                 snapTask?.cancel()
                 pos = 0
                 center = 0
                 prefetch(around: 0)
+                notifyNearEndIfNeeded()
+            }
+            .onChange(of: albums) { _ in
+                // 续拉追加后若仍贴近尾部(如整页去重后条数没涨),再报一次;
+                // 上层有在拉/无更多/失败冷却守卫,不会重复请求。
+                notifyNearEndIfNeeded()
             }
             .onChange(of: isSearchMode) { searching in
                 // 退出搜索回歌单:恢复到当前歌曲或上次中心位置。
                 if !searching { syncPos() }
             }
         }
+    }
+
+    /// 搜索态中心距尾部 ≤5 时通知上层续拉;非搜索态不报。
+    private func notifyNearEndIfNeeded() {
+        guard isSearchMode, !albums.isEmpty, albums.count - 1 - center <= 5 else { return }
+        onNearEnd()
     }
 
     /// 密集版左右各可见 5-6 张,渲染范围扩大到 ±7,
@@ -923,12 +1004,12 @@ struct AlbumCarouselView: View {
         let shadowLight: Double
     }
 
-    private func cardLayout(i: Int, geo: GeometryProxy) -> CardLayout {
+    private func cardLayout(i: Int, layoutSize: CGSize) -> CardLayout {
         let frac: CGFloat = CGFloat(i) - pos
         let af: Double = abs(Double(frac))
         let angle = Angle(degrees: min(af, 1) * maxAngle * (frac > 0 ? -1 : 1))
         let totalH: CGFloat = cardSize + reflectGap + reflectH
-        let immersiveFitScale: CGFloat = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        let immersiveFitScale: CGFloat = min(1.06, max(0.72, (layoutSize.height - 32) / totalH))
         let nearT: Double = min(1.0, max(0.0, 1.0 - af))
         let near: Double = nearT * nearT * (3 - 2 * nearT)
         let immersiveScale: CGFloat = isImmersive
@@ -939,8 +1020,8 @@ struct AlbumCarouselView: View {
         let isLandscapeLayout: Bool = verticalSizeClass == .compact
         let density: Double = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
         let mag: Double = (66 * af + 96 * (1 - exp(-1.6 * af))) * density
-        let xPos: CGFloat = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
-        let yPos: CGFloat = geo.size.height / 2 + carouselYOffset(totalH: totalH)
+        let xPos: CGFloat = layoutSize.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
+        let yPos: CGFloat = layoutSize.height / 2 + carouselYOffset(totalH: totalH)
         let scale: CGFloat = af <= 1
             ? CGFloat(1.08 - 0.14 * af)
             : CGFloat(max(0.78, 0.94 - 0.03 * (af - 1)))
@@ -969,8 +1050,8 @@ struct AlbumCarouselView: View {
     }
 
     @ViewBuilder
-    private func cardView(i: Int, geo: GeometryProxy) -> some View {
-        let layout = cardLayout(i: i, geo: geo)
+    private func cardView(i: Int, layoutSize: CGSize) -> some View {
+        let layout = cardLayout(i: i, layoutSize: layoutSize)
         let af = layout.af
         let angle = layout.angle
         let totalH = layout.totalH
@@ -1141,6 +1222,7 @@ struct AlbumCarouselView: View {
     // MARK: 点击处理
 
     private func handleTap(i: Int) {
+        // 几何冻结后键盘动画影响不到卡片位置,点按立即收键盘。
         onUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
@@ -1180,12 +1262,31 @@ struct AlbumCarouselView: View {
         }
     }
 
+    /// 标记键盘升降动画窗口:动画时长(系统给出)+80ms 余量内
+    /// keyboardTransitioning 为 true,轮播子树屏蔽隐式动画。
+    private func markKeyboardTransition(_ note: Notification) {
+        let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
+            as? Double ?? 0.25
+        keyboardTransitioning = true
+        keyboardTransitionTask?.cancel()
+        keyboardTransitionTask = Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: UInt64((duration + 0.08) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            keyboardTransitioning = false
+        }
+    }
+
     // MARK: 拖动手势
 
     private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 8)
+        // 全局坐标:键盘收起时视图 frame 变化不会让 local
+        // translation 跳变、把 pos 带飞。
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { v in
                 if !isDragging {
+                    // 几何冻结后滑动立即收键盘/隐藏搜索框(279 手感),
+                    // 卡片位置不随键盘尺寸变化,不会散开拉伸。
                     onUserInteraction()
                     // 开始滑动就取消待确认的中心单击,避免滑完又误播/误停。
                     pendingCenterTap?.cancel()
@@ -1202,21 +1303,29 @@ struct AlbumCarouselView: View {
                     Task { await CoverDataPool.shared.setDragging(true) }
                 }
                 let raw       = dragStartPos - v.translation.width / ptPerUnit
-                let newPos    = rubberBanded(raw)
+                // 单帧限幅:pos 每帧最多变化 0.6 张(120Hz 快甩足够),
+                // 任何坐标/布局跳变都不能让 pos 瞬间飞出散开。
+                let newPos    = min(max(rubberBanded(raw), pos - 0.6), pos + 0.6)
                 let predictedRaw = dragStartPos - v.predictedEndTranslation.width / ptPerUnit
                 let predictedCenter = Int(max(0, min(CGFloat(albums.count - 1), predictedRaw)).rounded())
                 let newCenter = Int(max(0, min(CGFloat(albums.count - 1), newPos)).rounded())
                 CoverCache.shared.updatePriorities(center: newCenter, predictedCenter: predictedCenter, albums: albums)
                 if newCenter != center {
                     let direction = newCenter > center ? 1 : -1
-                    center = newCenter
+                    // 拖动中的状态更新绝不带动画:键盘事务的隐式动画
+                    // 不能插值 pos/center 驱动的卡片变换。
+                    withTransaction(Transaction(animation: nil)) {
+                        center = newCenter
+                    }
                     // 过卡间隔越短甩得越快,触感越轻;音效始终保留。
                     let interval = Date().timeIntervalSince(lastTickDate)
                     lastTickDate = Date()
                     SwipeFeedback.tick(intensity: interval < 0.06 ? 0.45 : interval < 0.12 ? 0.7 : 1.0)
                     prefetch(around: center, direction: direction)
                 }
-                pos = newPos
+                withTransaction(Transaction(animation: nil)) {
+                    pos = newPos
+                }
             }
             .onEnded { v in
                 isDragging = false

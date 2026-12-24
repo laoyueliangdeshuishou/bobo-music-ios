@@ -15,18 +15,27 @@ extension NeteaseAPI {
     private static let keychainService = "bobo-music.netease-session"
     private static let keychainAccount = "netease-cookies"
 
-    func persistSession() {
-        let cookies = HTTPCookieStorage.shared.cookies(for: URL(string: "https://music.163.com")!) ?? []
+    /// 返回是否已把凭证存进 Keychain。false 时本次会话靠内存
+    /// cookie 维持登录,调用方应明确提示下次打开可能需重新登录,
+    /// 不能静默当作已保存。
+    @discardableResult
+    func persistSession() -> Bool {
+        // 扫全部 cookie:cookies(for:) 按 URL 精确匹配会漏掉
+        // .163.com 等形态下发的 MUSIC_U,导致存不下凭证。
         var dict: [String: String] = [:]
-        for c in cookies where Self.keepNames.contains(c.name) && !c.value.isEmpty {
+        for c in HTTPCookieStorage.shared.cookies ?? []
+        where Self.keepNames.contains(c.name) && !c.value.isEmpty
+            && c.domain.contains("163.com") {
             dict[c.name] = c.value
         }
-        guard dict["MUSIC_U"] != nil else { return }
-        // 写 Keychain 失败不回退明文 UserDefaults；本次登录靠内存
-        // cookie 维持，下次扫码/持久化再重试。
-        guard Self.writeKeychain(dict) else { return }
-        UserDefaults.standard.removeObject(forKey: Self.legacyStoreKey)
+        // 已确认登录就先立首装标记:之后 Keychain 里出现条目不会
+        // 被 restoreSession 误判为卸载重装残留而删掉。
         UserDefaults.standard.set(true, forKey: Self.installedMarkerKey)
+        guard dict["MUSIC_U"] != nil else { return false }
+        // 写 Keychain 失败不回退明文 UserDefaults(既有安全取舍)。
+        guard Self.writeKeychain(dict) else { return false }
+        UserDefaults.standard.removeObject(forKey: Self.legacyStoreKey)
+        return true
     }
 
     static func restoreSession() {
@@ -35,7 +44,10 @@ extension NeteaseAPI {
         let hasMarker = defaults.bool(forKey: installedMarkerKey)
 
         if let stored = readKeychain(), stored["MUSIC_U"] != nil {
-            if legacy == nil, !hasMarker {
+            // 卸载会同时清掉 UserDefaults 容器:uid 还在说明容器没被
+            // 清(覆盖安装/标记丢失),不是卸载残留,不能删刚登录凭证。
+            let hasSavedUID = defaults.integer(forKey: "netease_uid") > 0
+            if legacy == nil, !hasMarker, !hasSavedUID {
                 // 卸载重装残留：清掉旧账号凭证，按未登录启动。
                 deleteKeychain()
                 defaults.set(true, forKey: installedMarkerKey)
@@ -104,9 +116,18 @@ extension NeteaseAPI {
         let status = SecItemUpdate(keychainQuery as CFDictionary,
                                    attributes as CFDictionary)
         if status == errSecSuccess { return true }
-        guard status == errSecItemNotFound else { return false }
+        // 侧载重签后旧条目可能在别的 access group:Update 报非
+        // NotFound、Add 报 Duplicate 都会让凭证存不下且静默失败。
+        // 统一删掉重加一遍再判成败。
+        if status != errSecItemNotFound {
+            deleteKeychain()
+        }
         var addQuery = keychainQuery
         for (key, value) in attributes { addQuery[key] = value }
+        if SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess {
+            return true
+        }
+        deleteKeychain()
         return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
     }
 
