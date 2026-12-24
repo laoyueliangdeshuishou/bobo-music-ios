@@ -736,11 +736,6 @@ struct AlbumCarouselView: View {
     @State private var lastSeenSearchGeneration = -1
     @State private var lastCenterTap = Date.distantPast
     @State private var pendingCenterTap: Task<Void, Never>?
-    /// 延迟通知上层收键盘/隐藏搜索框:拖动或点按触发的封面动画
-    /// (吸附弹簧/animateTo)停稳后才通知,避免键盘收起动画与
-    /// pos 更新同事务、卡片变换被插值散开拉伸(真机录屏)。
-    /// 新拖动开始时取消,保证收键盘绝不发生在拖动中途。
-    @State private var deferredInteractionTask: Task<Void, Never>?
 
     init(albums: [NeteaseAlbum],
          transitionStage: PlaybackTransitionStage = .idle,
@@ -792,14 +787,32 @@ struct AlbumCarouselView: View {
         (cardSize / 2) / (cardSize + reflectGap + reflectH)
     }
 
+    /// 几何冻结(A 方案):卡片位置/缩放/歌词块一律按窗口尺寸算,
+    /// 不用 GeometryReader 的 geo.size——键盘升降时 geo 高度被系统
+    /// 动画插值,卡片 position 随之被拉歪散开(真机录屏)。窗口
+    /// bounds 不随键盘变化;横竖屏/分屏时随窗口尺寸更新
+    /// (verticalSizeClass 变化会触发重渲染重新取尺寸)。
+    private var stableLayoutSize: CGSize {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first
+        if let window = scene?.windows.first(where: { $0.isKeyWindow })
+            ?? scene?.windows.first {
+            return window.bounds.size
+        }
+        return UIScreen.main.bounds.size
+    }
+
     var body: some View {
         if albums.isEmpty {
             Color.clear
         } else {
             GeometryReader { geo in
+                let layoutSize = stableLayoutSize
                 ZStack {
                     ForEach(visibleIndices, id: \.self) { i in
-                        cardView(i: i, geo: geo)
+                        cardView(i: i, layoutSize: layoutSize)
                     }
 
                     HStack(spacing: 0) {
@@ -808,7 +821,7 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(36, geo.size.width * 0.10))
+                        .frame(width: min(36, layoutSize.width * 0.10))
 
                         Spacer(minLength: 0)
 
@@ -817,9 +830,9 @@ struct AlbumCarouselView: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: min(36, geo.size.width * 0.10))
+                        .frame(width: min(36, layoutSize.width * 0.10))
                     }
-                    .frame(height: geo.size.height)
+                    .frame(height: layoutSize.height)
                     .allowsHitTesting(false)
 
                     // 中心专辑标题:竖横屏统一叠在中心封面底部(渐变暗罩),
@@ -832,8 +845,8 @@ struct AlbumCarouselView: View {
                     // 两侧封面/倒影保留变暗(见 cardView),中心标题歌词状态隐藏。
                     if showLyrics, let song = store.currentSong {
                         let totalH = cardSize + reflectGap + reflectH
-                        let cardCenterY = geo.size.height / 2 + carouselYOffset(totalH: totalH)
-                        let immersiveFitScale = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+                        let cardCenterY = layoutSize.height / 2 + carouselYOffset(totalH: totalH)
+                        let immersiveFitScale = min(1.06, max(0.72, (layoutSize.height - 32) / totalH))
                         let cardScale = (isImmersive ? immersiveFitScale : 1) * 1.08
                         // 封面方块中心相对卡片帧中心的偏移(倒影占下半)
                         let coverCenterY = cardCenterY - (reflectGap + reflectH) / 2 * cardScale
@@ -843,7 +856,7 @@ struct AlbumCarouselView: View {
                         }
                         .frame(width: cardSize, height: cardSize)
                         .scaleEffect(cardScale)
-                        .position(x: geo.size.width / 2, y: coverCenterY)
+                        .position(x: layoutSize.width / 2, y: coverCenterY)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         .zIndex(150)
                     }
@@ -883,7 +896,6 @@ struct AlbumCarouselView: View {
             .onDisappear {
                 snapTask?.cancel(); prefetchTask?.cancel()
                 browseEndTask?.cancel()
-                deferredInteractionTask?.cancel()
             }
             .onChange(of: store.currentSong?.id) { oldId, newId in
                 guard let newId,
@@ -968,12 +980,12 @@ struct AlbumCarouselView: View {
         let shadowLight: Double
     }
 
-    private func cardLayout(i: Int, geo: GeometryProxy) -> CardLayout {
+    private func cardLayout(i: Int, layoutSize: CGSize) -> CardLayout {
         let frac: CGFloat = CGFloat(i) - pos
         let af: Double = abs(Double(frac))
         let angle = Angle(degrees: min(af, 1) * maxAngle * (frac > 0 ? -1 : 1))
         let totalH: CGFloat = cardSize + reflectGap + reflectH
-        let immersiveFitScale: CGFloat = min(1.06, max(0.72, (geo.size.height - 32) / totalH))
+        let immersiveFitScale: CGFloat = min(1.06, max(0.72, (layoutSize.height - 32) / totalH))
         let nearT: Double = min(1.0, max(0.0, 1.0 - af))
         let near: Double = nearT * nearT * (3 - 2 * nearT)
         let immersiveScale: CGFloat = isImmersive
@@ -984,8 +996,8 @@ struct AlbumCarouselView: View {
         let isLandscapeLayout: Bool = verticalSizeClass == .compact
         let density: Double = (isLandscapeLayout ? 0.94 : 1.0) * (isImmersive ? 0.94 : 1.0)
         let mag: Double = (66 * af + 96 * (1 - exp(-1.6 * af))) * density
-        let xPos: CGFloat = geo.size.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
-        let yPos: CGFloat = geo.size.height / 2 + carouselYOffset(totalH: totalH)
+        let xPos: CGFloat = layoutSize.width / 2 + CGFloat(frac >= 0 ? mag : -mag)
+        let yPos: CGFloat = layoutSize.height / 2 + carouselYOffset(totalH: totalH)
         let scale: CGFloat = af <= 1
             ? CGFloat(1.08 - 0.14 * af)
             : CGFloat(max(0.78, 0.94 - 0.03 * (af - 1)))
@@ -1014,8 +1026,8 @@ struct AlbumCarouselView: View {
     }
 
     @ViewBuilder
-    private func cardView(i: Int, geo: GeometryProxy) -> some View {
-        let layout = cardLayout(i: i, geo: geo)
+    private func cardView(i: Int, layoutSize: CGSize) -> some View {
+        let layout = cardLayout(i: i, layoutSize: layoutSize)
         let af = layout.af
         let angle = layout.angle
         let totalH = layout.totalH
@@ -1185,19 +1197,9 @@ struct AlbumCarouselView: View {
 
     // MARK: 点击处理
 
-    /// 封面动画停稳(吸附弹簧约 0.34 秒)后再通知上层收键盘,
-    /// 搜索框晚一拍消失,换键盘动画不与卡片变换同事务。
-    private func scheduleDeferredUserInteraction() {
-        deferredInteractionTask?.cancel()
-        deferredInteractionTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
-            onUserInteraction()
-        }
-    }
-
     private func handleTap(i: Int) {
-        scheduleDeferredUserInteraction()
+        // 几何冻结后键盘动画影响不到卡片位置,点按立即收键盘。
+        onUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
         guard let song = store.song(forAlbumID: albums[i].id) else { return }
@@ -1242,10 +1244,9 @@ struct AlbumCarouselView: View {
         DragGesture(minimumDistance: 8)
             .onChanged { v in
                 if !isDragging {
-                    // 拖动中不收键盘不隐藏搜索框:键盘动画与 pos
-                    // 更新同事务会让封面散开拉伸;松手吸附停稳后
-                    // 再由 scheduleDeferredUserInteraction 通知。
-                    deferredInteractionTask?.cancel()
+                    // 几何冻结后滑动立即收键盘/隐藏搜索框(279 手感),
+                    // 卡片位置不随键盘尺寸变化,不会散开拉伸。
+                    onUserInteraction()
                     // 开始滑动就取消待确认的中心单击,避免滑完又误播/误停。
                     pendingCenterTap?.cancel()
                     lastCenterTap = .distantPast
@@ -1302,8 +1303,6 @@ struct AlbumCarouselView: View {
                 prefetch(around: snapped)
                 // 拖动结束后，以落点为中心更新预加载窗口
                 CoverPreloadCoordinator.shared.updateCenter(snapped)
-                // 吸附停稳后再收键盘/隐藏搜索框,不与拖动同事务。
-                scheduleDeferredUserInteraction()
             }
     }
 

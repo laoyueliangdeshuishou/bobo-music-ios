@@ -47,9 +47,6 @@ struct ContentView: View {
     /// 续拉失败冷却:失败后 10 秒内不再自动续拉,静默保留现有结果。
     @State private var loadMoreFailedAt: Date?
     @FocusState private var searchFieldFocused: Bool
-    /// 开始播放时延迟收键盘的任务:点播伴随封面滑动动画,立刻
-    /// 收键盘会让键盘动画与卡片变换同事务、封面散开拉伸。
-    @State private var deferredHideSearchFieldTask: Task<Void, Never>?
     /// 歌单加载中又收到强制刷新(登录成功/关设置页)时先记下,
     /// 当前加载一结束立刻补跑,不能直接丢掉导致歌单一直空。
     @State private var loadLikedPendingForce = false
@@ -270,7 +267,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            if isPlaying { hideSearchFieldDeferred() }
+            if isPlaying { hideSearchField() }
             if isPlaying {
                 immersiveUIHeldUntilDoubleTap = false
                 scheduleImmersiveHide()
@@ -548,7 +545,6 @@ struct ContentView: View {
     }
 
     private func openSearchField() {
-        deferredHideSearchFieldTask?.cancel()
         isSearchMode = true
         restoreImmersiveUI()
         immersiveTask?.cancel()
@@ -557,23 +553,9 @@ struct ContentView: View {
     }
 
     private func hideSearchField() {
-        deferredHideSearchFieldTask?.cancel()
         guard showSearchField else { return }
         showSearchField = false
         searchFieldFocused = false
-    }
-
-    /// 封面动画停稳后再收键盘(见轮播 deferredInteractionTask),
-    /// 避免键盘动画与卡片变换同事务导致封面散开拉伸。
-    private func hideSearchFieldDeferred() {
-        guard showSearchField else { return }
-        deferredHideSearchFieldTask?.cancel()
-        deferredHideSearchFieldTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
-            hideSearchField()
-            scheduleImmersiveHide()
-        }
     }
 
     /// 点 ✕ 退出搜索:轮播回歌单,正在放的歌继续不中断。
