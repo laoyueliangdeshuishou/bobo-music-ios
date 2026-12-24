@@ -34,19 +34,6 @@ enum PlayerBarStyle: String, CaseIterable {
     }
 }
 
-/// 搜索范围，设置里可切换，默认只搜我的歌单（喜欢列表）。
-enum SearchScope: String, CaseIterable {
-    case myPlaylist
-    case global
-
-    var title: String {
-        switch self {
-        case .myPlaylist: return "我的歌单"
-        case .global: return "全局搜索"
-        }
-    }
-}
-
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
@@ -133,10 +120,6 @@ final class AppStore: ObservableObject {
     /// 播放栏样式（玻璃流光 / 黑胶唱片 / 悬浮胶囊），设置里切换并持久化。
     @Published var playerBarStyle = PlayerBarStyle(rawValue: UserDefaults.standard.string(forKey: "bobo_player_bar_style") ?? "") ?? .glass {
         didSet { UserDefaults.standard.set(playerBarStyle.rawValue, forKey: "bobo_player_bar_style") }
-    }
-    /// 搜索范围（我的歌单 / 全局搜索），设置里切换并持久化，默认我的歌单。
-    @Published var searchScope = SearchScope(rawValue: UserDefaults.standard.string(forKey: "bobo_search_scope") ?? "") ?? .myPlaylist {
-        didSet { UserDefaults.standard.set(searchScope.rawValue, forKey: "bobo_search_scope") }
     }
 
     /// 我的歌单本地搜索:在喜欢列表里按歌名/歌手/专辑名匹配,

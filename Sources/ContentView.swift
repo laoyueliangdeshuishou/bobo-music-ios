@@ -28,6 +28,9 @@ struct ContentView: View {
     /// 再点搜索图标重新出现。
     @State private var showSearchField = false
     @State private var searchText = ""
+    /// 搜索框右边的「全局」开关:没选默认只搜我的歌单,选了搜全网易云;
+    /// 不持久化,退出搜索回默认。
+    @State private var isGlobalSearch = false
     @State private var searchTask: Task<Void, Never>?
     @FocusState private var searchFieldFocused: Bool
 
@@ -288,13 +291,6 @@ struct ContentView: View {
         .onChange(of: searchText) { text in
             scheduleSearch(text)
         }
-        .onChange(of: store.searchScope) { _ in
-            // 搜索态下在设置里切换范围:立即按当前关键词按新范围重搜;
-            // 非搜索态只影响下一次搜索。
-            if isSearchMode, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                scheduleSearch(searchText, immediate: true)
-            }
-        }
         .animation(.easeInOut(duration: 0.25), value: showSearchField)
     }
 
@@ -468,8 +464,33 @@ struct ContentView: View {
                 .autocorrectionDisabled()
                 .foregroundColor(.white)
                 .onSubmit { scheduleSearch(searchText, immediate: true) }
+            Button {
+                isGlobalSearch.toggle()
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    scheduleSearch(searchText, immediate: true)
+                }
+            } label: {
+                Text("全局")
+                    .font(.system(size: 13, weight: isGlobalSearch ? .semibold : .regular))
+                    .foregroundColor(isGlobalSearch ? .black : .white.opacity(0.65))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background {
+                        Capsule().fill(isGlobalSearch
+                            ? Color(red: 210.0 / 255, green: 254.0 / 255, blue: 2.0 / 255)  // #D2FE02
+                            : Color.white.opacity(0.10))
+                            .overlay(Capsule().strokeBorder(
+                                isGlobalSearch ? Color.clear : Color.white.opacity(0.25),
+                                lineWidth: 0.8))
+                    }
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("全局搜索")
+            .animation(.easeInOut(duration: 0.2), value: isGlobalSearch)
         }
-        .padding(.horizontal, 18)
+        .padding(.leading, 18)
+        .padding(.trailing, 6)
         .frame(height: 46)
         .frame(maxWidth: 400)
         .background { GlassBarBackground(radius: 23) }
@@ -495,6 +516,7 @@ struct ContentView: View {
         searchTask?.cancel()
         hideSearchField()
         isSearchMode = false
+        isGlobalSearch = false
         searchText = ""
         store.searchSongs = []
         store.exitSearchPlaybackQueue()
@@ -503,7 +525,7 @@ struct ContentView: View {
 
     /// 输入防抖约 500ms 自动搜,回车立即搜;无结果不弹文字提示,
     /// 轮播保持现状(空结果时 displayAlbums 回退喜欢列表,不崩溃)。
-    /// 范围按设置:我的歌单本地匹配喜欢列表,全局走网易云搜索。
+    /// 范围按搜索框「全局」开关:没选本地匹配喜欢列表,选了走网易云搜索。
     private func scheduleSearch(_ text: String, immediate: Bool = false) {
         searchTask?.cancel()
         let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -512,14 +534,14 @@ struct ContentView: View {
             store.searchSongs = []
             return
         }
-        let scope = store.searchScope
+        let global = isGlobalSearch
         searchTask = Task { @MainActor in
             if !immediate {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled else { return }
             }
-            if scope == .myPlaylist {
-                guard !Task.isCancelled, isSearchMode, store.searchScope == scope,
+            if !global {
+                guard !Task.isCancelled, isSearchMode, isGlobalSearch == global,
                       searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
                 else { return }
                 store.searchSongs = store.searchMyPlaylist(keyword: keyword)
@@ -527,7 +549,7 @@ struct ContentView: View {
             }
             do {
                 let results = try await NeteaseAPI.shared.searchSongs(keyword: keyword)
-                guard !Task.isCancelled, isSearchMode, store.searchScope == scope,
+                guard !Task.isCancelled, isSearchMode, isGlobalSearch == global,
                       searchText.trimmingCharacters(in: .whitespacesAndNewlines) == keyword
                 else { return }
                 store.searchSongs = results
