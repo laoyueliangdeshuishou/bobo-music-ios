@@ -47,26 +47,12 @@ struct ContentView: View {
     /// 续拉失败冷却:失败后 10 秒内不再自动续拉,静默保留现有结果。
     @State private var loadMoreFailedAt: Date?
     @FocusState private var searchFieldFocused: Bool
+    /// 开始播放时延迟收键盘的任务:点播伴随封面滑动动画,立刻
+    /// 收键盘会让键盘动画与卡片变换同事务、封面散开拉伸。
+    @State private var deferredHideSearchFieldTask: Task<Void, Never>?
     /// 歌单加载中又收到强制刷新(登录成功/关设置页)时先记下,
     /// 当前加载一结束立刻补跑,不能直接丢掉导致歌单一直空。
     @State private var loadLikedPendingForce = false
-    /// 键盘高度(手动跟随):根视图忽略键盘 safe area,避免键盘
-    /// 升降时系统动画插值整个根布局、轮播 geo 尺寸随之变化,
-    /// 卡片 position/rotation3D 被动画导致封面散开拉伸(真机录屏)。
-    /// 只有底部输入框+播放栏按此高度手动上移跟随键盘。
-    @State private var keyboardHeight: CGFloat = 0
-    /// 窗口底部安全区(小横条)高度:UIKit safeAreaInsets 不含键盘,
-    /// 键盘升降期间稳定,用它把键盘高度换算成底部摞的额外上移量。
-    private var windowBottomSafeInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?.safeAreaInsets.bottom ?? 0
-    }
-    private var keyboardOffset: CGFloat {
-        max(0, keyboardHeight - windowBottomSafeInset)
-    }
-
     private struct GlobalSearchCacheEntry {
         var songs: [NeteaseSong]
         var nextOffset: Int
@@ -123,7 +109,6 @@ struct ContentView: View {
                     // 若卡片的 position/rotation3D 被隐式动画插值,封面会
                     // 散开拉伸变形(真机录屏已证实)。这里明确关掉。
                     .animation(nil, value: showSearchField)
-                    .animation(nil, value: keyboardHeight)
             }
 
             VStack(spacing: 0) {
@@ -153,14 +138,7 @@ struct ContentView: View {
             // 不再挂在根 ZStack 上——挂根上会把轮播卡片的
             // position/rotation3D 一并隐式动画,滑动收键盘时封面散开拉伸。
             .animation(.easeInOut(duration: 0.25), value: showSearchField)
-            // 手动跟随键盘:根视图忽略键盘 safe area 后,靠这个
-            // padding 把输入框+播放栏抬到键盘上方,位置与原来一致。
-            .padding(.bottom, keyboardOffset)
         }
-        // 根视图不参与键盘 safe area:键盘升降不再改变根布局与
-        // 轮播 GeometryReader 尺寸,滑动封面收键盘时卡片变换
-        // 只跟手指走,不被键盘动画插值散开拉伸。
-        .ignoresSafeArea(.keyboard, edges: .bottom)
         // 账号入口独立悬浮在主界面上层，不参与轮播过渡阶段的显隐与布局计算。
         .overlay(alignment: .topLeading) {
             Button { showLogin = true } label: {
@@ -200,7 +178,7 @@ struct ContentView: View {
                     .background { GlassBarBackground(radius: 24) }
                     .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 96 + keyboardOffset)
+                    .padding(.bottom, 96)
                     .allowsHitTesting(false)
                     .transition(.opacity)
                     // 动画只挂浮层自身,不挂根视图,免得变化时波及轮播卡片变换。
@@ -292,7 +270,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: player.isPlaying) { isPlaying in
-            if isPlaying { hideSearchField() }
+            if isPlaying { hideSearchFieldDeferred() }
             if isPlaying {
                 immersiveUIHeldUntilDoubleTap = false
                 scheduleImmersiveHide()
@@ -363,14 +341,6 @@ struct ContentView: View {
         }
         .onChange(of: searchText) { text in
             scheduleSearch(text)
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            handleKeyboardFrame(note)
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIResponder.keyboardWillHideNotification)) { note in
-            handleKeyboardFrame(note)
         }
     }
 
@@ -578,6 +548,7 @@ struct ContentView: View {
     }
 
     private func openSearchField() {
+        deferredHideSearchFieldTask?.cancel()
         isSearchMode = true
         restoreImmersiveUI()
         immersiveTask?.cancel()
@@ -586,33 +557,22 @@ struct ContentView: View {
     }
 
     private func hideSearchField() {
+        deferredHideSearchFieldTask?.cancel()
         guard showSearchField else { return }
         showSearchField = false
         searchFieldFocused = false
     }
 
-    /// 键盘帧变化:只更新底部摞的手动跟随高度,动画时长跟系统
-    /// 键盘一致;根布局与轮播不参与,滑动中收键盘也不波及封面。
-    private func handleKeyboardFrame(_ note: Notification) {
-        guard let endFrame = note.userInfo?[
-            UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-        // 通知里的帧是屏幕坐标,转到窗口坐标再算,横屏也准。
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
-        let height: CGFloat
-        if let window {
-            let inWindow = window.convert(endFrame, from: nil)
-            height = max(0, window.bounds.height - inWindow.minY)
-        } else {
-            height = endFrame.minY >= UIScreen.main.bounds.height
-                ? 0 : endFrame.height
-        }
-        let duration = note.userInfo?[
-            UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-        withAnimation(.timingCurve(0.25, 0.1, 0.25, 1, duration: duration)) {
-            keyboardHeight = height
+    /// 封面动画停稳后再收键盘(见轮播 deferredInteractionTask),
+    /// 避免键盘动画与卡片变换同事务导致封面散开拉伸。
+    private func hideSearchFieldDeferred() {
+        guard showSearchField else { return }
+        deferredHideSearchFieldTask?.cancel()
+        deferredHideSearchFieldTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            hideSearchField()
+            scheduleImmersiveHide()
         }
     }
 

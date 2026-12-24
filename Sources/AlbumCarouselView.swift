@@ -736,6 +736,11 @@ struct AlbumCarouselView: View {
     @State private var lastSeenSearchGeneration = -1
     @State private var lastCenterTap = Date.distantPast
     @State private var pendingCenterTap: Task<Void, Never>?
+    /// 延迟通知上层收键盘/隐藏搜索框:拖动或点按触发的封面动画
+    /// (吸附弹簧/animateTo)停稳后才通知,避免键盘收起动画与
+    /// pos 更新同事务、卡片变换被插值散开拉伸(真机录屏)。
+    /// 新拖动开始时取消,保证收键盘绝不发生在拖动中途。
+    @State private var deferredInteractionTask: Task<Void, Never>?
 
     init(albums: [NeteaseAlbum],
          transitionStage: PlaybackTransitionStage = .idle,
@@ -878,6 +883,7 @@ struct AlbumCarouselView: View {
             .onDisappear {
                 snapTask?.cancel(); prefetchTask?.cancel()
                 browseEndTask?.cancel()
+                deferredInteractionTask?.cancel()
             }
             .onChange(of: store.currentSong?.id) { oldId, newId in
                 guard let newId,
@@ -1179,8 +1185,19 @@ struct AlbumCarouselView: View {
 
     // MARK: 点击处理
 
+    /// 封面动画停稳(吸附弹簧约 0.34 秒)后再通知上层收键盘,
+    /// 搜索框晚一拍消失,换键盘动画不与卡片变换同事务。
+    private func scheduleDeferredUserInteraction() {
+        deferredInteractionTask?.cancel()
+        deferredInteractionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            onUserInteraction()
+        }
+    }
+
     private func handleTap(i: Int) {
-        onUserInteraction()
+        scheduleDeferredUserInteraction()
         let frac = CGFloat(i) - pos
         let af   = abs(Double(frac))
         guard let song = store.song(forAlbumID: albums[i].id) else { return }
@@ -1225,7 +1242,10 @@ struct AlbumCarouselView: View {
         DragGesture(minimumDistance: 8)
             .onChanged { v in
                 if !isDragging {
-                    onUserInteraction()
+                    // 拖动中不收键盘不隐藏搜索框:键盘动画与 pos
+                    // 更新同事务会让封面散开拉伸;松手吸附停稳后
+                    // 再由 scheduleDeferredUserInteraction 通知。
+                    deferredInteractionTask?.cancel()
                     // 开始滑动就取消待确认的中心单击,避免滑完又误播/误停。
                     pendingCenterTap?.cancel()
                     lastCenterTap = .distantPast
@@ -1282,6 +1302,8 @@ struct AlbumCarouselView: View {
                 prefetch(around: snapped)
                 // 拖动结束后，以落点为中心更新预加载窗口
                 CoverPreloadCoordinator.shared.updateCenter(snapped)
+                // 吸附停稳后再收键盘/隐藏搜索框,不与拖动同事务。
+                scheduleDeferredUserInteraction()
             }
     }
 
