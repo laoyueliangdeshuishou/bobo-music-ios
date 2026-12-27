@@ -20,10 +20,14 @@ struct RemoteConfig: Codable, Equatable {
     static let fallback = RemoteConfig(minAppVersion: nil, features: nil, announcement: nil)
 }
 
-/// BOBO-MUSIC 后端（原型运行于 InstaBox，空闲会暂停）。
+/// BOBO-MUSIC 后端：主力 Uppcoder Spark（always-on 24 小时在线），
+/// 备用 InstaBox（空闲会暂停）。主力拉不到配置时自动切备用。
 /// 设计原则：所有请求失败静默，播放永远不依赖后端。
 enum BackendService {
-    static let baseURL = URL(string: "https://8787-agrjzewqxkuglos75h7emni7o4.instabox.tech")!
+    /// 主力后端（Uppcoder Spark 免费档）。
+    static let baseURL = URL(string: "https://vyjemfb8-express-my-first-app.apps-5.websson.cloud")!
+    /// 备用后端（InstaBox），仅主力失败时使用。
+    static let fallbackBaseURL = URL(string: "https://8787-agrjzewqxkuglos75h7emni7o4.instabox.tech")!
     private static let cacheKey = "bobo_remote_config"
 
     /// 上次成功拉到的配置；从没拉到过时返回默认值。
@@ -35,17 +39,21 @@ enum BackendService {
         return config
     }
 
-    /// 拉取最新配置（3 秒超时）。成功则写缓存并返回；失败返回 nil，调用方保持现有配置。
+    /// 拉取最新配置（每个后端 3 秒超时）：先主力 Uppcoder，失败再试备用 InstaBox。
+    /// 成功则写缓存并返回；都失败返回 nil，调用方保持现有配置。
     static func fetchConfig() async -> RemoteConfig? {
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/config"))
-        request.timeoutInterval = 3
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let config = try? JSONDecoder().decode(RemoteConfig.self, from: data) else {
-            return nil
+        for base in [baseURL, fallbackBaseURL] {
+            var request = URLRequest(url: base.appendingPathComponent("api/v1/config"))
+            request.timeoutInterval = 3
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let config = try? JSONDecoder().decode(RemoteConfig.self, from: data) else {
+                continue
+            }
+            UserDefaults.standard.set(data, forKey: cacheKey)
+            return config
         }
-        UserDefaults.standard.set(data, forKey: cacheKey)
-        return config
+        return nil
     }
 }
