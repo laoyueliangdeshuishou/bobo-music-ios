@@ -1,4 +1,6 @@
 import Foundation
+import CommonCrypto
+import CryptoKit
 
 /// 一次播放周期的上报上下文。由 AppStore 在真实起播时组装，
 /// PLV（起播）与 PLD（结算）共用同一份，保证来源/码率前后一致。
@@ -68,6 +70,8 @@ final class NeteasePlayReporter {
 
     private var isDraining = false
     private var drainRequestedUID: Int?
+    /// 设备名登记失败后的重试时刻（按 uid|deviceId|deviceName），成功则落 UserDefaults 不再重复登记。
+    private var deviceNamingRetryAt: [String: Date] = [:]
 
     private let supportDirectory: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -182,6 +186,9 @@ final class NeteasePlayReporter {
         let context = event.context
         guard isCurrentAccount(context.uid),
               let session = sessionContext() else { return false }
+        // 设备名登记只是让播放记录显示设备名，失败不能挡住听歌上报。
+        await nameDeviceIfNeeded(uid: context.uid, session: session)
+        guard isCurrentAccount(context.uid) else { return false }
         let timestamp = Int(Date().timeIntervalSince1970)
         let action = event.kind == "plv" ? "_plv" : "_pld"
         let payloadJSON = event.kind == "plv"
@@ -352,6 +359,10 @@ final class NeteasePlayReporter {
         let metaJSON: String
         let cookieHeader: String
         let vipType: String
+        let deviceID: String
+        let deviceName: String
+        let csrf: String
+        let musicU: String
     }
 
     private func sessionContext() -> SessionContext? {
@@ -362,6 +373,13 @@ final class NeteasePlayReporter {
         }
         guard let musicU = cookies["MUSIC_U"], !musicU.isEmpty else { return nil }
         let cid = cookies["WNMCID"] ?? "\(randomHex(3)).\(Int(Date().timeIntervalSince1970 * 1000)).01.0"
+        let resolvedDeviceID = cookies["deviceId"] ?? cookies["sDeviceId"] ?? deviceID()
+        // mode 是桌面端日志里的设备名，网易云「全部播放记录」图标旁据此显示设备；
+        // 为空就显示「未知」。iOS 登录会话通常没有 mode/mobilename cookie，
+        // 必须给非空设备名兜底，不能再透传空字符串。
+        let resolvedDeviceName = Self.deviceName(
+            cookieMode: cookies["mode"], cookieMobileName: cookies["mobilename"]
+        )
         let fields: [(String, String)] = [
             ("JSESSIONID-WYYY", cookies["JSESSIONID-WYYY"] ?? ""),
             ("MUSIC_U", musicU),
@@ -375,20 +393,160 @@ final class NeteasePlayReporter {
             ("appver", "\(desktopVersion).\(desktopVersionCode)"),
             ("channel", "netease"),
             ("clientSign", cookies["clientSign"] ?? ""),
-            ("deviceId", cookies["deviceId"] ?? cookies["sDeviceId"] ?? deviceID()),
-            ("mode", cookies["mode"] ?? cookies["mobilename"] ?? ""),
+            ("deviceId", resolvedDeviceID),
+            ("mode", resolvedDeviceName),
             ("ntes_kaola_ad", "1"),
             ("os", "pc"),
             ("osver", "Microsoft-Windows-10-Professional-build-19045-64bit"),
         ]
         let metaJSON = orderedJSON(fields.map { ($0.0, .string($0.1)) })
-        var cookieParts = fields.map { "\($0.0)=\($0.1)" }
+        // meta 里设备名是原文；Cookie 头不能放空格/分号/非 ASCII，这类值按
+        // encodeURIComponent 编码（与桌面端一致），其余字段原样发送。
+        var cookieParts = fields.map { name, value in
+            name == "mode" ? "\(name)=\(Self.cookieEncoded(value))" : "\(name)=\(value)"
+        }
         cookieParts.insert("__remember_me=true", at: 6)
         return SessionContext(
             metaJSON: metaJSON,
             cookieHeader: cookieParts.joined(separator: "; "),
-            vipType: cookies["vipType"] ?? ""
+            vipType: cookies["vipType"] ?? "",
+            deviceID: resolvedDeviceID,
+            deviceName: resolvedDeviceName,
+            csrf: cookies["__csrf"] ?? "",
+            musicU: musicU
         )
+    }
+
+    /// 设备名解析：优先登录会话自带的 mode/mobilename（官方桌面端登录后写入），
+    /// 去控制字符、截到 32 个 UTF-16 码元；没有可用值时退回应用名，绝不为空。
+    static func deviceName(cookieMode: String?, cookieMobileName: String?) -> String {
+        for raw in [cookieMode, cookieMobileName] {
+            guard let raw else { continue }
+            let decoded = raw.removingPercentEncoding ?? raw
+            let printable = String(decoded.unicodeScalars.filter {
+                !CharacterSet.controlCharacters.contains($0)
+            }).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !printable.isEmpty else { continue }
+            var units = 0
+            let clipped = String(printable.prefix(while: { character in
+                units += String(character).utf16.count
+                return units <= 32
+            })).trimmingCharacters(in: .whitespaces)
+            if !clipped.isEmpty { return clipped }
+        }
+        return "BOBO-MUSIC"
+    }
+
+    /// 与 encodeURIComponent 一致的编码；普通 ASCII 值原样返回。
+    static func cookieEncoded(_ value: String) -> String {
+        let rawAllowed = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+        if value.allSatisfy({ rawAllowed.contains($0) }) { return value }
+        var out = ""
+        for byte in value.utf8 {
+            let scalar = UnicodeScalar(byte)
+            if byte < 128, rawAllowed.contains(Character(scalar)) {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out += String(format: "%%%02X", byte)
+            }
+        }
+        return out
+    }
+
+    // MARK: - 设备名登记（官方桌面端登录后调用，播放记录据此显示设备名）
+
+    /// best-effort 登记设备名：同一账号+设备+名称成功一次就不再请求，
+    /// 失败后 1 小时再试；任何失败都不影响 NCBL 上报本身。
+    private func nameDeviceIfNeeded(uid: Int, session: SessionContext) async {
+        let key = "\(uid)|\(session.deviceID)|\(session.deviceName)"
+        let defaultsKey = "netease_play_report_named_device"
+        if UserDefaults.standard.string(forKey: defaultsKey) == key { return }
+        if let retryAt = deviceNamingRetryAt[key], retryAt > Date() { return }
+        let named = await requestDeviceName(session: session)
+        if named {
+            UserDefaults.standard.set(key, forKey: defaultsKey)
+            deviceNamingRetryAt.removeValue(forKey: key)
+        } else {
+            deviceNamingRetryAt[key] = Date().addingTimeInterval(60 * 60)
+        }
+    }
+
+    private func requestDeviceName(session: SessionContext) async -> Bool {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        // header 字段与 Cookie 必须一致，设备字段和日志上传相同（mobilename 即 mode 的设备名）。
+        let header: [(String, String)] = [
+            ("osver", "Microsoft-Windows-10-Professional-build-19045-64bit"),
+            ("deviceId", session.deviceID),
+            ("os", "pc"),
+            ("appver", "\(desktopVersion).\(desktopVersionCode)"),
+            ("versioncode", "140"),
+            ("mobilename", session.deviceName),
+            ("buildver", String(nowMs / 1000)),
+            ("resolution", "1920x1080"),
+            ("__csrf", session.csrf),
+            ("channel", "netease"),
+            ("requestId", "\(nowMs)_\(String(format: "%04d", Int.random(in: 0...9999)))"),
+            ("MUSIC_U", session.musicU),
+        ]
+        let headerJSON = orderedJSON(header.map { ($0.0, .string($0.1)) })
+        let payloadJSON = "{\"deviceName\":\(jsonEscaped(session.deviceName)),\"header\":\(headerJSON),\"e_r\":false}"
+        guard let params = Self.eapiEncrypt(
+            path: "/eapi/deviceinfo/center/upload", json: payloadJSON
+        ) else { return false }
+
+        var request = URLRequest(
+            url: URL(string: "https://interfacepc.music.163.com/eapi/deviceinfo/center/upload")!
+        )
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/\(desktopVersion)",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue(
+            header.map { "\(Self.cookieEncoded($0.0))=\(Self.cookieEncoded($0.1))" }
+                .joined(separator: "; "),
+            forHTTPHeaderField: "Cookie"
+        )
+        request.httpBody = Data("params=\(params)".utf8)
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return (object["code"] as? Int) == 200
+    }
+
+    /// eapi 加密：AES-128-ECB，文本为「/api 路径-36cd479b6b5-JSON-36cd479b6b5-MD5」，
+    /// 输出大写 hex。格式与桌面端一致。
+    static func eapiEncrypt(path: String, json: String) -> String? {
+        let apiPath = path.replacingOccurrences(of: "eapi", with: "api", range: path.range(of: "eapi"))
+        let digest = md5Hex("nobody\(apiPath)use\(json)md5forencrypt")
+        let text = "\(apiPath)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
+        guard let textData = text.data(using: .utf8) else { return nil }
+        let keyData = Data("e82ckenh8dichen8".utf8)
+        var out = [UInt8](repeating: 0, count: textData.count + kCCBlockSizeAES128)
+        var outLen = 0
+        let status = textData.withUnsafeBytes { tPtr in
+            keyData.withUnsafeBytes { kPtr in
+                CCCrypt(
+                    CCOperation(kCCEncrypt),
+                    CCAlgorithm(kCCAlgorithmAES128),
+                    CCOptions(kCCOptionPKCS7Padding | kCCOptionECBMode),
+                    kPtr.baseAddress, kCCKeySizeAES128,
+                    nil,
+                    tPtr.baseAddress, textData.count,
+                    &out, out.count, &outLen
+                )
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return out.prefix(outLen).map { String(format: "%02X", $0) }.joined()
+    }
+
+    private static func md5Hex(_ text: String) -> String {
+        Insecure.MD5.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     private func deviceID() -> String {
