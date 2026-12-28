@@ -141,6 +141,8 @@ struct LoginView: View {
             Divider().overlay(Color.white.opacity(0.13))
             Toggle("自动隐藏界面", isOn: $store.autoHideLandscapeUI)
             Divider().overlay(Color.white.opacity(0.13))
+            Toggle("暂停时隐藏界面", isOn: $store.hideUIWhenPaused)
+            Divider().overlay(Color.white.opacity(0.13))
             Toggle("播放光效", isOn: $store.playbackGlowEnabled)
             Divider().overlay(Color.white.opacity(0.13))
             VStack(alignment: .leading, spacing: 8) {

@@ -17,6 +17,11 @@ struct ContentView: View {
     @State private var transitionWatchdogTask: Task<Void, Never>?
     @State private var immersiveTask: Task<Void, Never>?
     @State private var isImmersiveHidden = false
+    /// 暂停隐藏界面的唤回标记:暂停隐藏中滑动/点封面先唤回 UI 操作,
+    /// 播放/暂停状态一变化就重置,下次暂停重新隐藏。
+    @State private var pausedUIRevealed = false
+    /// isPlaying 镜像:ContentView 不整体观察 player,用它驱动暂停隐藏重绘。
+    @State private var isPlayingMirror = false
     @State private var immersiveUIHeldUntilDoubleTap = false
     /// 最近一次双击切换歌词的时间：同一次双击不再触发沉浸 UI 切换。
     @State private var lastLyricsToggle = Date.distantPast
@@ -74,6 +79,14 @@ struct ContentView: View {
     private var effectiveSearchMode: Bool {
         isSearchMode && hasSearchKeyword
     }
+    /// 暂停时隐藏界面(新开关):暂停且未唤回时隐藏全部 UI,
+    /// 只保留封面轮播与标题(标题在暂停时本就保持显示)。
+    /// 搜索输入中、设置页打开时不藏;与播放中自动隐藏互不影响。
+    private var isPausedUIHidden: Bool {
+        store.hideUIWhenPaused && !isPlayingMirror
+            && store.currentSong != nil
+            && !showSearchField && !showLogin && !pausedUIRevealed
+    }
 
     var body: some View {
         ZStack {
@@ -106,7 +119,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { if isPausedUIHidden { pausedUIRevealed = true }; hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
                     // 搜索框显隐的动画绝不能波及轮播:滑动封面触发收键盘时,
@@ -133,9 +146,10 @@ struct ContentView: View {
                         .padding(.horizontal, 16)
                         // 横屏整体下移:播放栏贴近底边一点,给封面顶部让位。
                         .padding(.bottom, verticalSizeClass == .compact ? 6 : 14)
-                        .opacity(isImmersiveHidden ? 0 : 1)
-                        .allowsHitTesting(!isImmersiveHidden)
+                        .opacity((isImmersiveHidden || isPausedUIHidden) ? 0 : 1)
+                        .allowsHitTesting(!isImmersiveHidden && !isPausedUIHidden)
                         .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
+                        .animation(.easeInOut(duration: 0.42), value: isPausedUIHidden)
                 }
             }
             // 搜索框显隐动画只作用于底部这一摞(输入框+播放栏),
@@ -165,9 +179,10 @@ struct ContentView: View {
             .padding(.leading, 20)
             .padding(.top, 12)
             .zIndex(10)
-            .opacity(isImmersiveHidden ? 0 : 1)
-            .allowsHitTesting(!isImmersiveHidden)
+            .opacity((isImmersiveHidden || isPausedUIHidden) ? 0 : 1)
+            .allowsHitTesting(!isImmersiveHidden && !isPausedUIHidden)
             .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
+            .animation(.easeInOut(duration: 0.42), value: isPausedUIHidden)
         }
         // 错误提示浮层：播放失败、登录过期、刷新失败都经 store.errorText 在这里展示，
         // 几秒后自动消失（见下方 onChange）。
@@ -191,7 +206,7 @@ struct ContentView: View {
         }
         // 服务器公告/版本提醒横幅：可关闭，同一条关闭后不再弹；沉浸隐藏时不显示。
         .overlay(alignment: .top) {
-            if !store.bannerText.isEmpty && !isImmersiveHidden {
+            if !store.bannerText.isEmpty && !isImmersiveHidden && !isPausedUIHidden {
                 HStack(spacing: 10) {
                     Image(systemName: "megaphone.fill")
                         .font(.caption)
@@ -274,6 +289,9 @@ struct ContentView: View {
             }
         }
         .onReceive(player.$isPlaying) { isPlaying in
+            isPlayingMirror = isPlaying
+            // 播放/暂停一变化就重置唤回:下次暂停按开关重新隐藏。
+            pausedUIRevealed = false
             if isPlaying { hideSearchField() }
             if isPlaying {
                 immersiveUIHeldUntilDoubleTap = false
@@ -558,6 +576,7 @@ struct ContentView: View {
     }
 
     private func openSearchField() {
+        pausedUIRevealed = true
         hideSearchFieldTask?.cancel()
         isSearchMode = true
         restoreImmersiveUI()
