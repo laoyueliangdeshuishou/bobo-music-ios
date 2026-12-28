@@ -1179,7 +1179,7 @@ struct LiquidMeltBridge: View {
         let x1 = min(shifted.maxX, neighbor.maxX) - 8
         let x2 = max(shifted.minX, neighbor.minX) + 8
         guard x2 > x1 else { return nil }
-        let opacity = min(1, max(0.15, (20 - bestGap) / 16))
+        let opacity = Double(min(1, max(0.15, (20 - bestGap) / 16)))
         return (CGRect(x: x1, y: shifted.midY - 13,
                        width: x2 - x1, height: 26), opacity)
     }
