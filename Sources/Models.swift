@@ -509,14 +509,22 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// 当前播放周期的上报上下文：起播时组装，PLV/PLD 共用；
+    /// 切歌后新周期覆盖，结算回调按 songID 对齐防串话。
+    private var currentReportContext: PlayReportContext?
+
     private func submitPlayHistory(songID: Int, expectedUID: Int) async {
         guard autoSyncPlayHistory,
               isLoggedIn,
               uid == expectedUID,
               NeteaseAPI.shared.savedUID == expectedUID,
-              NeteaseAPI.shared.isLoggedIn() else { return }
-        // 失败不打扰用户：任务已入队，由 retryPendingPlayHistory 后续重试。
-        try? await NeteasePlayReporter.shared.enqueueStartAndSubmit(songID: songID, uid: expectedUID)
+              NeteaseAPI.shared.isLoggedIn(),
+              let song = song(forAlbumID: songID) ?? (currentSong?.id == songID ? currentSong : nil)
+        else { return }
+        let context = makeReportContext(song: song, uid: expectedUID)
+        currentReportContext = context
+        // 失败不打扰用户：已入短暂重试队列，由 retryPendingPlayHistory 后续触发。
+        await NeteasePlayReporter.shared.reportPlaybackStarted(context: context)
     }
 
     private func submitPlayCompletion(songID: Int, playedSeconds: Int, expectedUID: Int) async {
@@ -525,8 +533,45 @@ final class AppStore: ObservableObject {
               uid == expectedUID,
               NeteaseAPI.shared.savedUID == expectedUID,
               NeteaseAPI.shared.isLoggedIn() else { return }
-        try? await NeteasePlayReporter.shared.enqueuePlayAndSubmit(
-            songID: songID, playedSeconds: playedSeconds, uid: expectedUID
+        let context: PlayReportContext
+        if let current = currentReportContext, current.songID == songID, current.uid == expectedUID {
+            context = current
+        } else if let song = song(forAlbumID: songID) ?? (currentSong?.id == songID ? currentSong : nil) {
+            // 起播上下文缺失（如起播时未登录、结算时已登录）时现场组装兜底。
+            context = makeReportContext(song: song, uid: expectedUID)
+        } else { return }
+        await NeteasePlayReporter.shared.reportPlaybackFinished(
+            context: context, playedSeconds: playedSeconds
+        )
+    }
+
+    /// 组装上报上下文：来源优先喜欢歌单 id（歌单播放），
+    /// 搜索播放用专辑 id，拿不到用歌曲 id，绝不留空；
+    /// 码率取实际流 br，等级由码率推导；fee 接口未提供，记 0。
+    private func makeReportContext(song: NeteaseSong, uid: Int) -> PlayReportContext {
+        let fromSearch = searchSongs.contains(where: { $0.id == song.id })
+            && !songs.contains(where: { $0.id == song.id })
+        let sourceID: Int
+        let sourceType: String
+        if !fromSearch, let playlistID = NeteaseAPI.shared.likedPlaylistID(uid: uid) {
+            sourceID = playlistID
+            sourceType = "list"
+        } else if song.albumId > 0 {
+            sourceID = song.albumId
+            sourceType = "album"
+        } else {
+            sourceID = song.id
+            sourceType = "track"
+        }
+        let bitrate = AudioPlayer.shared.currentBitrate
+        let level = bitrate >= 320000 ? "exhigh" : (bitrate >= 192000 ? "higher" : "standard")
+        let total = song.durationSeconds.map { Int($0.rounded()) }
+            ?? Int(AudioPlayer.shared.duration.rounded())
+        return PlayReportContext(
+            uid: uid, songID: song.id, songName: song.name, artist: song.artist,
+            sourceID: sourceID, sourceType: sourceType,
+            bitrate: bitrate, level: level, fee: 0,
+            totalSeconds: max(total, 0), startedAt: Date()
         )
     }
 
@@ -536,7 +581,7 @@ final class AppStore: ObservableObject {
               NeteaseAPI.shared.isLoggedIn() else { return }
         let expectedUID = uid
         Task { @MainActor in
-            try? await NeteasePlayReporter.shared.retryPending(uid: expectedUID)
+            await NeteasePlayReporter.shared.retryPending(uid: expectedUID)
         }
     }
 

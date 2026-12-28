@@ -99,6 +99,9 @@ final class AudioPlayer: ObservableObject {
     var onPlaybackStarted: ((Int) -> Void)?
     var onPlaybackFinished: ((Int, Int) -> Void)?
 
+    /// 当前播放流的实际码率（bps，取址接口 br）；上报上下文组装时读取。
+    var currentBitrate: Int { cacheQuality }
+
     private var trackingTrackID: Int?
     private var lastObservedMediaTime: Double?
     private var trackedPlaybackSeconds: Double = 0
@@ -375,13 +378,14 @@ final class AudioPlayer: ObservableObject {
                         }
                     }
                 }
-                reportPlaybackIfEligible(reachedNaturalEnd: false)
             }
         }
         lastObservedMediaTime = mediaTime
     }
 
-    /// 网易云公示规则：歌曲累计收听至少 30 秒；不足 30 秒的歌曲须自然完整播放。
+    /// 播放周期结算上报（PLD）：累计收听至少 30 秒才计入；
+    /// 不足 30 秒的歌曲须自然完整播放。time 为真实累计播放秒数，
+    /// 不在听满 30 秒时提前误报。暂停不结算，恢复后沿用同一周期。
     private func reportPlaybackIfEligible(reachedNaturalEnd: Bool) {
         guard !didReportPlaybackFinished,
               let trackID = trackingTrackID,
@@ -397,11 +401,14 @@ final class AudioPlayer: ObservableObject {
     }
 
     /// 在暂停、停止、切歌或自然结束前补采最后一段真实媒体时间。
-    private func finalizePlaybackTracking(reachedNaturalEnd: Bool) {
+    /// settle 为 true 时结算本周期上报；暂停只补采、不结算。
+    private func finalizePlaybackTracking(reachedNaturalEnd: Bool, settle: Bool = true) {
         if isPlaying {
             updatePlaybackTracking(player.currentTime().seconds)
         }
-        reportPlaybackIfEligible(reachedNaturalEnd: reachedNaturalEnd)
+        if settle {
+            reportPlaybackIfEligible(reachedNaturalEnd: reachedNaturalEnd)
+        }
     }
 
     // MARK: - 锁屏 / 控制中心
@@ -979,7 +986,7 @@ final class AudioPlayer: ObservableObject {
     }
 
     func pause() {
-        finalizePlaybackTracking(reachedNaturalEnd: false)
+        finalizePlaybackTracking(reachedNaturalEnd: false, settle: false)
         stopWatchdogTimer()
         player.pause()
         isPlaying = false
