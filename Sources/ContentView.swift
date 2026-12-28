@@ -913,6 +913,9 @@ enum PlaybackOrientation {
 /// 播放栏三样式、设置面板、按钮共用;radius 大到接近高度一半即胶囊。
 struct GlassBarBackground: View {
     var radius: CGFloat = 26
+    /// 更透明版本(仅设置页用):白色填充减半、光边细线提亮;
+    /// 默认 false,播放栏/搜索栏/横幅等其它界面样子不变。
+    var transparent: Bool = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -921,11 +924,13 @@ struct GlassBarBackground: View {
 
             shape.fill(
                 LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.22),
-                        Color.white.opacity(0.06),
-                        Color.white.opacity(0.14)
-                    ],
+                    colors: transparent
+                        ? [Color.white.opacity(0.10),
+                           Color.white.opacity(0.02),
+                           Color.white.opacity(0.05)]
+                        : [Color.white.opacity(0.22),
+                           Color.white.opacity(0.06),
+                           Color.white.opacity(0.14)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
@@ -934,18 +939,21 @@ struct GlassBarBackground: View {
             // 顶部内高光:上沿一条渐隐亮边,模拟玻璃折射。
             shape.strokeBorder(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.55), Color.white.opacity(0.05)],
+                    colors: [Color.white.opacity(transparent ? 0.85 : 0.55),
+                             Color.white.opacity(0.05)],
                     startPoint: .top,
                     endPoint: .center
                 ),
-                lineWidth: 1.2
+                // 透明版上沿只提亮不加粗:细线 1px 级。
+                lineWidth: transparent ? 1.0 : 1.2
             )
             .blur(radius: 0.6)
 
             // 边缘高光描边。
             shape.strokeBorder(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.38), Color.white.opacity(0.10)],
+                    colors: [Color.white.opacity(transparent ? 0.55 : 0.38),
+                             Color.white.opacity(transparent ? 0.22 : 0.10)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 ),
