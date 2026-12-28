@@ -518,7 +518,7 @@ struct ContentView: View {
                 .autocorrectionDisabled()
                 .foregroundColor(.white)
                 .onSubmit { scheduleSearch(searchText, immediate: true) }
-            Button {
+            LiquidButton(id: "global", coordinator: nil) {
                 isGlobalSearch.toggle()
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     scheduleSearch(searchText, immediate: true)
@@ -539,7 +539,6 @@ struct ContentView: View {
                     }
                     .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("全局搜索")
             .animation(.easeInOut(duration: 0.2), value: isGlobalSearch)
         }
@@ -548,6 +547,13 @@ struct ContentView: View {
         .frame(height: 46)
         .frame(maxWidth: 400)
         .background { GlassBarBackground(radius: 23) }
+        .overlay {
+            // 聚焦时边框液态亮起:细亮边,不加粗。
+            Capsule().strokeBorder(
+                Color.white.opacity(searchFieldFocused ? 0.55 : 0),
+                lineWidth: 1)
+        }
+        .animation(.easeInOut(duration: 0.25), value: searchFieldFocused)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
