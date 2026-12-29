@@ -1094,14 +1094,18 @@ final class LiquidMeltCoordinator: ObservableObject {
 /// 透镜并等比膨胀约 1.14 倍,按住拖动橡皮筋跟随(限幅约 10pt,
 /// 不沿方向拉长变扁——圆形果冻),松手弹簧回弹带过冲。
 /// 轻点(位移 < 8pt)触发原功能,拖动松手不误触发。
+/// calmPress(播放键专用,佬拍板无液滴):无透镜、无融合桥、
+/// 无橡皮筋跟随与果冻变形,按压只微微缩小,松手平滑还原。
 struct LiquidButton<Label: View>: View {
     let id: String
     var coordinator: LiquidMeltCoordinator?
     /// 按下瞬间触感强度(与按压形变对齐):默认轻,播放键中。
     var hapticStyle: UIImpactFeedbackGenerator.FeedbackStyle = .light
-    /// 长按约 0.5 秒触发(播放键切模式);触发瞬间重触感,
+    /// 长按 0.35 秒触发(播放键切模式);触发瞬间重触感,
     /// 松手不再触发短按 action。nil 表示无长按。
     var longPressAction: (() -> Void)? = nil
+    /// 克制按压(播放键):去液滴/果冻,只微微缩小。
+    var calmPress: Bool = false
     let action: () -> Void
     @ViewBuilder let label: () -> Label
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1137,7 +1141,7 @@ struct LiquidButton<Label: View>: View {
                             .frame(width: min(geo.size.width, geo.size.height) + 8,
                                    height: min(geo.size.width, geo.size.height) + 8)
                             .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
-                            .opacity(pressed ? 1 : 0)
+                            .opacity(pressed && !calmPress ? 1 : 0)
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     .onAppear {
@@ -1163,18 +1167,25 @@ struct LiquidButton<Label: View>: View {
                             if let longPressAction {
                                 longPressTask?.cancel()
                                 longPressTask = Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 500_000_000)
+                                    try? await Task.sleep(nanoseconds: 350_000_000)
                                     guard !Task.isCancelled, pressed else { return }
                                     longPressFired = true
                                     PlayBarHaptics.fire(.heavy)
                                     longPressAction()
                                 }
                             }
-                            coordinator?.activeID = id
+                            // calmPress 不报 active:融合桥永不在播放键旁出现。
+                            if !calmPress { coordinator?.activeID = id }
                             if !reduceMotion {
-                                withAnimation(.spring(response: 0.30,
-                                                      dampingFraction: 0.55)) {
-                                    scale = 1.14
+                                if calmPress {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        scale = 0.95
+                                    }
+                                } else {
+                                    withAnimation(.spring(response: 0.30,
+                                                          dampingFraction: 0.55)) {
+                                        scale = 1.14
+                                    }
                                 }
                             }
                         }
@@ -1182,7 +1193,7 @@ struct LiquidButton<Label: View>: View {
                                  value.translation.height) > 12 {
                             longPressTask?.cancel()
                         }
-                        if !reduceMotion {
+                        if !reduceMotion, !calmPress {
                             // 橡皮筋跟随:横向限幅约 10pt、纵向约 7pt。
                             offset = CGSize(
                                 width: 10 * tanh(value.translation.width / 26),
@@ -1195,10 +1206,17 @@ struct LiquidButton<Label: View>: View {
                         longPressTask?.cancel()
                         coordinator?.activeID = nil
                         coordinator?.activeOffset = .zero
-                        withAnimation(.spring(response: 0.42,
-                                              dampingFraction: 0.52)) {
-                            scale = 1
-                            offset = .zero
+                        if calmPress {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                scale = 1
+                                offset = .zero
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.42,
+                                                  dampingFraction: 0.52)) {
+                                scale = 1
+                                offset = .zero
+                            }
                         }
                         // 轻点才触发;拖动后松手不误触发原功能;
                         // 长按已触发(切模式)时松手不再短按触发。
@@ -1217,6 +1235,8 @@ struct LiquidButton<Label: View>: View {
 
 /// 融合桥:拖动按钮靠近相邻按钮时,在两者之间画一条液态桥,
 /// 间距越小越明显;静止/远离时完全不画。
+/// 播放键永不参与(佬拍板无液滴):播放键作 active 或邻居时
+/// 都不画,避免小液态胶囊压上一首图标与进度环。
 struct LiquidMeltBridge: View {
     @ObservedObject var coordinator: LiquidMeltCoordinator
 
@@ -1243,14 +1263,14 @@ struct LiquidMeltBridge: View {
     }
 
     private var bridgeGeometry: (rect: CGRect, opacity: Double)? {
-        guard let activeID = coordinator.activeID,
+        guard let activeID = coordinator.activeID, activeID != "play",
               let active = coordinator.frames[activeID] else { return nil }
         let shifted = active.offsetBy(dx: coordinator.activeOffset.width,
                                       dy: coordinator.activeOffset.height)
         // 找水平方向最近的相邻按钮(同排,y 中心接近)。
         var best: CGRect?
         var bestGap: CGFloat = .greatestFiniteMagnitude
-        for (id, frame) in coordinator.frames where id != activeID {
+        for (id, frame) in coordinator.frames where id != activeID && id != "play" {
             guard abs(frame.midY - shifted.midY) < 30 else { continue }
             let gap = frame.minX > shifted.maxX
                 ? frame.minX - shifted.maxX
@@ -1469,7 +1489,8 @@ struct NowPlayingBar: View {
                     .accessibilityLabel("上一首")
 
                     LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
-                                 longPressAction: { cycleModeWithToast() }) { player.toggle() } label: {
+                                 longPressAction: { cycleModeWithToast() },
+                                 calmPress: true) { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: isCompactLandscape ? 24 : 23, weight: .semibold))
                             .frame(width: 48, height: 42)
@@ -1559,7 +1580,8 @@ struct NowPlayingBar: View {
             searchButtons
             transportButton("backward.end.fill", size: 19, label: "上一首", width: 36) { store.playPrevious() }
             LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
-                                 longPressAction: { cycleModeWithToast() }) { player.toggle() } label: {
+                                 longPressAction: { cycleModeWithToast() },
+                                 calmPress: true) { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 25, weight: .semibold))
                     .foregroundColor(.white)
@@ -1606,7 +1628,8 @@ struct NowPlayingBar: View {
             transportButton("backward.end.fill", size: 18, label: "上一首", width: 36) { store.playPrevious() }
 
             LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
-                                 longPressAction: { cycleModeWithToast() }) { player.toggle() } label: {
+                                 longPressAction: { cycleModeWithToast() },
+                                 calmPress: true) { player.toggle() } label: {
                 CapsuleProgressRing(duration: player.duration) {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 20, weight: .semibold))
