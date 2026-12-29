@@ -25,7 +25,7 @@ final class LibrarySyncService: ObservableObject {
 
     /// 备用服务器（InstaBox）。与 BackendService.fallbackBaseURL 同机，
     /// 但歌词/封面库只放这里，不走主力 Uppcoder。
-    static let baseURL = URL(
+    nonisolated static let baseURL = URL(
         string: "https://8787-agrjzewqxkuglos75h7emni7o4.instabox.tech")!
 
     @Published private(set) var syncedLyricsCount = 0
@@ -72,8 +72,8 @@ final class LibrarySyncService: ObservableObject {
     /// sync-list（限流 10 次/分钟/IP），只重跑 diff 续补。
     private var lastSyncListFingerprint: String?
 
-    private static let countsKey = "bobo_library_sync_counts"
-    private static let lastSyncKey = "bobo_library_sync_last_at"
+    private nonisolated static let countsKey = "bobo_library_sync_counts"
+    private nonisolated static let lastSyncKey = "bobo_library_sync_last_at"
 
     private init() {
         let defaults = UserDefaults.standard
@@ -86,7 +86,7 @@ final class LibrarySyncService: ObservableObject {
         if last > 0 { lastSyncDate = Date(timeIntervalSince1970: last) }
     }
 
-    private static var syncDirectory: URL {
+    private nonisolated static var syncDirectory: URL {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let url = base
@@ -97,7 +97,7 @@ final class LibrarySyncService: ObservableObject {
         return url
     }
 
-    private static var lyricsDirectory: URL {
+    private nonisolated static var lyricsDirectory: URL {
         let url = syncDirectory.appendingPathComponent("Lyrics", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: url, withIntermediateDirectories: true)
@@ -252,7 +252,7 @@ final class LibrarySyncService: ObservableObject {
         }
     }
 
-    private static func fingerprint(of songs: [NeteaseSong]) -> String {
+    private nonisolated static func fingerprint(of songs: [NeteaseSong]) -> String {
         var hasher = SHA256()
         for song in songs {
             hasher.update(data: Data("\(song.id)|\(song.albumCoverUrl);".utf8))
@@ -262,7 +262,7 @@ final class LibrarySyncService: ObservableObject {
 
     /// 优先级排序：当前播放第一，其后按距当前在歌单中的位置由近到远
     /// （同距先后面再前面，顺着播放方向），无当前歌曲时按歌单顺序。
-    static func prioritized(
+    nonisolated static func prioritized(
         _ songs: [NeteaseSong], currentSongID: Int?
     ) -> [NeteaseSong] {
         guard let currentSongID,
@@ -432,10 +432,8 @@ final class LibrarySyncService: ObservableObject {
                 group.addTask {
                     var missing: [String] = []
                     for item in chunk {
-                        let sizedKey = await MainActor.run {
-                            CoverCache.shared.sizedCoverURL(
-                                for: item.coverUrl, pixelSize: 520)
-                        }
+                        let sizedKey = CoverCache.shared.sizedCoverURL(
+                            for: item.coverUrl, pixelSize: 520)
                         if !(await PersistentLibraryCache.hasCoverData(for: sizedKey)) {
                             missing.append(item.coverKey)
                         }
@@ -497,9 +495,8 @@ final class LibrarySyncService: ObservableObject {
         guard let url = URL(string: urlString),
               let data = await getData(url: url),
               isImageData(data) else { return nil }
-        let sizedKey = await MainActor.run {
-            CoverCache.shared.sizedCoverURL(for: item.coverUrl, pixelSize: 520)
-        }
+        let sizedKey = CoverCache.shared.sizedCoverURL(
+            for: item.coverUrl, pixelSize: 520)
         await PersistentLibraryCache.saveCoverData(data, for: sizedKey)
         return (item.coverKey, serverHashes[item.coverKey] ?? sha256Hex(data))
     }
@@ -576,7 +573,7 @@ final class LibrarySyncService: ObservableObject {
     /// - {lyrics:{id:hash}, covers520:{coverKey:hash}}（服务器全表 hash，
     ///   本地比对出缺失/变更，并留 hash 供下载后入清单）
     /// - 以上任意再包一层 {data:{...}} / {result:{...}}
-    static func parseDiff(
+    nonisolated static func parseDiff(
         _ json: Any,
         localLyrics: [String: String],
         localCovers: [String: String]
@@ -666,7 +663,7 @@ final class LibrarySyncService: ObservableObject {
     /// - {lyrics:[{id,hash,lrc|lyric|text,override}]}（items/results/data 同理）
     /// - {lyrics:{id:"lrc"}} / {lyrics:{id:{hash,lrc,override}}}
     /// - 顶层直接是数组
-    static func parseLyricBundle(_ json: Any) -> [BundleLyric] {
+    nonisolated static func parseLyricBundle(_ json: Any) -> [BundleLyric] {
         var entries: [BundleLyric] = []
         func absorbArray(_ array: [Any]) {
             for item in array {
@@ -717,7 +714,7 @@ final class LibrarySyncService: ObservableObject {
         return entries
     }
 
-    private static func unwrap(_ json: Any) -> [String: Any]? {
+    private nonisolated static func unwrap(_ json: Any) -> [String: Any]? {
         guard let dict = json as? [String: Any] else { return nil }
         for key in ["data", "result"] {
             if let nested = dict[key] as? [String: Any] { return nested }
@@ -725,24 +722,24 @@ final class LibrarySyncService: ObservableObject {
         return dict
     }
 
-    private static func intValue(_ value: Any?) -> Int? {
+    private nonisolated static func intValue(_ value: Any?) -> Int? {
         if let int = value as? Int { return int }
         if let number = value as? NSNumber { return number.intValue }
         if let string = value as? String { return Int(string) }
         return nil
     }
 
-    private static func stringValue(_ value: Any?) -> String? {
+    private nonisolated static func stringValue(_ value: Any?) -> String? {
         value as? String
     }
 
-    private static func boolValue(_ value: Any?) -> Bool? {
+    private nonisolated static func boolValue(_ value: Any?) -> Bool? {
         if let bool = value as? Bool { return bool }
         if let number = value as? NSNumber { return number.boolValue }
         return nil
     }
 
-    private static func intArray(_ value: Any?) -> [Int]? {
+    private nonisolated static func intArray(_ value: Any?) -> [Int]? {
         guard let array = value as? [Any] else { return nil }
         return array.compactMap { item in
             if let id = intValue(item) { return id }
@@ -753,7 +750,7 @@ final class LibrarySyncService: ObservableObject {
         }
     }
 
-    private static func stringArray(_ value: Any?) -> [String]? {
+    private nonisolated static func stringArray(_ value: Any?) -> [String]? {
         guard let array = value as? [Any] else { return nil }
         return array.compactMap { item in
             if let string = item as? String { return string }
@@ -764,7 +761,7 @@ final class LibrarySyncService: ObservableObject {
         }
     }
 
-    private static func stringDict(_ value: Any?) -> [String: String]? {
+    private nonisolated static func stringDict(_ value: Any?) -> [String: String]? {
         guard let dict = value as? [String: Any] else { return nil }
         var result: [String: String] = [:]
         for (key, item) in dict {
