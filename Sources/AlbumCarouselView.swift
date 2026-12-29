@@ -737,8 +737,10 @@ struct Cover: View {
 struct AlbumCarouselView: View {
     let albums: [NeteaseAlbum]
     var transitionStage: PlaybackTransitionStage = .idle
-    /// 每次变化都表示"定位到当前播放歌曲"
+    /// 每次变化都表示"定位到当前播放歌曲"(点播放栏封面)
     var locateTick: Int = 0
+    /// 每次变化都表示"回到第一张封面"(双击播放栏歌名/空白区)
+    var homeTick: Int = 0
     var isImmersive: Bool = false
     /// 歌词状态:双击中心封面切换。歌词只占中心封面方块那一块,
     /// 两侧封面与倒影保留变暗,中心标题保留,不是单开一页。
@@ -792,6 +794,7 @@ struct AlbumCarouselView: View {
     init(albums: [NeteaseAlbum],
          transitionStage: PlaybackTransitionStage = .idle,
          locateTick: Int = 0,
+         homeTick: Int = 0,
          isImmersive: Bool = false,
          showLyrics: Binding<Bool>,
          isSearchMode: Bool = false,
@@ -802,6 +805,7 @@ struct AlbumCarouselView: View {
         self.albums = albums
         self.transitionStage = transitionStage
         self.locateTick = locateTick
+        self.homeTick = homeTick
         self.isImmersive = isImmersive
         self._showLyrics = showLyrics
         self.isSearchMode = isSearchMode
@@ -1002,6 +1006,7 @@ struct AlbumCarouselView: View {
                 animateTo(idx)
             }
             .onChange(of: locateTick) { _ in locateCurrent() }
+            .onChange(of: homeTick) { _ in goFirstCover() }
             .onChange(of: searchGeneration) { generation in
                 lastSeenSearchGeneration = generation
                 // 新一轮搜索结果到达:中心重置到首条结果。
@@ -1445,6 +1450,12 @@ struct AlbumCarouselView: View {
             center = idx
         }
         prefetch(around: idx)
+    }
+
+    /// 回到第一张封面(首页):平滑滑动到轮播第一项。
+    private func goFirstCover() {
+        guard !albums.isEmpty else { return }
+        animateTo(0)
     }
 
     /// 定位到当前播放歌曲:平滑滑动,到位后轻微弹一下

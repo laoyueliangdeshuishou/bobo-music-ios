@@ -10,6 +10,8 @@ struct ContentView: View {
     @State private var showLogin = false
     @State private var showLyrics = false
     @State private var locateTick = 0
+    /// 双击播放栏回第一张封面(首页)的触发信号,与点封面定位当前播放分开。
+    @State private var homeTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
     /// 层级展开看门狗:与 transitionTask 独立,展开任务被任何路径取消时
@@ -119,7 +121,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { if isPausedUIHidden { pausedUIRevealed = true }; hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, homeTick: homeTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { if isPausedUIHidden { pausedUIRevealed = true }; hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
                     // 搜索框显隐的动画绝不能波及轮播:滑动封面触发收键盘时,
@@ -607,13 +609,14 @@ struct ContentView: View {
     }
 
     /// 点 ✕ 退出搜索:轮播回歌单,正在放的歌继续不中断。
-    /// 双击播放栏歌名/空白区回封面首页:关歌词、退搜索、轮播定位当前
-    /// 专辑。无提示、无角标(佬明确不要)。
+    /// 双击播放栏歌名/空白区回第一张封面(首页):关歌词、退搜索、
+    /// 轮播定位第一项。无提示、无角标(佬明确不要)。
+    /// 回正在播放歌曲的封面是点播放栏封面(onLocate),两者别混。
     private func goCoverHome() {
         showLyrics = false
         if isSearchMode { exitSearch() }
         hideSearchField()
-        locateTick += 1
+        homeTick += 1
     }
 
     private func exitSearch() {
