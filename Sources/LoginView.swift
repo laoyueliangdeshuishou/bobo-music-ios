@@ -7,6 +7,7 @@ struct LoginView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = QRLoginModel()
+    @ObservedObject private var librarySync = LibrarySyncService.shared
     @State private var showLogoutConfirmation = false
     @Namespace private var styleSegmentNamespace
 
@@ -183,6 +184,17 @@ struct LoginView: View {
                 }
             }
             .padding(.vertical, 10)
+            Divider().overlay(Color.white.opacity(0.13))
+            HStack {
+                Text("歌词封面同步")
+                    .font(.system(size: 15, weight: .medium))
+                Spacer()
+                Text(librarySync.statusLine)
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.6))
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 10)
         }
         .toggleStyle(LiquidGlassToggleStyle())
         .foregroundColor(.white)
@@ -263,6 +275,7 @@ struct LoginView: View {
             Task {
                 await AudioFileCache.shared.clear()
                 await PersistentLibraryCache.clear(uid: oldUID)
+                await LibrarySyncService.shared.resetAfterClear()
             }
         }
         model.start(onSuccess: success)

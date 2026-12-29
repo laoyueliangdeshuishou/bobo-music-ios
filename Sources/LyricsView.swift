@@ -15,14 +15,35 @@ enum LyricsState: Equatable {
     case none
 }
 
-/// 歌词来源：网易云第一来源（用已有登录态与歌曲 ID），
-/// 查不到/无歌词/请求失败时再查 LRCLIB 兜底。失败不影响播放。
+/// 歌词来源：本地同步（备服务器全量同步落盘，override 优先）
+/// → 网易云直连 → LRCLIB 兜底。失败不影响播放。
 @MainActor
 final class LyricsService {
     static let shared = LyricsService()
     private var cache: [Int: LyricsState] = [:]
 
     func lyrics(for song: NeteaseSong) async -> LyricsState {
+        // 本地同步歌词优先于内存缓存：后台同步刚落盘的 override
+        // 不等重启即可生效。
+        if let local = await LibrarySyncService.shared.localLyrics(
+            songID: song.id) {
+            let lines = Self.parseLRC(local.text)
+            if !lines.isEmpty {
+                cache[song.id] = .synced(lines)
+                return .synced(lines)
+            }
+            let plain = local.text
+                .split(separator: "\n")
+                .map { Self.stripTags(String($0)) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            if !plain.isEmpty {
+                cache[song.id] = .plain(plain)
+                return .plain(plain)
+            }
+            // 服务器明确 override 为空（无歌词）：不再查其他来源。
+            if local.override { return .none }
+        }
         if let hit = cache[song.id] { return hit }
         var state = await neteaseLyrics(id: song.id)
         if state == .none {
