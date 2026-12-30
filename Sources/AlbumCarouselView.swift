@@ -360,10 +360,12 @@ final class CoverCache {
             values[displayKey] = max(values[displayKey, default: 0], priority)
             let previewKey = sizedCoverURL(for: key, pixelSize: 520)
             values[previewKey] = max(values[previewKey, default: 0], priority)
-            // 中心 800 先走备服务器直链，同样登记优先级防拖动误丢弃。
-            let backupKey = LibrarySyncService.backupCoverURLString(
-                coverUrl: key, pixelSize: 800)
-            values[backupKey] = max(values[backupKey, default: 0], priority)
+            // 中心 800 先走统一域名网关、旧备用兜底（library 只认
+            // 备用机），两条直链都登记优先级防拖动误丢弃。
+            for backupKey in LibrarySyncService.coverURLStrings(
+                coverUrl: key, pixelSize: 800) {
+                values[backupKey] = max(values[backupKey, default: 0], priority)
+            }
         }
         assign(center, 1000)
         for distance in 1...15 {
@@ -483,30 +485,35 @@ final class CoverCache {
     /// 经下载池去重、后台解码，不再下载/解码原图。
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
-        // 中心先显本地 520（CardCover 已处理），800 优先备服务器
-        // （进 URLCache 300MB 最近使用），不可达再回退网易云 CDN。
-        let backupKey = LibrarySyncService.backupCoverURLString(
-            coverUrl: key, pixelSize: 800)
-        // 先查 URLCache（300MB 最近使用）；未命中走无缓存 session 拉
-        // 备服，成功才手动入 URLCache，避免 404（服务器还没备好）
-        // 被缓存后长期挡住重试。
+        // 中心先显本地 520（CardCover 已处理），800 优先统一域名
+        // 网关、旧备用兜底（library 只认备用机，不走旧主力；
+        // 进 URLCache 300MB 最近使用），都不可达再回退网易云 CDN。
+        // 先查 URLCache；未命中走无缓存 session 拉，成功才手动入
+        // URLCache，避免 404（服务器还没备好）被缓存后长期挡住重试。
         var data: Data?
-        if let backupURL = URL(string: backupKey),
-           let cached = URLCache.shared.cachedResponse(
-               for: URLRequest(url: backupURL)),
-           !cached.data.isEmpty {
-            data = cached.data
-        } else if let downloaded = await CoverDataPool.shared.data(
-            for: backupKey, useURLCache: false) {
-            data = downloaded
+        for backupKey in LibrarySyncService.coverURLStrings(
+            coverUrl: key, pixelSize: 800) {
             if let backupURL = URL(string: backupKey),
-               let response = HTTPURLResponse(
-                   url: backupURL, statusCode: 200,
-                   httpVersion: "HTTP/1.1",
-                   headerFields: ["Content-Type": "image/png"]) {
-                URLCache.shared.storeCachedResponse(
-                    CachedURLResponse(response: response, data: downloaded),
-                    for: URLRequest(url: backupURL))
+               let cached = URLCache.shared.cachedResponse(
+                   for: URLRequest(url: backupURL)),
+               !cached.data.isEmpty {
+                data = cached.data
+                break
+            }
+            if let downloaded = await CoverDataPool.shared.data(
+                for: backupKey, useURLCache: false) {
+                data = downloaded
+                if let backupURL = URL(string: backupKey),
+                   let response = HTTPURLResponse(
+                       url: backupURL, statusCode: 200,
+                       httpVersion: "HTTP/1.1",
+                       headerFields: ["Content-Type": "image/png"]) {
+                    URLCache.shared.storeCachedResponse(
+                        CachedURLResponse(
+                            response: response, data: downloaded),
+                        for: URLRequest(url: backupURL))
+                }
+                break
             }
         }
         if data == nil {
