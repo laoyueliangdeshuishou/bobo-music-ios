@@ -10,8 +10,10 @@ enum PersistentLibraryCache {
 
     /// 封面目录容量上限：超过后按修改时间 LRU 淘汰到目标值留滞回，
     /// 避免每次写入都全量扫描。命中时 touch（节流到天级）更新修改时间。
-    private static let coverCacheLimitBytes = 200 * 1024 * 1024
-    private static let coverCacheTrimTargetBytes = 170 * 1024 * 1024
+    /// 520 封面全量同步（约 5000 首）后上限 1.2GB，
+    /// 超限 LRU 淘汰到约 1.05GB 留滞回。
+    private static let coverCacheLimitBytes = 1_200_000_000
+    private static let coverCacheTrimTargetBytes = 1_050_000_000
     private static let trimState = CoverTrimState()
 
     /// trim 的并发与节流状态，全部经锁保护。
@@ -122,6 +124,9 @@ enum PersistentLibraryCache {
                 .appendingPathComponent(String(uid), isDirectory: true)
             try? FileManager.default.removeItem(at: library)
             try? FileManager.default.removeItem(at: base.appendingPathComponent(coverName, isDirectory: true))
+            // 同步歌词与 hash 清单随清除缓存一并删除。
+            try? FileManager.default.removeItem(
+                at: base.appendingPathComponent("LibrarySync", isDirectory: true))
         }.value
     }
 

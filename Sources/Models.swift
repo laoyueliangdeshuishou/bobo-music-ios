@@ -632,6 +632,11 @@ final class AppStore: ObservableObject {
         songs = list
         albums = result
         restoreLastSongIfNeeded()
+        // 打开 App（本地缓存先显示）/喜欢列表刷新后，后台全量同步
+        // 歌词+520 封面到备服务器清单；不阻塞、不弹错误，
+        // 流量与 WiFi 都全量，当前播放与邻近优先。
+        LibrarySyncService.shared.sync(
+            songs: list, currentSongID: currentSong?.id)
     }
 
     /// 读取本地缓存,成功则立即显示

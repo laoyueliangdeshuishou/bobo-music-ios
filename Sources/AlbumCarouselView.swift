@@ -161,11 +161,13 @@ final class CoverPreloadCoordinator {
 
     private var albums: [NeteaseAlbum] = []
     private var preloadTask: Task<Void, Never>?
-    /// 邻卡（中心 ±7）缩略图进内存的预载任务：与 ±50 窗口落盘预载分开，
+    /// 邻卡（中心 ±15）缩略图进内存的预载任务：与 ±50 窗口落盘预载分开，
     /// 播放时也不暂停——可见范围的封面提前解码进内存，滑动/切歌时不再
     /// 逐个晚到淡入（周围封面「刷新一次」的真因）。
     private var neighborTask: Task<Void, Never>?
     private var neighborCenter: Int?
+    /// 上次邻卡预载中心，用于判断滑动方向：同距时滑动方向一侧先解码。
+    private var lastNeighborCenter: Int?
     /// 预载进行中又有新落点时记下待跑中心，当前批跑完再补跑；
     /// 不再取消在飞批次——取消会让已下载一半的邻卡作废，滑动停稳后
     /// 仍要晚到淡入（刷新问题残留来源之一）。
@@ -210,7 +212,9 @@ final class CoverPreloadCoordinator {
         restartWindow()
     }
 
-    /// 中心 ±7 张缩略图提前下载+解码进内存缓存，按距中心近到远。
+    /// 中心 ±15 张缩略图提前下载+解码进内存缓存，按距中心近到远、
+    /// 同距滑动方向一侧优先；全量同步后基本是本地 520 解码，
+    /// 快速滑动不再空白。
     /// 与可见卡共用 CoverCache.loadThumbnail（下载池去重、优先级已由
     /// updatePriorities 登记），已在内存的直接跳过；新落点取消旧任务，
     /// 避免快甩时堆积无用下载。
@@ -220,12 +224,20 @@ final class CoverPreloadCoordinator {
             neighborPendingCenter = center
             return
         }
+        let direction = center >= (lastNeighborCenter ?? center) ? 1 : -1
+        lastNeighborCenter = center
         neighborCenter = center
-        let lo = max(0, center - 7)
-        let hi = min(albums.count - 1, center + 7)
+        let lo = max(0, center - 15)
+        let hi = min(albums.count - 1, center + 15)
         guard lo <= hi else { return }
         let keys = Array(lo...hi)
-            .sorted { abs($0 - center) < abs($1 - center) }
+            .sorted { lhs, rhs in
+                let ld = abs(lhs - center)
+                let rd = abs(rhs - center)
+                if ld != rd { return ld < rd }
+                // 同距：滑动方向一侧先解码。
+                return (lhs - center) * direction > (rhs - center) * direction
+            }
             .map { albums[$0].coverUrl }
             .filter { !$0.isEmpty }
         neighborTask = Task(priority: .utility) {
@@ -311,9 +323,9 @@ final class CoverCache {
         thumbnailStore.totalCostLimit = 96 * 1024 * 1024
         URLCache.shared.memoryCapacity = 64 * 1024 * 1024
         // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
-        // session + 自有 Covers 目录），150MB 足够；网易云 API 用自有
-        // session，不受影响。
-        URLCache.shared.diskCapacity = 150 * 1024 * 1024
+        // session + 自有 Covers 目录），上限 300MB 只保留最近使用
+        // （URLCache 自带 LRU）；网易云 API 用自有 session，不受影响。
+        URLCache.shared.diskCapacity = 300 * 1024 * 1024
         // 一次性清理存量双份数据：旧版本把 520px 图同时存进了 URLCache，
         // 升级首启清掉，800px 图随后按需重下（中心卡短暂先显 520px 图）。
         let purgeKey = "bobo.coverCache.urlCachePurged.v1"
@@ -348,11 +360,15 @@ final class CoverCache {
             values[displayKey] = max(values[displayKey, default: 0], priority)
             let previewKey = sizedCoverURL(for: key, pixelSize: 520)
             values[previewKey] = max(values[previewKey, default: 0], priority)
+            // 中心 800 先走备服务器直链，同样登记优先级防拖动误丢弃。
+            let backupKey = LibrarySyncService.backupCoverURLString(
+                coverUrl: key, pixelSize: 800)
+            values[backupKey] = max(values[backupKey, default: 0], priority)
         }
         assign(center, 1000)
-        for distance in 1...7 {
-            assign(center - distance, 700 - distance * 40)
-            assign(center + distance, 700 - distance * 40)
+        for distance in 1...15 {
+            assign(center - distance, max(120, 700 - distance * 40))
+            assign(center + distance, max(120, 700 - distance * 40))
         }
         for distance in 0...3 {
             assign(predictedCenter - distance, 300 - distance * 30)
@@ -382,7 +398,8 @@ final class CoverCache {
 
     /// 网易云 CDN 支持 param=宽y高，按目标像素尺寸限流下载，不再传原图；
     /// 非网易云域名无法限流，回退原始 URL（仅靠解码上限省内存）。
-    private func sizedCoverURL(for key: String, pixelSize: Int) -> String {
+    /// 520 同步封面写入 Covers 目录沿用同一 key 映射，故不设 private。
+    func sizedCoverURL(for key: String, pixelSize: Int) -> String {
         let cacheKey = "\(pixelSize)|\(key)"
         if let cached = sizedURLLock.withLock({ sizedURLCache[cacheKey] }) {
             return cached
@@ -466,8 +483,38 @@ final class CoverCache {
     /// 经下载池去重、后台解码，不再下载/解码原图。
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
-        let displayKey = sizedCoverURL(for: key, pixelSize: 800)
-        guard let data = await CoverDataPool.shared.data(for: displayKey, useURLCache: true) else { return nil }
+        // 中心先显本地 520（CardCover 已处理），800 优先备服务器
+        // （进 URLCache 300MB 最近使用），不可达再回退网易云 CDN。
+        let backupKey = LibrarySyncService.backupCoverURLString(
+            coverUrl: key, pixelSize: 800)
+        // 先查 URLCache（300MB 最近使用）；未命中走无缓存 session 拉
+        // 备服，成功才手动入 URLCache，避免 404（服务器还没备好）
+        // 被缓存后长期挡住重试。
+        var data: Data?
+        if let backupURL = URL(string: backupKey),
+           let cached = URLCache.shared.cachedResponse(
+               for: URLRequest(url: backupURL)),
+           !cached.data.isEmpty {
+            data = cached.data
+        } else if let downloaded = await CoverDataPool.shared.data(
+            for: backupKey, useURLCache: false) {
+            data = downloaded
+            if let backupURL = URL(string: backupKey),
+               let response = HTTPURLResponse(
+                   url: backupURL, statusCode: 200,
+                   httpVersion: "HTTP/1.1",
+                   headerFields: ["Content-Type": "image/png"]) {
+                URLCache.shared.storeCachedResponse(
+                    CachedURLResponse(response: response, data: downloaded),
+                    for: URLRequest(url: backupURL))
+            }
+        }
+        if data == nil {
+            let displayKey = sizedCoverURL(for: key, pixelSize: 800)
+            data = await CoverDataPool.shared.data(
+                for: displayKey, useURLCache: true)
+        }
+        guard let data else { return nil }
         let image = await Self.decode(data: data, maxPixelSize: 800)
         if let image {
             displayStore.setObject(image, forKey: key as NSString,
