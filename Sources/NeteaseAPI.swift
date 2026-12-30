@@ -211,6 +211,12 @@ final class NeteaseAPI {
         return v > 0 ? v : nil
     }
 
+    /// 已保存的喜欢歌单 id（fetchLikedSongs 时写入）；未拉过歌单时为 nil。
+    func likedPlaylistID(uid: Int) -> Int? {
+        let value = UserDefaults.standard.integer(forKey: "netease_liked_playlist_id_\(uid)")
+        return value > 0 ? value : nil
+    }
+
     func isLoggedIn() -> Bool {
         // 扫全部 cookie 而非 cookies(for:):后者按 domain/path/secure
         // 精确匹配请求 URL,MUSIC_U 若以 .163.com 等形态下发会被
@@ -250,6 +256,8 @@ final class NeteaseAPI {
             let lid   = (lists.first?["id"] as? Int)
                 ?? (lists.first?["id"] as? NSNumber)?.intValue
         else { throw APIError.failed("喜欢歌单列表缺失") }
+        // 保存喜欢歌单 id，播放上报 sourceId 用真实来源（按 uid 隔离）。
+        UserDefaults.standard.set(lid, forKey: "netease_liked_playlist_id_\(uid)")
 
         // 详情一次拉 1000 首，响应大、弱网慢，给 30 秒避免误杀。
         let r2 = try await post(path: "/v3/playlist/detail",
