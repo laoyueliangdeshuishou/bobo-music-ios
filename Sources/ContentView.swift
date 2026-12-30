@@ -8,6 +8,10 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
+    /// 服务器下发首页板块的当前选中项（仅高亮，不改轮播内容结构）。
+    @State private var selectedSectionID: String?
+    /// 本次启动已关掉的维护提示签名；内容变化会重新弹。
+    @State private var dismissedMaintenanceSignature = ""
     @State private var showLyrics = false
     @State private var locateTick = 0
     /// 双击播放栏回第一张封面(首页)的触发信号,与点封面定位当前播放分开。
@@ -103,11 +107,22 @@ struct ContentView: View {
                             .font(.system(size: 48, weight: .light))
                             .opacity(0.4)
                     }
+                    // 空态文案服务器下发优先（emptyStateTitle），
+                    // 未登录保留登录引导内置文案；副标题空则隐藏。
                     Text(store.isLoading
                          ? "正在加载…"
-                         : (store.isLoggedIn ? "歌单还没加载出来，点这里重试" : "点左上角登录网易云音乐"))
+                         : (store.isLoggedIn
+                            ? (store.remoteConfig.emptyStateTitle
+                               ?? "歌单还没加载出来，点这里重试")
+                            : "点左上角登录网易云音乐"))
                         .font(.subheadline)
                         .opacity(0.6)
+                    if !store.isLoading,
+                       let subtitle = store.remoteConfig.emptyStateSubtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .opacity(0.45)
+                    }
                 }
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -159,6 +174,76 @@ struct ContentView: View {
             // 不再挂在根 ZStack 上——挂根上会把轮播卡片的
             // position/rotation3D 一并隐式动画,滑动收键盘时封面散开拉伸。
             .animation(.easeInOut(duration: 0.25), value: showSearchField)
+        }
+        // 服务器下发首页标题 + 板块条：标题下发非空或有可见板块时
+        // 才出现；空板块数组保持内置布局（无板块条）。沉浸/暂停隐藏/
+        // 搜索时不显示，不参与轮播布局计算。
+        .overlay(alignment: .top) {
+            if (store.remoteConfig.hasServerHomeTitle
+                || !store.remoteConfig.visibleHomeSections.isEmpty)
+                && !isImmersiveHidden && !isPausedUIHidden
+                && !effectiveSearchMode {
+                VStack(spacing: 8) {
+                    Text(store.remoteConfig.homeTitle)
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if !store.remoteConfig.visibleHomeSections.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(
+                                    store.remoteConfig.visibleHomeSections,
+                                    id: \.stableID
+                                ) { section in
+                                    let selected = (selectedSectionID
+                                        ?? store.remoteConfig
+                                            .visibleHomeSections.first?
+                                            .stableID) == section.stableID
+                                    Button {
+                                        selectedSectionID = section.stableID
+                                    } label: {
+                                        VStack(spacing: 1) {
+                                            Text(store.remoteConfig
+                                                .sectionTitle(section))
+                                                .font(.subheadline.weight(
+                                                    selected ? .semibold
+                                                             : .regular))
+                                                .lineLimit(1)
+                                            if let subtitle = store
+                                                .remoteConfig
+                                                .sectionSubtitle(section) {
+                                                Text(subtitle)
+                                                    .font(.caption2)
+                                                    .lineLimit(1)
+                                                    .opacity(0.75)
+                                            }
+                                        }
+                                        .foregroundColor(selected
+                                            ? store.remoteConfig.accentTextColor
+                                            : .white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background {
+                                            if selected {
+                                                Capsule().fill(store
+                                                    .remoteConfig.accentColor)
+                                            } else {
+                                                GlassBarBackground(radius: 20)
+                                            }
+                                        }
+                                        .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
+                .padding(.top, 12)
+                .animation(.easeInOut(duration: 0.42),
+                           value: isImmersiveHidden)
+            }
         }
         // 账号入口独立悬浮在主界面上层，不参与轮播过渡阶段的显隐与布局计算。
         .overlay(alignment: .topLeading) {
@@ -213,7 +298,7 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "megaphone.fill")
                         .font(.caption)
-                        .foregroundColor(Color(red: 0.82, green: 1.0, blue: 0.01))
+                        .foregroundColor(store.remoteConfig.accentColor)
                     Text(store.bannerText)
                         .font(.subheadline)
                         .foregroundColor(.white)
@@ -266,6 +351,29 @@ struct ContentView: View {
         })
         .sheet(isPresented: $showLogin) {
             LoginView().environmentObject(store)
+        }
+        // 主题强调色：按钮/高亮跟随服务器下发（坏值已回内置）。
+        .tint(store.remoteConfig.accentColor)
+        // 维护提示：enabled 时启动弹出，可关掉进本地离线播放，
+        // 不锁死界面；同一条本次启动关掉后不再弹，内容变了再弹。
+        .alert(
+            store.remoteConfig.maintenanceTitle,
+            isPresented: Binding(
+                get: {
+                    store.remoteConfig.maintenanceEnabled
+                        && dismissedMaintenanceSignature
+                            != store.remoteConfig.maintenanceSignature
+                },
+                set: { presented in
+                    if !presented {
+                        dismissedMaintenanceSignature =
+                            store.remoteConfig.maintenanceSignature
+                    }
+                })
+        ) {
+            Button("知道了，离线播放", role: .cancel) {}
+        } message: {
+            Text(store.remoteConfig.maintenanceMessage)
         }
         .onAppear(perform: bootstrap)
         .onDisappear {
@@ -1474,7 +1582,8 @@ struct NowPlayingBar: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
 
-                GlassProgressRow(isCompactLandscape: isCompactLandscape,
+                GlassProgressRow(accentColor: store.remoteConfig.accentColor,
+                                 isCompactLandscape: isCompactLandscape,
                                  duration: player.duration)
 
                 HStack(spacing: isCompactLandscape ? 10 : 16) {
@@ -1597,7 +1706,7 @@ struct NowPlayingBar: View {
         .padding(.bottom, isCompactLandscape ? 10 : 15)
         .frame(maxWidth: barMaxWidth)
         .background { GlassBarBackground(radius: 20, clearRefraction: true) }
-        .overlay(alignment: .bottom) { EdgeProgressControl(duration: player.duration) }
+        .overlay(alignment: .bottom) { EdgeProgressControl(accentColor: store.remoteConfig.accentColor, duration: player.duration) }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -1630,7 +1739,7 @@ struct NowPlayingBar: View {
             LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
                                  longPressAction: { cycleModeWithToast() },
                                  calmPress: true) { player.toggle() } label: {
-                CapsuleProgressRing(duration: player.duration) {
+                CapsuleProgressRing(accentColor: store.remoteConfig.accentColor, duration: player.duration) {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundColor(.white)
@@ -1676,6 +1785,7 @@ struct NowPlayingBar: View {
 /// 玻璃样式的时间+进度行:拖动状态自持,进度更新只重绘这一行,
 /// 不牵连播放栏本体、流光与轮播。视觉与原来完全一致。
 private struct GlassProgressRow: View {
+    var accentColor: Color = .white
     let isCompactLandscape: Bool
     let duration: Double
     @ObservedObject private var clock = AudioPlayer.shared.clock
@@ -1739,7 +1849,7 @@ private struct GlassProgressRow: View {
                     .frame(height: trackHeight)
 
                 Capsule()
-                    .fill(Color.white.opacity(0.9))
+                    .fill(accentColor.opacity(0.95))
                     .frame(width: max(2, thumbX), height: trackHeight)
 
                 Circle()
@@ -1779,6 +1889,7 @@ private struct GlassProgressRow: View {
 
 /// 黑胶样式贴在栏底边的进度，可拖动跳转。只观察进度时钟。
 private struct EdgeProgressControl: View {
+    var accentColor: Color = .white
     let duration: Double
     @ObservedObject private var clock = AudioPlayer.shared.clock
     @State private var isScrubbing = false
@@ -1796,7 +1907,7 @@ private struct EdgeProgressControl: View {
             ZStack(alignment: .bottomLeading) {
                 Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
                 Rectangle()
-                    .fill(Color.white)
+                    .fill(accentColor)
                     .frame(width: width * progress, height: 3)
             }
             .frame(height: 14, alignment: .bottom)
@@ -1830,6 +1941,7 @@ private struct EdgeProgressControl: View {
 
 /// 悬浮胶囊的环形进度+播放按钮:环只观察进度时钟。
 private struct CapsuleProgressRing<Content: View>: View {
+    var accentColor: Color = .white
     let duration: Double
     @ViewBuilder let content: () -> Content
     @ObservedObject private var clock = AudioPlayer.shared.clock
@@ -1842,7 +1954,7 @@ private struct CapsuleProgressRing<Content: View>: View {
                 .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
             Circle()
                 .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
-                .stroke(Color.white,
+                .stroke(accentColor,
                         style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             content()

@@ -23,10 +23,18 @@ import SwiftUI
 final class LibrarySyncService: ObservableObject {
     static let shared = LibrarySyncService()
 
-    /// 备用服务器（InstaBox）。与 BackendService.fallbackBaseURL 同机，
-    /// 但歌词/封面库只放这里，不走主力 Uppcoder。
-    nonisolated static let baseURL = URL(
+    /// 统一域名网关：library 路径由网关分流到备用机（InstaBox）。
+    /// 网关不可达时直连旧备用；歌词/封面库只放备用机，绝不走旧主力。
+    nonisolated static let baseURL = URL(string: "https://ihor.cc.cd")!
+    /// 旧备用直连（library fallback，只认备用机；与
+    /// BackendService.legacyBackupBaseURL 同机，此处独立字面量
+    /// 避免 nonisolated 上下文跨类型引用隔离问题）。
+    nonisolated static let backupBaseURL = URL(
         string: "https://8787-agrjzewqxkuglos75h7emni7o4.instabox.tech")!
+    /// library 候选顺序：网关 → 旧备用。
+    nonisolated static var candidateBaseURLs: [URL] {
+        [baseURL, backupBaseURL]
+    }
 
     @Published private(set) var syncedLyricsCount = 0
     @Published private(set) var syncedCoversCount = 0
@@ -178,11 +186,26 @@ final class LibrarySyncService: ObservableObject {
             .description
     }
 
-    /// 备服务器封面直链（520 同步图 / 800 中心展示图）。
+    /// 封面直链（520 同步图 / 800 中心展示图）：先统一域名网关。
     nonisolated static func backupCoverURLString(
         coverUrl: String, pixelSize: Int
     ) -> String {
-        "\(baseURL.absoluteString)/api/v1/library/covers/\(pixelSize)/\(coverKey(for: coverUrl)).jpg"
+        coverURLString(base: baseURL, coverUrl: coverUrl, pixelSize: pixelSize)
+    }
+
+    /// 封面候选直链顺序：网关 → 旧备用（library 只认备用，不走旧主力）。
+    nonisolated static func coverURLStrings(
+        coverUrl: String, pixelSize: Int
+    ) -> [String] {
+        candidateBaseURLs.map {
+            coverURLString(base: $0, coverUrl: coverUrl, pixelSize: pixelSize)
+        }
+    }
+
+    nonisolated private static func coverURLString(
+        base: URL, coverUrl: String, pixelSize: Int
+    ) -> String {
+        "\(base.absoluteString)/api/v1/library/covers/\(pixelSize)/\(coverKey(for: coverUrl)).jpg"
     }
 
     nonisolated private static func sha256Hex(_ data: Data) -> String {
@@ -490,11 +513,20 @@ final class LibrarySyncService: ObservableObject {
         _ item: (coverUrl: String, coverKey: String),
         serverHashes: [String: String]
     ) async -> (String, String)? {
-        let urlString = backupCoverURLString(
-            coverUrl: item.coverUrl, pixelSize: 520)
-        guard let url = URL(string: urlString),
-              let data = await getData(url: url),
-              isImageData(data) else { return nil }
+        // 网关优先、旧备用兜底（只认备用机）；网关短超时不拖全量同步，
+        // 备用给足 60 秒等唤醒。
+        var data: Data?
+        for (index, urlString) in coverURLStrings(
+            coverUrl: item.coverUrl, pixelSize: 520).enumerated() {
+            guard let url = URL(string: urlString) else { continue }
+            if let downloaded = await getData(
+                url: url, timeout: index == 0 ? 15 : 60),
+               isImageData(downloaded) {
+                data = downloaded
+                break
+            }
+        }
+        guard let data else { return nil }
         let sizedKey = CoverCache.shared.sizedCoverURL(
             for: item.coverUrl, pixelSize: 520)
         await PersistentLibraryCache.saveCoverData(data, for: sizedKey)
@@ -529,24 +561,37 @@ final class LibrarySyncService: ObservableObject {
 
     private nonisolated static let session = makeSession()
 
-    /// POST JSON；非 2xx/传输失败/非 JSON 一律 nil（静默容错）。
+    /// POST JSON：网关优先、旧备用兜底（library 只认备用，不走旧主力）。
+    /// 非 2xx/传输失败/非 JSON 换下一个候选，全失败 nil（静默容错）。
+    /// 网关短超时（15 秒）不拖同步，备用给足 60 秒等唤醒。
     private func postJSON(path: String, payload: [String: Any]) async -> Any? {
-        guard let url = URL(string: Self.baseURL.absoluteString + path),
-              let body = try? JSONSerialization.data(withJSONObject: payload)
+        guard let body = try? JSONSerialization.data(withJSONObject: payload)
         else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 60)
-        request.httpMethod = "POST"
-        request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        guard let (data, response) = try? await Self.session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              !data.isEmpty else { return nil }
-        return try? JSONSerialization.jsonObject(with: data)
+        for (index, base) in Self.candidateBaseURLs.enumerated() {
+            guard let url = URL(string: base.absoluteString + path)
+            else { continue }
+            var request = URLRequest(
+                url: url, timeoutInterval: index == 0 ? 15 : 60)
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue(
+                "application/json", forHTTPHeaderField: "Content-Type")
+            guard let (data, response) = try? await Self.session.data(
+                    for: request),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  !data.isEmpty,
+                  let json = try? JSONSerialization.jsonObject(with: data)
+            else { continue }
+            return json
+        }
+        return nil
     }
 
-    private nonisolated static func getData(url: URL) async -> Data? {
-        let request = URLRequest(url: url, timeoutInterval: 60)
+    private nonisolated static func getData(
+        url: URL, timeout: TimeInterval = 60
+    ) async -> Data? {
+        let request = URLRequest(url: url, timeoutInterval: timeout)
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
