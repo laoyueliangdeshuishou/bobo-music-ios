@@ -34,6 +34,36 @@ enum PlayerBarStyle: String, CaseIterable {
     }
 }
 
+/// 播放模式:顺序 / 随机 / 单曲循环。长按播放栏播放键循环切换,
+/// 持久保存、重启保留;平时播放栏不留模式角标,只在切换时弹小提示。
+enum PlaybackMode: String, CaseIterable {
+    case sequential
+    case shuffle
+    case repeatOne
+
+    var title: String {
+        switch self {
+        case .sequential: return "顺序播放"
+        case .shuffle: return "随机播放"
+        case .repeatOne: return "单曲循环"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .sequential: return "list.number"
+        case .shuffle: return "shuffle"
+        case .repeatOne: return "repeat.1"
+        }
+    }
+    var next: PlaybackMode {
+        switch self {
+        case .sequential: return .shuffle
+        case .shuffle: return .repeatOne
+        case .repeatOne: return .sequential
+        }
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
     @Published var isLoggedIn = false
@@ -134,6 +164,10 @@ final class AppStore: ObservableObject {
     /// 播放栏样式（玻璃流光 / 黑胶唱片 / 悬浮胶囊），设置里切换并持久化。
     @Published var playerBarStyle = PlayerBarStyle(rawValue: UserDefaults.standard.string(forKey: "bobo_player_bar_style") ?? "") ?? .glass {
         didSet { UserDefaults.standard.set(playerBarStyle.rawValue, forKey: "bobo_player_bar_style") }
+    }
+    /// 播放模式(顺序/随机/单曲循环),长按播放键切换并持久化。
+    @Published var playbackMode = PlaybackMode(rawValue: UserDefaults.standard.string(forKey: "bobo_playback_mode") ?? "") ?? .sequential {
+        didSet { UserDefaults.standard.set(playbackMode.rawValue, forKey: "bobo_playback_mode") }
     }
 
     /// 本地搜索归一化索引:歌单约数千首,歌名/歌手/专辑的归一化结果
@@ -736,7 +770,7 @@ final class AppStore: ObservableObject {
             } else {
                 errorText = "当前歌曲无法播放，已自动跳过"
             }
-            playNext(origin: .automatic)
+            playNext(origin: .automatic, fromFailure: true)
         } else {
             errorText = "连续多首无法播放，已停止自动连播"
             // 明确停播：结束切歌后台任务并清锁屏播放状态，
@@ -745,11 +779,34 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // 播完一首自动接下一首（按当前播放队列顺序:搜索态为搜索结果顺序）
-    func playNext(origin: TrackChangeOrigin = .manual) {
+    /// 长按播放键循环切换模式:顺序→随机→单曲循环,返回新模式供小提示显示。
+    @discardableResult
+    func cyclePlaybackMode() -> PlaybackMode {
+        playbackMode = playbackMode.next
+        return playbackMode
+    }
+
+    // 下一首:顺序按队列走(搜索态为搜索结果顺序);随机从队列随机抽一首
+    // (不抽当前这首,队列只有一首时重播它);单曲循环只在自然播完的
+    // 自动连播时重播本曲,手动点下一首仍切到下一首。
+    func playNext(origin: TrackChangeOrigin = .manual, fromFailure: Bool = false) {
         let queue = effectiveQueue
         guard let cur = currentSong,
               let i = queue.firstIndex(where: { $0.id == cur.id }) else { return }
+        if playbackMode == .repeatOne && origin == .automatic && !fromFailure {
+            play(cur, origin: .automatic, queue: queue)
+            return
+        }
+        if playbackMode == .shuffle {
+            guard queue.count > 1 else {
+                play(cur, origin: origin, queue: queue)
+                return
+            }
+            var j = Int.random(in: 0..<queue.count)
+            while j == i { j = Int.random(in: 0..<queue.count) }
+            play(queue[j], origin: origin, queue: queue)
+            return
+        }
         guard i + 1 < queue.count else {
             AudioPlayer.shared.stop()
             return
@@ -771,6 +828,8 @@ final class AppStore: ObservableObject {
     }
 
     func nextSongAfter(_ song: NeteaseSong) -> NeteaseSong? {
+        // 随机/单曲循环时下一首不是队列下一首,不预载以免载错。
+        guard playbackMode == .sequential else { return nil }
         let queue = effectiveQueue
         guard let i = queue.firstIndex(where: { $0.id == song.id }), i + 1 < queue.count else { return nil }
         return queue[i + 1]

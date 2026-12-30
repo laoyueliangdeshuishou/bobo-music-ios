@@ -10,6 +10,8 @@ struct ContentView: View {
     @State private var showLogin = false
     @State private var showLyrics = false
     @State private var locateTick = 0
+    /// 双击播放栏回第一张封面(首页)的触发信号,与点封面定位当前播放分开。
+    @State private var homeTick = 0
     @State private var transitionStage: PlaybackTransitionStage = .idle
     @State private var transitionTask: Task<Void, Never>?
     /// 层级展开看门狗:与 transitionTask 独立,展开任务被任何路径取消时
@@ -119,7 +121,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { if isPausedUIHidden { pausedUIRevealed = true }; hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, homeTick: homeTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { if isPausedUIHidden { pausedUIRevealed = true }; hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
                     // 搜索框显隐的动画绝不能波及轮播:滑动封面触发收键盘时,
@@ -140,6 +142,7 @@ struct ContentView: View {
 
                 if let song = store.currentSong {
                     NowPlayingBar(song: song, isImmersiveHidden: isImmersiveHidden, onLocate: { locateTick += 1 },
+                                  onHome: { goCoverHome() },
                                   isSearchMode: isSearchMode,
                                   onSearch: { openSearchField() },
                                   onExitSearch: { exitSearch() })
@@ -606,6 +609,16 @@ struct ContentView: View {
     }
 
     /// 点 ✕ 退出搜索:轮播回歌单,正在放的歌继续不中断。
+    /// 双击播放栏歌名/空白区回第一张封面(首页):关歌词、退搜索、
+    /// 轮播定位第一项。无提示、无角标(佬明确不要)。
+    /// 回正在播放歌曲的封面是点播放栏封面(onLocate),两者别混。
+    private func goCoverHome() {
+        showLyrics = false
+        if isSearchMode { exitSearch() }
+        hideSearchField()
+        homeTick += 1
+    }
+
     private func exitSearch() {
         searchTask?.cancel()
         loadMoreTask?.cancel()
@@ -935,12 +948,22 @@ struct GlassBarBackground: View {
     /// 更透明版本(仅设置页用):白色填充减半、光边细线提亮;
     /// 默认 false,播放栏/搜索栏/横幅等其它界面样子不变。
     var transparent: Bool = false
+    /// 清透折射玻璃(仅播放栏三样式):iOS 26 原生 clear Liquid Glass,
+    /// 零底色、零 tint、不加彩色光晕,边缘折射弯曲栏后内容;
+    /// 只换材质层,栏的结构排版按钮尺寸形状全不变。
+    /// 低版本系统无原生折射,保留原毛玻璃样子不降级。
+    var clearRefraction: Bool = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         ZStack {
-            Color.clear.background(.ultraThinMaterial, in: shape)
+            if clearRefraction, #available(iOS 26.0, *) {
+                Color.clear.glassEffect(.clear, in: shape)
+            } else {
+                Color.clear.background(.ultraThinMaterial, in: shape)
+            }
 
+            if !clearRefraction {
             shape.fill(
                 LinearGradient(
                     colors: transparent
@@ -954,6 +977,7 @@ struct GlassBarBackground: View {
                     endPoint: .bottomTrailing
                 )
             )
+            }
 
             // 顶部内高光:上沿一条渐隐亮边,模拟玻璃折射。
             shape.strokeBorder(
@@ -1020,8 +1044,39 @@ struct LiquidGlassCircle: View {
 /// 相邻按钮融合桥的共享状态:登记各按钮在播放栏坐标系里的 frame,
 /// 拖动中的按钮把偏移报上来,容器据此在两按钮之间画融合桥。
 /// 只在按压拖动时变化,静止时不发布、不重绘。
+/// 播放栏原生触感:搜索/上一首/下一首按下轻,播放/暂停短按中,
+/// 长按切换模式触发瞬间重,双击回封面成功轻。
+enum PlayBarHaptics {
+    private static let light = UIImpactFeedbackGenerator(style: .light)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let heavy = UIImpactFeedbackGenerator(style: .heavy)
+    static func fire(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        switch style {
+        case .light: light.prepare(); light.impactOccurred()
+        case .medium: medium.prepare(); medium.impactOccurred()
+        case .heavy: heavy.prepare(); heavy.impactOccurred()
+        default: medium.prepare(); medium.impactOccurred()
+        }
+    }
+}
+
 final class LiquidMeltCoordinator: ObservableObject {
     @Published var frames: [String: CGRect] = [:]
+    /// 双击回首页的排除区(圆形封面):登记 frame 但不参与融合桥。
+    var excludedFrames: [String: CGRect] = [:]
+    func registerExcluded(id: String, frame: CGRect) {
+        excludedFrames[id] = frame
+    }
+    /// 点是否落在任一按钮/封面排除区内(双击回首页据此避开按钮)。
+    func isExcluded(_ point: CGPoint) -> Bool {
+        for frame in frames.values where frame.insetBy(dx: -4, dy: -4).contains(point) {
+            return true
+        }
+        for frame in excludedFrames.values where frame.insetBy(dx: -4, dy: -4).contains(point) {
+            return true
+        }
+        return false
+    }
     @Published var activeID: String?
     @Published var activeOffset: CGSize = .zero
 
@@ -1039,15 +1094,26 @@ final class LiquidMeltCoordinator: ObservableObject {
 /// 透镜并等比膨胀约 1.14 倍,按住拖动橡皮筋跟随(限幅约 10pt,
 /// 不沿方向拉长变扁——圆形果冻),松手弹簧回弹带过冲。
 /// 轻点(位移 < 8pt)触发原功能,拖动松手不误触发。
+/// calmPress(播放键专用,佬拍板无液滴):无透镜、无融合桥、
+/// 无橡皮筋跟随与果冻变形,按压只微微缩小,松手平滑还原。
 struct LiquidButton<Label: View>: View {
     let id: String
     var coordinator: LiquidMeltCoordinator?
+    /// 按下瞬间触感强度(与按压形变对齐):默认轻,播放键中。
+    var hapticStyle: UIImpactFeedbackGenerator.FeedbackStyle = .light
+    /// 长按 0.35 秒触发(播放键切模式);触发瞬间重触感,
+    /// 松手不再触发短按 action。nil 表示无长按。
+    var longPressAction: (() -> Void)? = nil
+    /// 克制按压(播放键):去液滴/果冻,只微微缩小。
+    var calmPress: Bool = false
     let action: () -> Void
     @ViewBuilder let label: () -> Label
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pressed = false
     @State private var offset: CGSize = .zero
     @State private var scale: CGFloat = 1
+    @State private var longPressTask: Task<Void, Never>?
+    @State private var longPressFired = false
 
     var body: some View {
         label()
@@ -1075,7 +1141,7 @@ struct LiquidButton<Label: View>: View {
                             .frame(width: min(geo.size.width, geo.size.height) + 8,
                                    height: min(geo.size.width, geo.size.height) + 8)
                             .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
-                            .opacity(pressed ? 1 : 0)
+                            .opacity(pressed && !calmPress ? 1 : 0)
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     .onAppear {
@@ -1096,15 +1162,38 @@ struct LiquidButton<Label: View>: View {
                     .onChanged { value in
                         if !pressed {
                             pressed = true
-                            coordinator?.activeID = id
+                            longPressFired = false
+                            PlayBarHaptics.fire(hapticStyle)
+                            if let longPressAction {
+                                longPressTask?.cancel()
+                                longPressTask = Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 350_000_000)
+                                    guard !Task.isCancelled, pressed else { return }
+                                    longPressFired = true
+                                    PlayBarHaptics.fire(.heavy)
+                                    longPressAction()
+                                }
+                            }
+                            // calmPress 不报 active:融合桥永不在播放键旁出现。
+                            if !calmPress { coordinator?.activeID = id }
                             if !reduceMotion {
-                                withAnimation(.spring(response: 0.30,
-                                                      dampingFraction: 0.55)) {
-                                    scale = 1.14
+                                if calmPress {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        scale = 0.95
+                                    }
+                                } else {
+                                    withAnimation(.spring(response: 0.30,
+                                                          dampingFraction: 0.55)) {
+                                        scale = 1.14
+                                    }
                                 }
                             }
                         }
-                        if !reduceMotion {
+                        if hypot(value.translation.width,
+                                 value.translation.height) > 12 {
+                            longPressTask?.cancel()
+                        }
+                        if !reduceMotion, !calmPress {
                             // 橡皮筋跟随:横向限幅约 10pt、纵向约 7pt。
                             offset = CGSize(
                                 width: 10 * tanh(value.translation.width / 26),
@@ -1114,18 +1203,29 @@ struct LiquidButton<Label: View>: View {
                     }
                     .onEnded { value in
                         pressed = false
+                        longPressTask?.cancel()
                         coordinator?.activeID = nil
                         coordinator?.activeOffset = .zero
-                        withAnimation(.spring(response: 0.42,
-                                              dampingFraction: 0.52)) {
-                            scale = 1
-                            offset = .zero
+                        if calmPress {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                scale = 1
+                                offset = .zero
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.42,
+                                                  dampingFraction: 0.52)) {
+                                scale = 1
+                                offset = .zero
+                            }
                         }
-                        // 轻点才触发;拖动后松手不误触发原功能。
-                        if hypot(value.translation.width,
+                        // 轻点才触发;拖动后松手不误触发原功能;
+                        // 长按已触发(切模式)时松手不再短按触发。
+                        if !longPressFired,
+                           hypot(value.translation.width,
                                  value.translation.height) < 8 {
                             action()
                         }
+                        longPressFired = false
                     }
             )
             .accessibilityAddTraits(.isButton)
@@ -1135,6 +1235,8 @@ struct LiquidButton<Label: View>: View {
 
 /// 融合桥:拖动按钮靠近相邻按钮时,在两者之间画一条液态桥,
 /// 间距越小越明显;静止/远离时完全不画。
+/// 播放键永不参与(佬拍板无液滴):播放键作 active 或邻居时
+/// 都不画,避免小液态胶囊压上一首图标与进度环。
 struct LiquidMeltBridge: View {
     @ObservedObject var coordinator: LiquidMeltCoordinator
 
@@ -1161,14 +1263,14 @@ struct LiquidMeltBridge: View {
     }
 
     private var bridgeGeometry: (rect: CGRect, opacity: Double)? {
-        guard let activeID = coordinator.activeID,
+        guard let activeID = coordinator.activeID, activeID != "play",
               let active = coordinator.frames[activeID] else { return nil }
         let shifted = active.offsetBy(dx: coordinator.activeOffset.width,
                                       dy: coordinator.activeOffset.height)
         // 找水平方向最近的相邻按钮(同排,y 中心接近)。
         var best: CGRect?
         var bestGap: CGFloat = .greatestFiniteMagnitude
-        for (id, frame) in coordinator.frames where id != activeID {
+        for (id, frame) in coordinator.frames where id != activeID && id != "play" {
             guard abs(frame.midY - shifted.midY) < 30 else { continue }
             let gap = frame.minX > shifted.maxX
                 ? frame.minX - shifted.maxX
@@ -1189,6 +1291,8 @@ struct NowPlayingBar: View {
     let song: NeteaseSong
     var isImmersiveHidden = false
     var onLocate: () -> Void = {}
+    /// 双击歌名/歌手/空白区回封面首页(不含圆形封面与右侧按钮)。
+    var onHome: () -> Void = {}
     /// 搜索态:搜索图标右边出现 ✕ 退出图标,平常只有搜索一个图标。
     var isSearchMode = false
     var onSearch: () -> Void = {}
@@ -1200,6 +1304,9 @@ struct NowPlayingBar: View {
     @ObservedObject var player = AudioPlayer.shared
     /// 黑胶唱片旋转角度累积：暂停时冻结当前角度，恢复时接着转，不跳变。
     @StateObject private var melt = LiquidMeltCoordinator()
+    /// 长按切模式的黑白小提示:只在切换瞬间弹,平时不留模式角标。
+    @State private var modeToast: PlaybackMode?
+    @State private var modeToastTask: Task<Void, Never>?
     @State private var discBaseAngle: Double = 0
     @State private var discStartDate: Date? = nil
 
@@ -1224,10 +1331,75 @@ struct NowPlayingBar: View {
         }
         .coordinateSpace(name: "liquidMelt")
         .overlay { LiquidMeltBridge(coordinator: melt) }
+        // 双击歌名/歌手及空白区回封面首页:simultaneous 不拦截
+        // 单击与按钮点按;落点在封面/任一按钮排除区内则不触发。
+        // 无提示、无角标,成功轻触感。
+        .simultaneousGesture(
+            SpatialTapGesture(count: 2).onEnded { value in
+                guard !melt.isExcluded(value.location) else { return }
+                PlayBarHaptics.fire(.light)
+                onHome()
+            }
+        )
+        .overlay(alignment: .top) {
+            if let modeToast {
+                HStack(spacing: 6) {
+                    Image(systemName: modeToast.systemImage)
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(modeToast.title)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color.black.opacity(0.85)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 0.8))
+                .offset(y: -46)
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: modeToast)
         .onChange(of: player.isPlaying) { _, playing in
             updateDiscRotation(playing: playing)
         }
         .onAppear { updateDiscRotation(playing: player.isPlaying) }
+    }
+
+    /// 长按播放键:顺序→随机→单曲循环,弹黑白小提示约 1.2 秒。
+    private func cycleModeWithToast() {
+        let mode = store.cyclePlaybackMode()
+        modeToastTask?.cancel()
+        modeToast = mode
+        modeToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            modeToast = nil
+        }
+    }
+
+    /// 封面按钮共用修饰:轻触感 + 登记双击排除区(尺寸排版原样)。
+    private func coverButton<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        Button {
+            PlayBarHaptics.fire(.light)
+            onLocate()
+        } label: {
+            content()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("定位当前专辑")
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        melt.registerExcluded(id: "cover",
+                                              frame: geo.frame(in: .named("liquidMelt")))
+                    }
+                    .onChange(of: geo.frame(in: .named("liquidMelt"))) { _, frame in
+                        melt.registerExcluded(id: "cover", frame: frame)
+                    }
+            }
+        }
     }
 
     /// 搜索纯图标(上一首左边)+ 搜索态才出现的 ✕。
@@ -1261,14 +1433,12 @@ struct NowPlayingBar: View {
 
     private var glassBar: some View {
         HStack(spacing: isCompactLandscape ? 10 : 16) {
-            Button { onLocate() } label: {
+            coverButton {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: coverSize, height: coverSize)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .offset(y: 0)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("定位当前专辑")
 
             VStack(alignment: .center, spacing: isCompactLandscape ? 2 : 5) {
                 if isCompactLandscape {
@@ -1318,7 +1488,9 @@ struct NowPlayingBar: View {
                     }
                     .accessibilityLabel("上一首")
 
-                    LiquidButton(id: "play", coordinator: melt) { player.toggle() } label: {
+                    LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
+                                 longPressAction: { cycleModeWithToast() },
+                                 calmPress: true) { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: isCompactLandscape ? 24 : 23, weight: .semibold))
                             .frame(width: 48, height: 42)
@@ -1345,7 +1517,7 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 0 : 8)
         .padding(.bottom, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22) }
+        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22, clearRefraction: true) }
         .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
                     borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
                     tuning: BeamTuning(strokeOpacity: 1.6, innerOpacity: 1.4, bloomOpacity: 1.6,
@@ -1377,7 +1549,7 @@ struct NowPlayingBar: View {
 
     private var vinylBar: some View {
         HStack(spacing: 8) {
-            Button { onLocate() } label: {
+            coverButton {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !discSpinning)) { context in
                     Cover(key: song.albumCoverUrl)
                         .frame(width: isCompactLandscape ? 43 : 54, height: isCompactLandscape ? 43 : 54)
@@ -1392,8 +1564,6 @@ struct NowPlayingBar: View {
                         .rotationEffect(.degrees(discAngle(at: context.date)))
                 }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("定位当前专辑")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.name)
@@ -1409,7 +1579,9 @@ struct NowPlayingBar: View {
 
             searchButtons
             transportButton("backward.end.fill", size: 19, label: "上一首", width: 36) { store.playPrevious() }
-            LiquidButton(id: "play", coordinator: melt) { player.toggle() } label: {
+            LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
+                                 longPressAction: { cycleModeWithToast() },
+                                 calmPress: true) { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 25, weight: .semibold))
                     .foregroundColor(.white)
@@ -1424,7 +1596,7 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 7 : 12)
         .padding(.bottom, isCompactLandscape ? 10 : 15)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: 20) }
+        .background { GlassBarBackground(radius: 20, clearRefraction: true) }
         .overlay(alignment: .bottom) { EdgeProgressControl(duration: player.duration) }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
@@ -1434,13 +1606,11 @@ struct NowPlayingBar: View {
 
     private var capsuleBar: some View {
         HStack(spacing: 7) {
-            Button { onLocate() } label: {
+            coverButton {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: 44, height: 44)
                     .clipShape(Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("定位当前专辑")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(song.name)
@@ -1457,7 +1627,9 @@ struct NowPlayingBar: View {
             searchButtons
             transportButton("backward.end.fill", size: 18, label: "上一首", width: 36) { store.playPrevious() }
 
-            LiquidButton(id: "play", coordinator: melt) { player.toggle() } label: {
+            LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
+                                 longPressAction: { cycleModeWithToast() },
+                                 calmPress: true) { player.toggle() } label: {
                 CapsuleProgressRing(duration: player.duration) {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 20, weight: .semibold))
@@ -1473,7 +1645,7 @@ struct NowPlayingBar: View {
         .padding(8)
         .padding(.trailing, 4)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: 32) }
+        .background { GlassBarBackground(radius: 32, clearRefraction: true) }
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
