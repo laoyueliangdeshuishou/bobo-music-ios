@@ -8,11 +8,12 @@ struct LoginView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = QRLoginModel()
     @State private var showLogoutConfirmation = false
+    @Namespace private var styleSegmentNamespace
 
     var body: some View {
         NavigationStack {
         ZStack {
-            Color(red: 0.08, green: 0.06, blue: 0.1).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
             VStack(spacing: 20) {
                 HStack {
                     Text(store.isLoggedIn ? "设置" : "扫码登录网易云音乐")
@@ -23,7 +24,7 @@ struct LoginView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .background { GlassBarBackground(radius: 16) }
+                        .background { GlassBarBackground(radius: 16, transparent: true) }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
@@ -117,12 +118,12 @@ struct LoginView: View {
                 Button("刷新歌单") { dismiss() }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background { GlassBarBackground(radius: 18) }
+                    .background { GlassBarBackground(radius: 18, transparent: true) }
                     .foregroundColor(.white)
                 Button("退出登录") { showLogoutConfirmation = true }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background { GlassBarBackground(radius: 18) }
+                    .background { GlassBarBackground(radius: 18, transparent: true) }
                     .foregroundColor(Color(red: 1.0, green: 0.62, blue: 0.62))
             }
             .font(.system(size: 13, weight: .medium))
@@ -131,7 +132,7 @@ struct LoginView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(16)
-        .background { GlassBarBackground(radius: 22) }
+        .background { GlassBarBackground(radius: 22, transparent: true) }
     }
 
     private var functionsCard: some View {
@@ -139,6 +140,8 @@ struct LoginView: View {
             Toggle("锁定横屏模式", isOn: $store.autoLandscapePlayback)
             Divider().overlay(Color.white.opacity(0.13))
             Toggle("自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+            Divider().overlay(Color.white.opacity(0.13))
+            Toggle("暂停时隐藏界面", isOn: $store.hideUIWhenPaused)
             Divider().overlay(Color.white.opacity(0.13))
             Toggle("播放光效", isOn: $store.playbackGlowEnabled)
             Divider().overlay(Color.white.opacity(0.13))
@@ -148,7 +151,7 @@ struct LoginView: View {
                 HStack(spacing: 3) {
                     ForEach(PlayerBarStyle.allCases, id: \.self) { style in
                         Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
+                            withAnimation(.easeInOut(duration: 0.30)) {
                                 store.playerBarStyle = style
                             }
                         } label: {
@@ -163,6 +166,9 @@ struct LoginView: View {
                                         Capsule().fill(
                                             LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
                                                            startPoint: .top, endPoint: .bottom))
+                                            .matchedGeometryEffect(
+                                                id: "styleSegmentThumb",
+                                                in: styleSegmentNamespace)
                                     }
                                 }
                                 .contentShape(Capsule())
@@ -182,7 +188,7 @@ struct LoginView: View {
         .foregroundColor(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background { GlassBarBackground(radius: 22) }
+        .background { GlassBarBackground(radius: 22, transparent: true) }
     }
 
     private var qrView: some View {
@@ -211,7 +217,7 @@ struct LoginView: View {
                 Button("刷新二维码") { model.start(onSuccess: success) }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 10)
-                    .background { GlassBarBackground(radius: 20) }
+                    .background { GlassBarBackground(radius: 20, transparent: true) }
                     .foregroundColor(.white)
             }
         }
@@ -274,7 +280,7 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
             Spacer(minLength: 8)
 
             Button {
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.62)) {
+                withAnimation(.easeInOut(duration: 0.28)) {
                     configuration.isOn.toggle()
                 }
             } label: {
@@ -312,7 +318,7 @@ private struct LiquidGlassToggleStyle: ToggleStyle {
             .accessibilityAddTraits(.isButton)
         }
         .frame(minHeight: 42)
-        .animation(.spring(response: 0.32, dampingFraction: 0.62), value: configuration.isOn)
+        .animation(.easeInOut(duration: 0.28), value: configuration.isOn)
     }
 }
 

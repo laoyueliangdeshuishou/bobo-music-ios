@@ -122,6 +122,11 @@ final class AppStore: ObservableObject {
     @Published var autoHideLandscapeUI = UserDefaults.standard.object(forKey: "bobo_auto_hide_landscape_ui") as? Bool ?? false {
         didSet { UserDefaults.standard.set(autoHideLandscapeUI, forKey: "bobo_auto_hide_landscape_ui") }
     }
+    /// 暂停时隐藏界面:只管暂停状态(隐藏全部 UI、保留封面与标题),
+    /// 不改变自动隐藏界面在播放中的原有效果。默认关。
+    @Published var hideUIWhenPaused = UserDefaults.standard.object(forKey: "bobo_hide_ui_when_paused") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(hideUIWhenPaused, forKey: "bobo_hide_ui_when_paused") }
+    }
     /// 播放时底部播放栏的流光边框（BorderBeam），默认开，可在设置里关。
     @Published var playbackGlowEnabled = UserDefaults.standard.object(forKey: "bobo_playback_glow") as? Bool ?? true {
         didSet { UserDefaults.standard.set(playbackGlowEnabled, forKey: "bobo_playback_glow") }

@@ -17,6 +17,11 @@ struct ContentView: View {
     @State private var transitionWatchdogTask: Task<Void, Never>?
     @State private var immersiveTask: Task<Void, Never>?
     @State private var isImmersiveHidden = false
+    /// 暂停隐藏界面的唤回标记:暂停隐藏中滑动/点封面先唤回 UI 操作,
+    /// 播放/暂停状态一变化就重置,下次暂停重新隐藏。
+    @State private var pausedUIRevealed = false
+    /// isPlaying 镜像:ContentView 不整体观察 player,用它驱动暂停隐藏重绘。
+    @State private var isPlayingMirror = false
     @State private var immersiveUIHeldUntilDoubleTap = false
     /// 最近一次双击切换歌词的时间：同一次双击不再触发沉浸 UI 切换。
     @State private var lastLyricsToggle = Date.distantPast
@@ -74,6 +79,14 @@ struct ContentView: View {
     private var effectiveSearchMode: Bool {
         isSearchMode && hasSearchKeyword
     }
+    /// 暂停时隐藏界面(新开关):暂停且未唤回时隐藏全部 UI,
+    /// 只保留封面轮播与标题(标题在暂停时本就保持显示)。
+    /// 搜索输入中、设置页打开时不藏;与播放中自动隐藏互不影响。
+    private var isPausedUIHidden: Bool {
+        store.hideUIWhenPaused && !isPlayingMirror
+            && store.currentSong != nil
+            && !showSearchField && !showLogin && !pausedUIRevealed
+    }
 
     var body: some View {
         ZStack {
@@ -106,7 +119,7 @@ struct ContentView: View {
                 // 不再用 locateTick 重建视图,而是把它作为触发信号传入,由转盘自己平滑滑动
                 // 歌词由轮播内部渲染:双击中心封面切换,只占中心封面
                 // 方块那一块,顶部与播放栏完全不变,不是单开一页。
-                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
+                AlbumCarouselView(albums: displayAlbums, transitionStage: transitionStage, locateTick: locateTick, isImmersive: isImmersiveHidden, showLyrics: $showLyrics, isSearchMode: effectiveSearchMode, searchGeneration: searchGeneration, onNearEnd: { loadMoreGlobalIfNeeded() }, onUserInteraction: { if isPausedUIHidden { pausedUIRevealed = true }; hideSearchFieldDeferred(); scheduleImmersiveHide() }, onLyricsToggle: { lastLyricsToggle = Date() })
                     .id(store.uid)
                     .ignoresSafeArea()
                     // 搜索框显隐的动画绝不能波及轮播:滑动封面触发收键盘时,
@@ -133,9 +146,10 @@ struct ContentView: View {
                         .padding(.horizontal, 16)
                         // 横屏整体下移:播放栏贴近底边一点,给封面顶部让位。
                         .padding(.bottom, verticalSizeClass == .compact ? 6 : 14)
-                        .opacity(isImmersiveHidden ? 0 : 1)
-                        .allowsHitTesting(!isImmersiveHidden)
+                        .opacity((isImmersiveHidden || isPausedUIHidden) ? 0 : 1)
+                        .allowsHitTesting(!isImmersiveHidden && !isPausedUIHidden)
                         .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
+                        .animation(.easeInOut(duration: 0.42), value: isPausedUIHidden)
                 }
             }
             // 搜索框显隐动画只作用于底部这一摞(输入框+播放栏),
@@ -165,9 +179,10 @@ struct ContentView: View {
             .padding(.leading, 20)
             .padding(.top, 12)
             .zIndex(10)
-            .opacity(isImmersiveHidden ? 0 : 1)
-            .allowsHitTesting(!isImmersiveHidden)
+            .opacity((isImmersiveHidden || isPausedUIHidden) ? 0 : 1)
+            .allowsHitTesting(!isImmersiveHidden && !isPausedUIHidden)
             .animation(.easeInOut(duration: 0.42), value: isImmersiveHidden)
+            .animation(.easeInOut(duration: 0.42), value: isPausedUIHidden)
         }
         // 错误提示浮层：播放失败、登录过期、刷新失败都经 store.errorText 在这里展示，
         // 几秒后自动消失（见下方 onChange）。
@@ -191,7 +206,7 @@ struct ContentView: View {
         }
         // 服务器公告/版本提醒横幅：可关闭，同一条关闭后不再弹；沉浸隐藏时不显示。
         .overlay(alignment: .top) {
-            if !store.bannerText.isEmpty && !isImmersiveHidden {
+            if !store.bannerText.isEmpty && !isImmersiveHidden && !isPausedUIHidden {
                 HStack(spacing: 10) {
                     Image(systemName: "megaphone.fill")
                         .font(.caption)
@@ -274,6 +289,9 @@ struct ContentView: View {
             }
         }
         .onReceive(player.$isPlaying) { isPlaying in
+            isPlayingMirror = isPlaying
+            // 播放/暂停一变化就重置唤回:下次暂停按开关重新隐藏。
+            pausedUIRevealed = false
             if isPlaying { hideSearchField() }
             if isPlaying {
                 immersiveUIHeldUntilDoubleTap = false
@@ -518,7 +536,7 @@ struct ContentView: View {
                 .autocorrectionDisabled()
                 .foregroundColor(.white)
                 .onSubmit { scheduleSearch(searchText, immediate: true) }
-            Button {
+            LiquidButton(id: "global", coordinator: nil) {
                 isGlobalSearch.toggle()
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     scheduleSearch(searchText, immediate: true)
@@ -539,7 +557,6 @@ struct ContentView: View {
                     }
                     .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("全局搜索")
             .animation(.easeInOut(duration: 0.2), value: isGlobalSearch)
         }
@@ -548,10 +565,18 @@ struct ContentView: View {
         .frame(height: 46)
         .frame(maxWidth: 400)
         .background { GlassBarBackground(radius: 23) }
+        .overlay {
+            // 聚焦时边框液态亮起:细亮边,不加粗。
+            Capsule().strokeBorder(
+                Color.white.opacity(searchFieldFocused ? 0.55 : 0),
+                lineWidth: 1)
+        }
+        .animation(.easeInOut(duration: 0.25), value: searchFieldFocused)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private func openSearchField() {
+        pausedUIRevealed = true
         hideSearchFieldTask?.cancel()
         isSearchMode = true
         restoreImmersiveUI()
@@ -907,6 +932,9 @@ enum PlaybackOrientation {
 /// 播放栏三样式、设置面板、按钮共用;radius 大到接近高度一半即胶囊。
 struct GlassBarBackground: View {
     var radius: CGFloat = 26
+    /// 更透明版本(仅设置页用):白色填充减半、光边细线提亮;
+    /// 默认 false,播放栏/搜索栏/横幅等其它界面样子不变。
+    var transparent: Bool = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -915,11 +943,13 @@ struct GlassBarBackground: View {
 
             shape.fill(
                 LinearGradient(
-                    colors: [
-                        Color.white.opacity(0.22),
-                        Color.white.opacity(0.06),
-                        Color.white.opacity(0.14)
-                    ],
+                    colors: transparent
+                        ? [Color.white.opacity(0.10),
+                           Color.white.opacity(0.02),
+                           Color.white.opacity(0.05)]
+                        : [Color.white.opacity(0.22),
+                           Color.white.opacity(0.06),
+                           Color.white.opacity(0.14)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
@@ -928,18 +958,21 @@ struct GlassBarBackground: View {
             // 顶部内高光:上沿一条渐隐亮边,模拟玻璃折射。
             shape.strokeBorder(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.55), Color.white.opacity(0.05)],
+                    colors: [Color.white.opacity(transparent ? 0.85 : 0.55),
+                             Color.white.opacity(0.05)],
                     startPoint: .top,
                     endPoint: .center
                 ),
-                lineWidth: 1.2
+                // 透明版上沿只提亮不加粗:细线 1px 级。
+                lineWidth: transparent ? 1.0 : 1.2
             )
             .blur(radius: 0.6)
 
             // 边缘高光描边。
             shape.strokeBorder(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.38), Color.white.opacity(0.10)],
+                    colors: [Color.white.opacity(transparent ? 0.55 : 0.38),
+                             Color.white.opacity(transparent ? 0.22 : 0.10)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 ),
@@ -981,6 +1014,177 @@ struct LiquidGlassCircle: View {
     }
 }
 
+
+// MARK: - 圆形液态交互(播放栏/搜索栏按钮共用)
+
+/// 相邻按钮融合桥的共享状态:登记各按钮在播放栏坐标系里的 frame,
+/// 拖动中的按钮把偏移报上来,容器据此在两按钮之间画融合桥。
+/// 只在按压拖动时变化,静止时不发布、不重绘。
+final class LiquidMeltCoordinator: ObservableObject {
+    @Published var frames: [String: CGRect] = [:]
+    @Published var activeID: String?
+    @Published var activeOffset: CGSize = .zero
+
+    func register(id: String, frame: CGRect) {
+        if let old = frames[id],
+           abs(old.minX - frame.minX) < 0.5, abs(old.minY - frame.minY) < 0.5,
+           abs(old.width - frame.width) < 0.5, abs(old.height - frame.height) < 0.5 {
+            return
+        }
+        frames[id] = frame
+    }
+}
+
+/// 圆形液态按钮:静止完全透明、尺寸图标原样;按压出现圆形透明
+/// 透镜并等比膨胀约 1.14 倍,按住拖动橡皮筋跟随(限幅约 10pt,
+/// 不沿方向拉长变扁——圆形果冻),松手弹簧回弹带过冲。
+/// 轻点(位移 < 8pt)触发原功能,拖动松手不误触发。
+struct LiquidButton<Label: View>: View {
+    let id: String
+    var coordinator: LiquidMeltCoordinator?
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pressed = false
+    @State private var offset: CGSize = .zero
+    @State private var scale: CGFloat = 1
+
+    var body: some View {
+        label()
+            .background {
+                GeometryReader { geo in
+                    ZStack {
+                        // 圆形透明透镜:直径取按钮短边 + 8,静止不可见。
+                        Circle()
+                            .fill(RadialGradient(
+                                colors: [Color.white.opacity(0.35),
+                                         Color.white.opacity(0.08),
+                                         Color.white.opacity(0.02)],
+                                center: UnitPoint(x: 0.34, y: 0.26),
+                                startRadius: 0,
+                                endRadius: max(geo.size.width, geo.size.height) * 0.75))
+                            .overlay {
+                                Circle().strokeBorder(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.70),
+                                                 Color.white.opacity(0.15)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing),
+                                    lineWidth: 1)
+                            }
+                            .frame(width: min(geo.size.width, geo.size.height) + 8,
+                                   height: min(geo.size.width, geo.size.height) + 8)
+                            .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+                            .opacity(pressed ? 1 : 0)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .onAppear {
+                        coordinator?.register(
+                            id: id, frame: geo.frame(in: .named("liquidMelt")))
+                    }
+                    .onChange(of: geo.frame(in: .named("liquidMelt"))) { _, frame in
+                        coordinator?.register(id: id, frame: frame)
+                    }
+                }
+            }
+            .scaleEffect(scale)
+            .offset(offset)
+            .zIndex(pressed ? 10 : 0)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !pressed {
+                            pressed = true
+                            coordinator?.activeID = id
+                            if !reduceMotion {
+                                withAnimation(.spring(response: 0.30,
+                                                      dampingFraction: 0.55)) {
+                                    scale = 1.14
+                                }
+                            }
+                        }
+                        if !reduceMotion {
+                            // 橡皮筋跟随:横向限幅约 10pt、纵向约 7pt。
+                            offset = CGSize(
+                                width: 10 * tanh(value.translation.width / 26),
+                                height: 7 * tanh(value.translation.height / 26))
+                            coordinator?.activeOffset = offset
+                        }
+                    }
+                    .onEnded { value in
+                        pressed = false
+                        coordinator?.activeID = nil
+                        coordinator?.activeOffset = .zero
+                        withAnimation(.spring(response: 0.42,
+                                              dampingFraction: 0.52)) {
+                            scale = 1
+                            offset = .zero
+                        }
+                        // 轻点才触发;拖动后松手不误触发原功能。
+                        if hypot(value.translation.width,
+                                 value.translation.height) < 8 {
+                            action()
+                        }
+                    }
+            )
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
+    }
+}
+
+/// 融合桥:拖动按钮靠近相邻按钮时,在两者之间画一条液态桥,
+/// 间距越小越明显;静止/远离时完全不画。
+struct LiquidMeltBridge: View {
+    @ObservedObject var coordinator: LiquidMeltCoordinator
+
+    var body: some View {
+        GeometryReader { _ in
+            if let bridge = bridgeGeometry {
+                Capsule()
+                    .fill(RadialGradient(
+                        colors: [Color.white.opacity(0.28),
+                                 Color.white.opacity(0.06)],
+                        center: .center, startRadius: 0,
+                        endRadius: max(bridge.rect.width, 26)))
+                    .overlay {
+                        Capsule().strokeBorder(
+                            Color.white.opacity(0.45), lineWidth: 0.8)
+                    }
+                    .frame(width: bridge.rect.width, height: 26)
+                    .position(x: bridge.rect.midX, y: bridge.rect.midY)
+                    .opacity(bridge.opacity)
+                    .allowsHitTesting(false)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var bridgeGeometry: (rect: CGRect, opacity: Double)? {
+        guard let activeID = coordinator.activeID,
+              let active = coordinator.frames[activeID] else { return nil }
+        let shifted = active.offsetBy(dx: coordinator.activeOffset.width,
+                                      dy: coordinator.activeOffset.height)
+        // 找水平方向最近的相邻按钮(同排,y 中心接近)。
+        var best: CGRect?
+        var bestGap: CGFloat = .greatestFiniteMagnitude
+        for (id, frame) in coordinator.frames where id != activeID {
+            guard abs(frame.midY - shifted.midY) < 30 else { continue }
+            let gap = frame.minX > shifted.maxX
+                ? frame.minX - shifted.maxX
+                : shifted.minX - frame.maxX
+            if gap < bestGap { bestGap = gap; best = frame }
+        }
+        guard let neighbor = best, bestGap < 20 else { return nil }
+        let x1 = min(shifted.maxX, neighbor.maxX) - 8
+        let x2 = max(shifted.minX, neighbor.minX) + 8
+        guard x2 > x1 else { return nil }
+        let opacity = Double(min(1, max(0.15, (20 - bestGap) / 16)))
+        return (CGRect(x: x1, y: shifted.midY - 13,
+                       width: x2 - x1, height: 26), opacity)
+    }
+}
+
 struct NowPlayingBar: View {
     let song: NeteaseSong
     var isImmersiveHidden = false
@@ -995,6 +1199,7 @@ struct NowPlayingBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var player = AudioPlayer.shared
     /// 黑胶唱片旋转角度累积：暂停时冻结当前角度，恢复时接着转，不跳变。
+    @StateObject private var melt = LiquidMeltCoordinator()
     @State private var discBaseAngle: Double = 0
     @State private var discStartDate: Date? = nil
 
@@ -1017,6 +1222,8 @@ struct NowPlayingBar: View {
             case .capsule: capsuleBar
             }
         }
+        .coordinateSpace(name: "liquidMelt")
+        .overlay { LiquidMeltBridge(coordinator: melt) }
         .onChange(of: player.isPlaying) { _, playing in
             updateDiscRotation(playing: playing)
         }
@@ -1026,7 +1233,7 @@ struct NowPlayingBar: View {
     /// 搜索纯图标(上一首左边)+ 搜索态才出现的 ✕。
     private var searchButtons: some View {
         HStack(spacing: 0) {
-            Button { onSearch() } label: {
+            LiquidButton(id: "search", coordinator: melt) { onSearch() } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 17, weight: .medium))
                     .frame(width: 36, height: 40)
@@ -1034,7 +1241,7 @@ struct NowPlayingBar: View {
             }
             .accessibilityLabel("搜索")
             if isSearchMode {
-                Button { onExitSearch() } label: {
+                LiquidButton(id: "exitSearch", coordinator: melt) { onExitSearch() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(Color(red: 1.0, green: 0.56, blue: 0.64))
@@ -1103,7 +1310,7 @@ struct NowPlayingBar: View {
                 HStack(spacing: isCompactLandscape ? 10 : 16) {
                     searchButtons
 
-                    Button { store.playPrevious() } label: {
+                    LiquidButton(id: "prev", coordinator: melt) { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
                             .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
                             .frame(width: 44, height: 40)
@@ -1111,7 +1318,7 @@ struct NowPlayingBar: View {
                     }
                     .accessibilityLabel("上一首")
 
-                    Button { player.toggle() } label: {
+                    LiquidButton(id: "play", coordinator: melt) { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: isCompactLandscape ? 24 : 23, weight: .semibold))
                             .frame(width: 48, height: 42)
@@ -1119,7 +1326,7 @@ struct NowPlayingBar: View {
                     }
                     .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
 
-                    Button { store.playNext() } label: {
+                    LiquidButton(id: "next", coordinator: melt) { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
                             .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
                             .frame(width: 44, height: 40)
@@ -1202,7 +1409,7 @@ struct NowPlayingBar: View {
 
             searchButtons
             transportButton("backward.end.fill", size: 19, label: "上一首", width: 36) { store.playPrevious() }
-            Button { player.toggle() } label: {
+            LiquidButton(id: "play", coordinator: melt) { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 25, weight: .semibold))
                     .foregroundColor(.white)
@@ -1250,17 +1457,16 @@ struct NowPlayingBar: View {
             searchButtons
             transportButton("backward.end.fill", size: 18, label: "上一首", width: 36) { store.playPrevious() }
 
-            CapsuleProgressRing(duration: player.duration) {
-            Button { player.toggle() } label: {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
+            LiquidButton(id: "play", coordinator: melt) { player.toggle() } label: {
+                CapsuleProgressRing(duration: player.duration) {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
             }
-            .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
-            }
 
             transportButton("forward.end.fill", size: 18, label: "下一首", width: 36) { store.playNext() }
         }
@@ -1274,7 +1480,7 @@ struct NowPlayingBar: View {
     private func transportButton(_ systemName: String, size: CGFloat, label: String,
                                  width: CGFloat = 40,
                                  action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        LiquidButton(id: label, coordinator: melt, action: action) {
             Image(systemName: systemName)
                 .font(.system(size: size, weight: .medium))
                 .foregroundColor(.white)
