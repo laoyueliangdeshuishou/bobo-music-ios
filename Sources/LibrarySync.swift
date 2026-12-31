@@ -173,7 +173,7 @@ final class LibrarySyncService: ObservableObject {
     func localLyrics(songID: Int) async -> LyricEntry? {
         let url = Self.lyricsDirectory
             .appendingPathComponent("\(songID).json")
-        let entry = await Task.detached(priority: .utility) {
+        let entry = await Task.detached(priority: .utility) { () -> LyricEntry? in
             guard let data = try? Data(contentsOf: url) else { return nil }
             return try? JSONDecoder().decode(LyricEntry.self, from: data)
         }.value
