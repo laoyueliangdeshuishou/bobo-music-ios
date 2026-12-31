@@ -811,6 +811,7 @@ struct AlbumCarouselView: View {
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var themeManager = ThemeManager.shared
     /// 只订阅 isPlaying(标题显隐用):不整体观察 player,播放进度
     /// 每 0.5 秒发布不会牵连轮播 15 张卡重绘。
     @State private var isPlaying = AudioPlayer.shared.isPlaying
@@ -1203,16 +1204,16 @@ struct AlbumCarouselView: View {
             // 主封面
             CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
                 .saturation(saturation)
                 .brightness(-Double(effectiveDim) * 0.10)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12)
+                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
                         .fill(Color.black.opacity(effectiveDim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12)
+                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
                         .fill(
                             LinearGradient(
                                 colors: [
@@ -1227,7 +1228,7 @@ struct AlbumCarouselView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
                                 colors: [.white.opacity(0.045 + 0.105 * near), .white.opacity(0.008)],
@@ -1279,7 +1280,7 @@ struct AlbumCarouselView: View {
                                    startPoint: .top, endPoint: .bottom)
                 }
                 .frame(width: cardSize, height: cardSize, alignment: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
                 // 滑动浏览时标题强制可见(界面已自动隐藏也一样),停稳后沉浸态再淡出。
                 .opacity(near * captionVisibility
                          * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
@@ -1298,8 +1299,8 @@ struct AlbumCarouselView: View {
                 .clipped()
                 // 地板倒影:紧贴封面底边(gap=0)连成反光地板,
                 // 上沿方角与封面底无缝衔接,只有下角圆角;整体压暗。
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 12,
-                                                  bottomTrailingRadius: 12, topTrailingRadius: 0))
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: themeManager.current.coverCornerRadius,
+                                                  bottomTrailingRadius: themeManager.current.coverCornerRadius, topTrailingRadius: 0))
                 .saturation(max(0.72, saturation * 0.90))
                 // 歌词状态两侧倒影以亮度压暗为主(与主封面 A 方案协调),
                 // 不再靠大幅降不透明度;倒影本身的地板渐隐保留。

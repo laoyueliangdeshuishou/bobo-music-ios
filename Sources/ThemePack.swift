@@ -1,0 +1,817 @@
+import SwiftUI
+import UIKit
+import CryptoKit
+import ZIPFoundation
+
+// MARK: - 可下载主题皮肤包
+//
+// 佬的规矩:不能改变布局。主题只换皮肤层——背景素材/颜色/材质/
+// 圆角/字体设计/图标粗细,主界面版式、封面轮播、按钮大小位置、
+// 手势一律不动。默认主题=原纯黑,未下载/未切换时界面与原来一致。
+//
+// 包格式 v1:zip 内 theme.json + background.png + preview.png。
+// 下载契约(oo 审查后上传,网关 /api/v1/themes/* 走 Uppcoder 主力):
+//   GET {base}/api/v1/themes/index.json  -> [{id,name,version,size,sha256}]
+//   GET {base}/api/v1/themes/<id>.zip
+// base 沿用 BackendService.candidateBaseURLs(网关→旧主力→旧备用)。
+// 下载后先校验 size + sha256,再解压;校验/解压失败不应用,
+// 保持当前主题。解压防 zip-slip、限文件数与总大小,临时目录
+// 校验通过后原子替换到 Application Support/BOBOThemes/<id>。
+
+/// theme.json:全部字段可缺省,类型不对只丢该字段,坏值回默认。
+struct ThemeManifest: Codable, Equatable, Sendable {
+    var id: String?
+    var name: String?
+    var version: Int?
+    /// 背景图文件名(包内相对名,只认 basename)。
+    var background: String?
+    var preview: String?
+    var backgroundColor: String?
+    var backgroundGradient: [String]?
+    var foregroundColor: String?
+    var accentColor: String?
+    var lyricHighlightColor: String?
+    var barBackgroundColor: String?
+    var barBorderColor: String?
+    var barGlowColor: String?
+    var playButtonBackgroundColor: String?
+    var playButtonIconColor: String?
+    var progressColor: String?
+    var coverCornerRadius: Double?
+    var barCornerRadius: Double?
+    /// default / rounded / serif / monospaced,未知值回 default。
+    var fontDesign: String?
+    /// light / regular / medium / semibold / bold,未知值回原图标粗细。
+    var iconWeight: String?
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try? c.decodeIfPresent(String.self, forKey: .id) ?? nil
+        name = try? c.decodeIfPresent(String.self, forKey: .name) ?? nil
+        version = try? c.decodeIfPresent(Int.self, forKey: .version) ?? nil
+        background = try? c.decodeIfPresent(String.self, forKey: .background) ?? nil
+        preview = try? c.decodeIfPresent(String.self, forKey: .preview) ?? nil
+        backgroundColor = try? c.decodeIfPresent(String.self, forKey: .backgroundColor) ?? nil
+        backgroundGradient = try? c.decodeIfPresent([String].self, forKey: .backgroundGradient) ?? nil
+        foregroundColor = try? c.decodeIfPresent(String.self, forKey: .foregroundColor) ?? nil
+        accentColor = try? c.decodeIfPresent(String.self, forKey: .accentColor) ?? nil
+        lyricHighlightColor = try? c.decodeIfPresent(String.self, forKey: .lyricHighlightColor) ?? nil
+        barBackgroundColor = try? c.decodeIfPresent(String.self, forKey: .barBackgroundColor) ?? nil
+        barBorderColor = try? c.decodeIfPresent(String.self, forKey: .barBorderColor) ?? nil
+        barGlowColor = try? c.decodeIfPresent(String.self, forKey: .barGlowColor) ?? nil
+        playButtonBackgroundColor = try? c.decodeIfPresent(String.self, forKey: .playButtonBackgroundColor) ?? nil
+        playButtonIconColor = try? c.decodeIfPresent(String.self, forKey: .playButtonIconColor) ?? nil
+        progressColor = try? c.decodeIfPresent(String.self, forKey: .progressColor) ?? nil
+        coverCornerRadius = try? c.decodeIfPresent(Double.self, forKey: .coverCornerRadius) ?? nil
+        barCornerRadius = try? c.decodeIfPresent(Double.self, forKey: .barCornerRadius) ?? nil
+        fontDesign = try? c.decodeIfPresent(String.self, forKey: .fontDesign) ?? nil
+        iconWeight = try? c.decodeIfPresent(String.self, forKey: .iconWeight) ?? nil
+    }
+}
+
+/// index.json 每项:下载前拿 size/sha256,下完先校验再解压。
+struct ThemeIndexEntry: Codable, Equatable, Sendable {
+    var id: String
+    var name: String?
+    var version: Int?
+    var size: Int64?
+    var sha256: String?
+}
+
+/// 解析后的主题插槽。默认主题所有值与原界面一致。
+struct ResolvedTheme {
+    var id: String
+    var name: String
+    var version: Int
+    var isDefault: Bool
+    var backgroundColor: Color
+    var backgroundGradient: [Color]
+    var backgroundImage: UIImage?
+    var foreground: Color
+    var accent: Color
+    var lyricHighlight: Color
+    var barBackground: Color?
+    var barBorder: Color?
+    var barGlow: Color?
+    var playBackground: Color?
+    var playIcon: Color
+    /// nil = 沿用服务器下发强调色(原行为)。
+    var progress: Color?
+    var coverCornerRadius: CGFloat
+    var barCornerRadius: CGFloat?
+    var fontDesign: Font.Design
+    /// nil = 沿用各图标原粗细(原行为)。
+    var iconWeight: Font.Weight?
+
+    static let pureBlack = ResolvedTheme(
+        id: "default", name: "默认纯黑", version: 0, isDefault: true,
+        backgroundColor: .black, backgroundGradient: [],
+        backgroundImage: nil, foreground: .white, accent: .white,
+        lyricHighlight: .white, barBackground: nil, barBorder: nil,
+        barGlow: nil, playBackground: nil, playIcon: .white,
+        progress: nil, coverCornerRadius: 12, barCornerRadius: nil,
+        fontDesign: .default, iconWeight: nil)
+
+    func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        .system(size: size, weight: weight, design: fontDesign)
+    }
+}
+
+struct ThemeCatalogEntry: Identifiable {
+    let id: String
+    let name: String
+    /// 设置列表里的色卡(未下载时也看得出是什么主题)。
+    let swatch: [Color]
+}
+
+enum ThemeCatalog {
+    static let entries: [ThemeCatalogEntry] = [
+        ThemeCatalogEntry(id: "lava-red-black", name: "熔岩红黑",
+                          swatch: [Color(hex: "#2A0705"), Color(hex: "#FF3B30")]),
+        ThemeCatalogEntry(id: "cream-sheep", name: "奶油懒羊羊",
+                          swatch: [Color(hex: "#FFF6E8"), Color(hex: "#FF7AA2")]),
+        ThemeCatalogEntry(id: "neon-yellow-green", name: "荧光黄绿",
+                          swatch: [Color(hex: "#101602"), Color(hex: "#D2FE02")]),
+    ]
+}
+
+enum ThemePackError: LocalizedError {
+    case indexUnavailable
+    case notInIndex
+    case downloadFailed
+    case sizeMismatch
+    case checksumMismatch
+    case unsafeArchive
+    case invalidManifest
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .indexUnavailable: return "主题列表获取失败，检查网络后重试"
+        case .notInIndex: return "服务器上还没有这个主题包"
+        case .downloadFailed: return "主题包下载失败，检查网络后重试"
+        case .sizeMismatch, .checksumMismatch:
+            return "主题包校验失败，未应用，当前主题保持不变"
+        case .unsafeArchive, .invalidManifest:
+            return "主题包内容不合法，未应用，当前主题保持不变"
+        case .cancelled: return "已取消下载"
+        }
+    }
+}
+
+/// 纯逻辑校验/解析:nonisolated,可离线测,不碰 UI 状态。
+enum ThemePackValidator {
+    static let maxZipBytes: Int64 = 20 * 1024 * 1024
+    static let maxEntries = 32
+    static let maxUncompressedBytes: UInt64 = 40 * 1024 * 1024
+    static let allowedExtensions: Set<String> = ["json", "png", "jpg", "jpeg"]
+
+    /// zip-slip 防护:拒绝绝对路径、..、反斜杠、空段与盘符。
+    nonisolated static func isSafeEntryPath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("\\"),
+              !path.contains(":") else { return false }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        for (index, part) in parts.enumerated() {
+            if part == ".." || part == "." { return false }
+            // 只有目录条目末尾允许一个空段(以 / 结尾)。
+            if part.isEmpty && index != parts.count - 1 { return false }
+        }
+        return true
+    }
+
+    nonisolated static func isValidThemeID(_ id: String) -> Bool {
+        guard !id.isEmpty, id.count <= 64 else { return false }
+        return id.allSatisfy {
+            $0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_"
+        }
+    }
+
+    nonisolated static func sha256Hex(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 校验大小与 sha256(index 下发的期望值)。期望缺失即拒绝应用。
+    nonisolated static func verify(data: Data, entry: ThemeIndexEntry) throws {
+        guard Int64(data.count) <= maxZipBytes else {
+            throw ThemePackError.sizeMismatch
+        }
+        if let size = entry.size, size > 0, Int64(data.count) != size {
+            throw ThemePackError.sizeMismatch
+        }
+        guard let expected = entry.sha256?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(), expected.count == 64,
+              sha256Hex(of: data) == expected else {
+            throw ThemePackError.checksumMismatch
+        }
+    }
+
+    /// 解压到临时目录并校验结构,返回 manifest。
+    /// 任一环节不合法整包拒绝,不动已安装主题。
+    nonisolated static func unzipAndValidate(
+        zipData: Data, expectedID: String, stagingDir: URL
+    ) throws -> ThemeManifest {
+        let fm = FileManager.default
+        try? fm.removeItem(at: stagingDir)
+        try fm.createDirectory(at: stagingDir,
+                               withIntermediateDirectories: true)
+        let zipURL = stagingDir.appendingPathComponent("pack.zip")
+        try zipData.write(to: zipURL, options: .atomic)
+        defer { try? fm.removeItem(at: zipURL) }
+
+        let archive: Archive
+        do {
+            archive = try Archive(url: zipURL, accessMode: .read)
+        } catch {
+            throw ThemePackError.unsafeArchive
+        }
+        var entryCount = 0
+        var totalBytes: UInt64 = 0
+        let stagingPath = stagingDir.standardizedFileURL.path
+        for entry in archive {
+            entryCount += 1
+            guard entryCount <= maxEntries,
+                  isSafeEntryPath(entry.path),
+                  entry.type != .symlink else {
+                throw ThemePackError.unsafeArchive
+            }
+            if entry.type == .directory { continue }
+            let ext = (entry.path as NSString).pathExtension.lowercased()
+            guard allowedExtensions.contains(ext) else {
+                throw ThemePackError.unsafeArchive
+            }
+            totalBytes += entry.uncompressedSize
+            guard totalBytes <= maxUncompressedBytes else {
+                throw ThemePackError.unsafeArchive
+            }
+            let dest = stagingDir.appendingPathComponent(entry.path)
+            guard dest.standardizedFileURL.path
+                    .hasPrefix(stagingPath + "/") else {
+                throw ThemePackError.unsafeArchive
+            }
+            try fm.createDirectory(
+                at: dest.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            do {
+                _ = try archive.extract(entry, to: dest)
+            } catch {
+                throw ThemePackError.unsafeArchive
+            }
+        }
+        return try loadManifest(in: stagingDir, expectedID: expectedID)
+    }
+
+    nonisolated static func loadManifest(
+        in dir: URL, expectedID: String
+    ) throws -> ThemeManifest {
+        let url = dir.appendingPathComponent("theme.json")
+        guard let data = try? Data(contentsOf: url),
+              let manifest = try? JSONDecoder().decode(
+                ThemeManifest.self, from: data),
+              manifest.id == expectedID,
+              isValidThemeID(expectedID) else {
+            throw ThemePackError.invalidManifest
+        }
+        // 背景图若声明了就必须真实存在(只认 basename,防穿越)。
+        if let background = manifest.background, !background.isEmpty {
+            let name = (background as NSString).lastPathComponent
+            guard FileManager.default.fileExists(
+                atPath: dir.appendingPathComponent(name).path) else {
+                throw ThemePackError.invalidManifest
+            }
+        }
+        return manifest
+    }
+
+    nonisolated static func color(_ hex: String?) -> Color? {
+        guard let normalized = RemoteConfig.normalizedHex(hex) else {
+            return nil
+        }
+        return Color(hex: normalized)
+    }
+
+    nonisolated static func clampedRadius(
+        _ value: Double?, fallback: CGFloat, max limit: CGFloat
+    ) -> CGFloat {
+        guard let value, value.isFinite else { return fallback }
+        return min(max(CGFloat(value), 0), limit)
+    }
+
+    nonisolated static func fontDesign(_ raw: String?) -> Font.Design {
+        switch (raw ?? "").lowercased() {
+        case "rounded": return .rounded
+        case "serif": return .serif
+        case "monospaced": return .monospaced
+        default: return .default
+        }
+    }
+
+    nonisolated static func iconWeight(_ raw: String?) -> Font.Weight? {
+        switch (raw ?? "").lowercased() {
+        case "light": return .light
+        case "regular": return .regular
+        case "medium": return .medium
+        case "semibold": return .semibold
+        case "bold": return .bold
+        default: return nil
+        }
+    }
+}
+
+/// 带进度的下载器:delegate 回调在 URLSession 队列,
+/// 进度闭包自行跳回 MainActor;完成文件同步搬到临时路径。
+final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
+    @unchecked Sendable {
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var task: URLSessionDownloadTask?
+    private var session: URLSession?
+    private let onProgress: @Sendable (Double) -> Void
+
+    init(onProgress: @escaping @Sendable (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func download(from url: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            let session = URLSession(configuration: .default,
+                                     delegate: self, delegateQueue: nil)
+            self.session = session
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 60
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let task = session.downloadTask(with: request)
+            self.task = task
+            task.resume()
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        onProgress(Double(totalBytesWritten)
+                   / Double(totalBytesExpectedToWrite))
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            finish(.failure(ThemePackError.downloadFailed))
+            return
+        }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bobo-theme-\(UUID().uuidString).zip")
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            finish(.success(dest))
+        } catch {
+            finish(.failure(ThemePackError.downloadFailed))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        guard let error else { return }
+        if (error as NSError).code == NSURLErrorCancelled {
+            finish(.failure(ThemePackError.cancelled))
+        } else {
+            finish(.failure(ThemePackError.downloadFailed))
+        }
+    }
+
+    private func finish(_ result: Result<URL, Error>) {
+        guard let cont = continuation else { return }
+        continuation = nil
+        session?.finishTasksAndInvalidate()
+        cont.resume(with: result)
+    }
+}
+
+@MainActor
+final class ThemeManager: ObservableObject {
+    static let shared = ThemeManager()
+
+    @Published private(set) var current: ResolvedTheme = .pureBlack
+    /// 已安装主题 id -> version。
+    @Published private(set) var installedVersions: [String: Int] = [:]
+    /// 服务器 index 里各主题的最新 version(拉不到为空)。
+    @Published private(set) var remoteVersions: [String: Int] = [:]
+    @Published private(set) var downloadingID: String?
+    @Published private(set) var downloadProgress: Double = 0
+    @Published var statusMessage: String?
+
+    private var activeDownloader: ThemeDownloadHelper?
+    private static let selectedKey = "bobo_selected_theme_id"
+
+    private var themesRoot: URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("BOBOThemes", isDirectory: true)
+    }
+
+    private func themeDir(_ id: String) -> URL {
+        themesRoot.appendingPathComponent(id, isDirectory: true)
+    }
+
+    private init() {
+        refreshInstalled()
+        // 已选主题包损坏/丢失自动回默认,不让坏包锁死界面。
+        if let selected = UserDefaults.standard
+            .string(forKey: Self.selectedKey), selected != "default" {
+            if !applyInstalled(id: selected) {
+                UserDefaults.standard.removeObject(forKey: Self.selectedKey)
+                current = .pureBlack
+            }
+        }
+    }
+
+    func refreshInstalled() {
+        var versions: [String: Int] = [:]
+        for entry in ThemeCatalog.entries {
+            if let manifest = try? ThemePackValidator.loadManifest(
+                in: themeDir(entry.id), expectedID: entry.id) {
+                versions[entry.id] = manifest.version ?? 1
+            }
+        }
+        installedVersions = versions
+    }
+
+    func isInstalled(_ id: String) -> Bool {
+        installedVersions[id] != nil
+    }
+
+    func hasUpdate(_ id: String) -> Bool {
+        guard let installed = installedVersions[id],
+              let remote = remoteVersions[id] else { return false }
+        return remote > installed
+    }
+
+    func applyDefault() {
+        current = .pureBlack
+        UserDefaults.standard.set("default", forKey: Self.selectedKey)
+        statusMessage = nil
+    }
+
+    @discardableResult
+    func applyInstalled(id: String) -> Bool {
+        guard let manifest = try? ThemePackValidator.loadManifest(
+            in: themeDir(id), expectedID: id) else { return false }
+        current = resolve(manifest: manifest, dir: themeDir(id))
+        UserDefaults.standard.set(id, forKey: Self.selectedKey)
+        statusMessage = nil
+        return true
+    }
+
+    func delete(id: String) {
+        try? FileManager.default.removeItem(at: themeDir(id))
+        installedVersions[id] = nil
+        if current.id == id {
+            applyDefault()
+        }
+    }
+
+    func cancelDownload() {
+        activeDownloader?.cancel()
+    }
+
+    /// 拉 index 只为显示可更新状态,失败静默。
+    func refreshRemoteVersions() async {
+        if let (_, entries) = await fetchIndex() {
+            var versions: [String: Int] = [:]
+            for entry in entries {
+                versions[entry.id] = entry.version ?? 1
+            }
+            remoteVersions = versions
+        }
+    }
+
+    /// 下载 -> 校验 sha256 -> 解压校验 -> 原子替换 -> 应用。
+    /// 任一失败保持当前主题,只在设置页提示。
+    func downloadAndApply(id: String) async {
+        guard downloadingID == nil else { return }
+        downloadingID = id
+        downloadProgress = 0
+        statusMessage = nil
+        defer {
+            downloadingID = nil
+            activeDownloader = nil
+        }
+        var lastError: Error = ThemePackError.indexUnavailable
+        for base in BackendService.candidateBaseURLs {
+            do {
+                let entries = try await fetchIndex(from: base)
+                guard let entry = entries.first(where: { $0.id == id })
+                else { throw ThemePackError.notInIndex }
+                let zipURL = base.appendingPathComponent(
+                    "api/v1/themes/\(id).zip")
+                let helper = ThemeDownloadHelper { [weak self] progress in
+                    Task { @MainActor in
+                        self?.downloadProgress = progress
+                    }
+                }
+                activeDownloader = helper
+                let fileURL = try await helper.download(from: zipURL)
+                defer { try? FileManager.default.removeItem(at: fileURL) }
+                let staging = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(
+                        "bobo-theme-staging-\(UUID().uuidString)",
+                        isDirectory: true)
+                // 校验+解压放后台,不阻塞播放与界面。
+                let manifest = try await Task.detached(
+                    priority: .userInitiated
+                ) {
+                    let data = try Data(contentsOf: fileURL)
+                    try ThemePackValidator.verify(data: data, entry: entry)
+                    return try ThemePackValidator.unzipAndValidate(
+                        zipData: data, expectedID: id, stagingDir: staging)
+                }.value
+                try installStaging(staging, id: id)
+                installedVersions[id] = manifest.version ?? 1
+                remoteVersions[id] = entry.version ?? manifest.version ?? 1
+                applyInstalled(id: id)
+                return
+            } catch let error as ThemePackError
+                where error == .cancelled {
+                statusMessage = error.errorDescription
+                return
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        statusMessage = (lastError as? ThemePackError)?.errorDescription
+            ?? ThemePackError.downloadFailed.errorDescription
+    }
+
+    private func installStaging(_ staging: URL, id: String) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: themesRoot,
+                               withIntermediateDirectories: true)
+        let dest = themeDir(id)
+        if fm.fileExists(atPath: dest.path) {
+            _ = try fm.replaceItemAt(dest, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: dest)
+        }
+    }
+
+    private func fetchIndex() async -> (URL, [ThemeIndexEntry])? {
+        for base in BackendService.candidateBaseURLs {
+            if let entries = try? await fetchIndex(from: base) {
+                return (base, entries)
+            }
+        }
+        return nil
+    }
+
+    private func fetchIndex(from base: URL) async throws
+        -> [ThemeIndexEntry] {
+        var request = URLRequest(
+            url: base.appendingPathComponent("api/v1/themes/index.json"))
+        request.timeoutInterval = 8
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(
+            for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw ThemePackError.indexUnavailable
+        }
+        if let entries = try? JSONDecoder().decode(
+            [ThemeIndexEntry].self, from: data) {
+            return entries
+        }
+        struct Wrapper: Decodable { var themes: [ThemeIndexEntry] }
+        if let wrapper = try? JSONDecoder().decode(
+            Wrapper.self, from: data) {
+            return wrapper.themes
+        }
+        throw ThemePackError.indexUnavailable
+    }
+
+    private func resolve(manifest: ThemeManifest, dir: URL)
+        -> ResolvedTheme {
+        let v = ThemePackValidator.self
+        var image: UIImage?
+        if let background = manifest.background, !background.isEmpty {
+            let name = (background as NSString).lastPathComponent
+            image = UIImage(contentsOfFile:
+                dir.appendingPathComponent(name).path)
+        }
+        let gradient = (manifest.backgroundGradient ?? [])
+            .prefix(4).compactMap { v.color($0) }
+        let accent = v.color(manifest.accentColor) ?? .white
+        return ResolvedTheme(
+            id: manifest.id ?? "default",
+            name: manifest.name ?? "主题",
+            version: manifest.version ?? 1,
+            isDefault: false,
+            backgroundColor: v.color(manifest.backgroundColor) ?? .black,
+            backgroundGradient: gradient,
+            backgroundImage: image,
+            foreground: v.color(manifest.foregroundColor) ?? .white,
+            accent: accent,
+            lyricHighlight: v.color(manifest.lyricHighlightColor) ?? accent,
+            barBackground: v.color(manifest.barBackgroundColor),
+            barBorder: v.color(manifest.barBorderColor),
+            barGlow: v.color(manifest.barGlowColor),
+            playBackground: v.color(manifest.playButtonBackgroundColor),
+            playIcon: v.color(manifest.playButtonIconColor) ?? .white,
+            progress: v.color(manifest.progressColor) ?? accent,
+            coverCornerRadius: v.clampedRadius(
+                manifest.coverCornerRadius, fallback: 12, max: 40),
+            barCornerRadius: manifest.barCornerRadius.map {
+                v.clampedRadius($0, fallback: 22, max: 48)
+            },
+            fontDesign: v.fontDesign(manifest.fontDesign),
+            iconWeight: v.iconWeight(manifest.iconWeight))
+    }
+}
+
+/// 主界面背景:默认纯黑与原来完全一致;主题时静态背景图/渐变,
+/// 不加动态模糊动画,切换只换参数不重建轮播。
+struct ThemeBackgroundView: View {
+    @ObservedObject private var manager = ThemeManager.shared
+
+    var body: some View {
+        let theme = manager.current
+        ZStack {
+            if theme.isDefault {
+                Color.black
+            } else if theme.backgroundGradient.count >= 2 {
+                LinearGradient(colors: theme.backgroundGradient,
+                               startPoint: .topLeading,
+                               endPoint: .bottomTrailing)
+            } else {
+                theme.backgroundColor
+            }
+            if !theme.isDefault, let image = theme.backgroundImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .clipped()
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 设置页主题区块(唯一新增 UI,主界面布局不动)
+
+struct ThemeSettingsSection: View {
+    @ObservedObject private var manager = ThemeManager.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("主题")
+                .font(.system(size: 15, weight: .medium))
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+
+            themeRow(id: "default", name: "默认纯黑",
+                     swatch: [.black, .white.opacity(0.35)],
+                     status: manager.current.isDefault ? "当前使用" : "内置",
+                     isCurrent: manager.current.isDefault,
+                     isInstalled: true)
+
+            ForEach(ThemeCatalog.entries) { entry in
+                Divider().overlay(Color.white.opacity(0.13))
+                themeRow(id: entry.id, name: entry.name,
+                         swatch: entry.swatch,
+                         status: statusText(for: entry.id),
+                         isCurrent: manager.current.id == entry.id,
+                         isInstalled: manager.isInstalled(entry.id))
+            }
+
+            if let message = manager.statusMessage {
+                Text(message)
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(red: 1.0, green: 0.62,
+                                           blue: 0.62))
+                    .padding(.vertical, 6)
+            }
+        }
+        .task { await manager.refreshRemoteVersions() }
+    }
+
+    private func statusText(for id: String) -> String {
+        if manager.downloadingID == id {
+            return "下载中 \(Int(manager.downloadProgress * 100))%"
+        }
+        if manager.current.id == id {
+            return manager.hasUpdate(id) ? "当前使用 · 有更新" : "当前使用"
+        }
+        if manager.isInstalled(id) {
+            return manager.hasUpdate(id) ? "已下载 · 有更新" : "已下载"
+        }
+        return "未下载"
+    }
+
+    private func themeRow(id: String, name: String, swatch: [Color],
+                          status: String, isCurrent: Bool,
+                          isInstalled: Bool) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                tapRow(id: id, isInstalled: isInstalled,
+                       isCurrent: isCurrent)
+            } label: {
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: swatch, startPoint: .topLeading,
+                            endPoint: .bottomTrailing))
+                        .frame(width: 36, height: 36)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8,
+                                             style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.25),
+                                              lineWidth: 0.8)
+                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(.white)
+                        Text(status)
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.6))
+                    }
+                    Spacer()
+                    trailingIcon(id: id, isCurrent: isCurrent,
+                                 isInstalled: isInstalled)
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if id != "default", isInstalled,
+               manager.downloadingID != id {
+                Button {
+                    manager.delete(id: id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 15))
+                        .foregroundColor(.white.opacity(0.55))
+                        .frame(width: 44, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("删除\(name)主题包")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func trailingIcon(id: String, isCurrent: Bool,
+                              isInstalled: Bool) -> some View {
+        if manager.downloadingID == id {
+            HStack(spacing: 8) {
+                ProgressView(value: manager.downloadProgress)
+                    .frame(width: 56)
+                    .tint(.white)
+                Text("取消")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.white.opacity(0.8))
+            }
+        } else if isCurrent && !manager.hasUpdate(id) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 20))
+                .foregroundColor(.white)
+        } else if isInstalled && !manager.hasUpdate(id) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 20))
+                .foregroundColor(.white.opacity(0.55))
+        } else {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 20))
+                .foregroundColor(.white.opacity(0.8))
+        }
+    }
+
+    private func tapRow(id: String, isInstalled: Bool, isCurrent: Bool) {
+        if manager.downloadingID == id {
+            manager.cancelDownload()
+            return
+        }
+        guard manager.downloadingID == nil else { return }
+        if id == "default" {
+            manager.applyDefault()
+        } else if isInstalled && !manager.hasUpdate(id) {
+            if !manager.applyInstalled(id: id) {
+                manager.statusMessage = "主题包已损坏，已保持当前主题"
+                manager.refreshInstalled()
+            }
+        } else {
+            Task { await manager.downloadAndApply(id: id) }
+        }
+    }
+}

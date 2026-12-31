@@ -4,6 +4,9 @@ options:
   deploymentTarget:
     iOS: "17.0"
 packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
   Libraries.dev:
     url: https://github.com/Jakubantalik/Libraries.dev
     revision: d25a1ec56affa146096b509626b2eb87ce8d1587
@@ -12,6 +15,8 @@ targets:
     type: application
     platform: iOS
     dependencies:
+      - package: ZIPFoundation
+        product: ZIPFoundation
       - package: Libraries.dev
         product: BorderBeamKit
       - package: Libraries.dev

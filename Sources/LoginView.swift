@@ -170,6 +170,9 @@ struct LoginView: View {
                     .lineLimit(1)
             }
             .padding(.vertical, 10)
+            Divider().overlay(Color.white.opacity(0.13))
+            ThemeSettingsSection()
+                .padding(.bottom, 10)
         }
         .font(.system(size: 15, weight: .medium))
         .tint(Color(white: 0.62))
