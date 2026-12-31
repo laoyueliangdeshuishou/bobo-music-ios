@@ -1111,9 +1111,12 @@ final class AudioPlayer: ObservableObject {
             forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: item,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak item] _ in
             Task { @MainActor in
-                guard let self else { return }
+                // 与失败通知同一守卫：旧 item 的自然结束通知迟到时
+                // （已切歌/已停止）不触发自动连播、不误结算新歌。
+                guard let self, let item,
+                      self.player.currentItem === item else { return }
                 // 先申请后台时间,再去取下一首的地址并起播
                 self.beginTransition()
                 self.finalizePlaybackTracking(reachedNaturalEnd: true)
