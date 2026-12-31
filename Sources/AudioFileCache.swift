@@ -50,6 +50,16 @@ actor AudioFileCache {
     // 仅在 reconcileFiles 时从磁盘精确初始化，之后随 records 变化而增减。
     private var totalCachedBytes: Int64 = 0
 
+    /// 索引损坏时保留的孤儿 .audio 文件总字节数（无记录、不可播，
+    /// 但不误删）：计入 totalCachedBytes 使容量口径诚实，
+    /// 清缓存时一并删除并清零。保留标记跨启动持续，
+    /// 避免下次启动索引已修复就把孤儿文件当垃圾删掉。
+    private var preservedOrphanBytes: Int64 = 0
+
+    private var preservedOrphansFlagURL: URL {
+        directory.appendingPathComponent("audio-cache-orphans-preserved.flag")
+    }
+
     private init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         directory = support.appendingPathComponent("BOBOMusic/Audio", isDirectory: true)
@@ -76,9 +86,45 @@ actor AudioFileCache {
         return Int64(values?.fileSize ?? 0)
     }
 
+    /// 索引损坏时备份原始索引并置孤儿保留标记：文件保留不删，
+    /// 原始索引留作人工恢复，标记使保留跨启动持续到清缓存。
+    private func backupCorruptIndex(_ data: Data) {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let backup = directory.appendingPathComponent(
+            "audio-cache-index.corrupt-\(stamp).json")
+        try? data.write(to: backup, options: .atomic)
+        try? Data().write(to: preservedOrphansFlagURL, options: .atomic)
+    }
+
+    /// 索引整体解码失败时逐条抢救：能单独解码的条目保留，
+    /// 坏条目对应的文件按孤儿保留，不整库陪葬。
+    private static func salvageEntries(from data: Data) -> [AudioCacheEntry] {
+        guard let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+        else { return [] }
+        return array.compactMap { item in
+            guard let itemData = try? JSONSerialization.data(withJSONObject: item)
+            else { return nil }
+            return try? JSONDecoder().decode(AudioCacheEntry.self, from: itemData)
+        }
+    }
+
     private func reconcileFiles() {
-        if let data = try? Data(contentsOf: indexURL),
-           let entries = try? JSONDecoder().decode([AudioCacheEntry].self, from: data) {
+        var indexWasCorrupt = false
+        var decodedEntries: [AudioCacheEntry] = []
+        if let data = try? Data(contentsOf: indexURL) {
+            if let entries = try? JSONDecoder().decode([AudioCacheEntry].self, from: data) {
+                decodedEntries = entries
+            } else {
+                // 索引文件存在但解码失败：备份原索引、逐条抢救，
+                // 且本轮不删任何 .audio 文件（旧实现 records 为空后
+                // 孤儿清理会把整库缓存文件删光）。
+                indexWasCorrupt = true
+                backupCorruptIndex(data)
+                decodedEntries = Self.salvageEntries(from: data)
+            }
+        }
+        if !decodedEntries.isEmpty {
+            let entries = decodedEntries
             // 一次性迁移：旧键含签名 URL，按 songID+quality 重算新键。
             // 同一首歌的重复副本只留 cachedAt 最新一条并删其余文件；
             // 保留原 fileName 免重命名，文件已不存在的条目直接跳过（不误删尚存的副本）。
@@ -122,16 +168,26 @@ actor AudioFileCache {
             )
             total += size
         }
-        totalCachedBytes = total
-
         let referencedFiles = Set(records.values.map(\.fileName))
+        let preserveOrphans = indexWasCorrupt
+            || fileManager.fileExists(atPath: preservedOrphansFlagURL.path)
+        var orphanBytes: Int64 = 0
         let files = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         for url in files {
             let name = url.lastPathComponent
-            if name.hasSuffix(".tmp") || (url.pathExtension == "audio" && !referencedFiles.contains(name)) {
+            if name.hasSuffix(".tmp") {
                 try? fileManager.removeItem(at: url)
+            } else if url.pathExtension == "audio" && !referencedFiles.contains(name) {
+                if preserveOrphans {
+                    // 索引损坏保留的孤儿文件：不删，字节计入总量。
+                    orphanBytes += actualSize(at: url)
+                } else {
+                    try? fileManager.removeItem(at: url)
+                }
             }
         }
+        preservedOrphanBytes = orphanBytes
+        totalCachedBytes = total + orphanBytes
         saveIndex()
     }
 
@@ -233,6 +289,7 @@ actor AudioFileCache {
         }
         if clearRequested {
             removeAllExceptActivePlayback()
+            removePreservedOrphansExceptActivePlayback()
             clearRequested = false
         }
     }
@@ -241,6 +298,7 @@ actor AudioFileCache {
         activePlaybackKey = nil
         if clearRequested {
             removeAllExceptActivePlayback()
+            removePreservedOrphansExceptActivePlayback()
             clearRequested = false
         }
     }
@@ -344,6 +402,13 @@ actor AudioFileCache {
             let fileName = "\(job.key).audio"
             let destination = directory.appendingPathComponent(fileName)
             if fileManager.fileExists(atPath: destination.path) {
+                // 覆盖索引损坏保留的同名孤儿文件时先扣孤儿计数，
+                // 避免同一文件在总量里重复计入。
+                if !records.values.contains(where: { $0.fileName == fileName }) {
+                    let orphanSize = actualSize(at: destination)
+                    preservedOrphanBytes = max(0, preservedOrphanBytes - orphanSize)
+                    totalCachedBytes = max(0, totalCachedBytes - orphanSize)
+                }
                 try fileManager.removeItem(at: destination)
             }
             try fileManager.moveItem(at: staging, to: destination)
@@ -382,10 +447,10 @@ actor AudioFileCache {
             verified.append((entry.key, entry, size))
             verifiedTotal += size
         }
-        // 用精确值修正计数器
-        totalCachedBytes = verifiedTotal
+        // 用精确值修正计数器（孤儿保留字节不丢）
+        totalCachedBytes = verifiedTotal + preservedOrphanBytes
 
-        guard verifiedTotal + incomingBytes > Self.maximumBytes else {
+        guard totalCachedBytes + incomingBytes > Self.maximumBytes else {
             saveIndex()
             return true
         }
@@ -397,7 +462,7 @@ actor AudioFileCache {
                 return $0.key < $1.key
             }
 
-        let required = verifiedTotal + incomingBytes - Self.maximumBytes
+        let required = totalCachedBytes + incomingBytes - Self.maximumBytes
         let removable = candidates.reduce(Int64(0)) { $0 + $1.size }
         guard removable >= required else {
             saveIndex()
@@ -422,7 +487,34 @@ actor AudioFileCache {
         // 被无谓挡住，要等下次切歌/停止才复位。
         clearRequested = activePlaybackKey != nil
         removeAllExceptActivePlayback()
+        removePreservedOrphansExceptActivePlayback()
         saveIndex()
+    }
+
+    /// 删除索引损坏时保留的孤儿文件（正在播放的受保护文件除外，
+    /// 含无记录但文件名与当前播放键约定的文件）；删净后解除
+    /// 保留标记，恢复常规孤儿清理。无标记时直接返回。
+    private func removePreservedOrphansExceptActivePlayback() {
+        guard fileManager.fileExists(atPath: preservedOrphansFlagURL.path)
+        else { return }
+        var protectedNames = Set(records.values.map(\.fileName))
+        if let activePlaybackKey {
+            protectedNames.insert("\(activePlaybackKey).audio")
+        }
+        let files = (try? fileManager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)) ?? []
+        for url in files
+        where url.pathExtension == "audio"
+            && !protectedNames.contains(url.lastPathComponent) {
+            let size = actualSize(at: url)
+            if (try? fileManager.removeItem(at: url)) != nil {
+                preservedOrphanBytes = max(0, preservedOrphanBytes - size)
+                totalCachedBytes = max(0, totalCachedBytes - size)
+            }
+        }
+        if preservedOrphanBytes == 0 {
+            try? fileManager.removeItem(at: preservedOrphansFlagURL)
+        }
     }
 
     private func removeAllExceptActivePlayback() {
