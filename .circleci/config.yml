@@ -86,9 +86,12 @@ jobs:
             mkdir -p Payload
             cp -R "$APP" Payload/
             ditto -c -k --norsrc --noextattr --keepParent Payload BOBO_MUSIC.ipa
+            shasum -a 256 BOBO_MUSIC.ipa > BOBO_MUSIC.ipa.sha256
+            cat BOBO_MUSIC.ipa.sha256
             unzip -l BOBO_MUSIC.ipa | head -25
             mkdir -p artifacts
             cp BOBO_MUSIC.ipa artifacts/
+            cp BOBO_MUSIC.ipa.sha256 artifacts/
             cp build.log artifacts/ || true
       - save_cache:
           key: spm-{{ checksum "project.yml" }}-{{ checksum "Package.resolved" }}

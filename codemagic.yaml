@@ -92,10 +92,13 @@ workflows:
           mkdir -p Payload
           cp -R "$APP" Payload/
           ditto -c -k --norsrc --noextattr --keepParent Payload BOBO_MUSIC.ipa
+          shasum -a 256 BOBO_MUSIC.ipa > BOBO_MUSIC.ipa.sha256
+          cat BOBO_MUSIC.ipa.sha256
           unzip -l BOBO_MUSIC.ipa | head -25
     cache_paths:
       - $HOME/Library/Caches/org.swift.swiftpm
       - build/SourcePackages
     artifacts:
       - BOBO_MUSIC.ipa
+      - BOBO_MUSIC.ipa.sha256
       - build.log
