@@ -57,7 +57,10 @@ workflows:
           }
           JSON
       - name: Generate Xcode project
-        script: xcodegen generate
+        script: |
+          xcodegen generate
+          mkdir -p BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          cp Package.resolved BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
       - name: Install Metal toolchain
         script: |
           # Xcode 26 起 Metal 工具链是单独组件，Codemagic 镜像未预装；
@@ -74,6 +77,7 @@ workflows:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            -onlyUsePackageVersionsFromResolvedFile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \

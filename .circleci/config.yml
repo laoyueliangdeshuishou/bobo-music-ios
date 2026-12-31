@@ -60,6 +60,8 @@ jobs:
             }
             JSON
             xcodegen generate
+            mkdir -p BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+            cp Package.resolved BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
             # Xcode 26 起 Metal 工具链是单独组件，镜像未预装时 CompileMetalFile 会失败；
             # 已装时此命令直接成功返回。
             xcodebuild -downloadComponent MetalToolchain || true
@@ -70,6 +72,7 @@ jobs:
               -configuration Release \
               -sdk iphoneos \
               -derivedDataPath build \
+            -onlyUsePackageVersionsFromResolvedFile \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
