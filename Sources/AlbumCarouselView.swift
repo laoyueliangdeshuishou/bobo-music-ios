@@ -89,7 +89,7 @@ private actor CoverDataPool {
     func data(for key: String, useURLCache: Bool) async -> Data? {
         let flightKey = key + (useURLCache ? "#urlcache" : "#nocache")
         if let task = inFlight[flightKey] { return await task.value }
-        guard let url = URL(string: key) else { return nil }
+        guard let url = URL(string: key)?.httpsUpgradedForNeteaseCDN else { return nil }
         let task = Task.detached(priority: .userInitiated) {
             await CoverDataPool.shared.download(url, key: key, useURLCache: useURLCache)
         }
@@ -140,10 +140,10 @@ private actor CoverDataPool {
         guard await acquireDownloadSlot(for: key) else { return nil }
         defer { releaseDownloadSlot() }
         var request = URLRequest(
-            url: url,
+            url: url.httpsUpgradedForNeteaseCDN,
             cachePolicy: useURLCache ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData,
             timeoutInterval: 25)
-        request.httpShouldHandleCookies = true
+        request.httpShouldHandleCookies = false
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         // 配对码头：只加在佬 uid 的 library 封面请求上，网易云
@@ -597,7 +597,7 @@ final class CoverCache {
         // 预加载的是 520px 缩略图，只落 Covers 目录，不进 URLCache 避免双份。
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 25)
-        request.httpShouldHandleCookies = true
+        request.httpShouldHandleCookies = false
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         // 配对码头：只加在佬 uid 的 library 封面请求上，网易云

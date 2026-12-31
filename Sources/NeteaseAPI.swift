@@ -348,7 +348,7 @@ final class NeteaseAPI {
         let br = (item["br"] as? Int) ?? (item["br"] as? NSNumber)?.intValue ?? 0
         let trial = item["freeTrialInfo"]
         let isTrial = trial != nil && !(trial is NSNull)
-        return SongPlaybackSource(url: url, bitrate: br > 0 ? br : 320000, isTrial: isTrial)
+        return SongPlaybackSource(url: url.httpsUpgradedForNeteaseCDN, bitrate: br > 0 ? br : 320000, isTrial: isTrial)
     }
 
     /// 批量拉播放地址：同一接口的 ids 数组一次请求多首。
@@ -370,5 +370,20 @@ final class NeteaseAPI {
             result[id] = source
         }
         return result
+    }
+}
+
+extension URL {
+    /// 网易云 CDN 的 http 直链升级 https（关 ATS 后必需）；其他
+    /// 域名原样，交给 ATS 拦截。只改请求时 URL，不改存储字符串
+    /// （coverUrl 是服务器 coverKey 契约输入）。
+    var httpsUpgradedForNeteaseCDN: URL {
+        guard scheme?.lowercased() == "http",
+              let host = host?.lowercased(),
+              host == "music.126.net" || host.hasSuffix(".music.126.net"),
+              var c = URLComponents(url: self, resolvingAgainstBaseURL: false)
+        else { return self }
+        c.scheme = "https"; c.port = nil
+        return c.url ?? self
     }
 }

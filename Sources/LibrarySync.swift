@@ -742,7 +742,7 @@ final class LibrarySyncService: ObservableObject {
     private nonisolated static func getData(
         url: URL, timeout: TimeInterval = 60
     ) async -> Data? {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url.httpsUpgradedForNeteaseCDN, timeoutInterval: timeout)
         // 同一入口也下网易云 CDN 直连封面：applyToken 门禁只认
         // library 域名/路径，CDN 请求不会带配对码头。
         PairingCodeStore.applyToken(to: &request)
