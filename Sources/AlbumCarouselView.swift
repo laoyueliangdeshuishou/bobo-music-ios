@@ -656,6 +656,13 @@ final class CoverCache {
 /// 纯展示的封面图（占位底 + 图片），不持有加载任务，供主封面与倒影共用同一 UIImage。
 private struct CoverImage: View {
     let image: UIImage?
+    /// 占位渐变只建一次,15 卡每帧不再重建。
+    private static let placeholderGradient = LinearGradient(
+        colors: [
+            Color.white.opacity(0.055),
+            Color.white.opacity(0.018),
+            Color.white.opacity(0.04)
+        ], startPoint: .topLeading, endPoint: .bottomTrailing)
 
     var body: some View {
         ZStack {
@@ -668,13 +675,7 @@ private struct CoverImage: View {
                     .scaledToFill()
             } else {
                 Rectangle()
-                    .fill(
-                        LinearGradient(colors: [
-                            Color.white.opacity(0.055),
-                            Color.white.opacity(0.018),
-                            Color.white.opacity(0.04)
-                        ], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
+                    .fill(Self.placeholderGradient)
             }
         }
         .clipped()
@@ -1114,16 +1115,41 @@ struct AlbumCarouselView: View {
     /// 密集版左右各可见 5-6 张,渲染范围扩大到 ±7,
     /// 按距中心由近到远创建视图;侧卡只用缩略图,阴影随距离淡出省性能。
     private var visibleIndices: [Int] {
-        let lo = max(0, center - 7)
-        let hi = min(albums.count - 1, center + 7)
-        guard lo <= hi else { return [] }
-        return Array(lo...hi).sorted {
-            let leftDistance = abs($0 - center)
-            let rightDistance = abs($1 - center)
-            if leftDistance != rightDistance { return leftDistance < rightDistance }
-            return $0 < $1
+        // 近到远的固定偏移序(同距左先),与原排序结果一致,
+        // 每帧不再分配数组排序。可见范围 ±7 不变。
+        var result: [Int] = []
+        result.reserveCapacity(15)
+        for distance in 0...7 {
+            if distance == 0 {
+                if albums.indices.contains(center) { result.append(center) }
+            } else {
+                if albums.indices.contains(center - distance) {
+                    result.append(center - distance)
+                }
+                if albums.indices.contains(center + distance) {
+                    result.append(center + distance)
+                }
+            }
         }
+        return result
     }
+
+    /// 倒影渐隐蒙版只建两份(浅/深),15 卡每帧复用不重建。
+    private static let reflectionMaskLight = LinearGradient(
+        stops: [
+            .init(color: .black.opacity(0.85), location: 0.0),
+            .init(color: .black.opacity(0.45), location: 0.30),
+            .init(color: .black.opacity(0.15), location: 0.62),
+            .init(color: .clear, location: 0.92)
+        ], startPoint: .top, endPoint: .bottom)
+    private static let reflectionMaskDark = LinearGradient(
+        stops: [
+            .init(color: .black, location: 0.0),
+            .init(color: .black.opacity(0.92), location: 0.18),
+            .init(color: .black.opacity(0.55), location: 0.45),
+            .init(color: .black.opacity(0.22), location: 0.72),
+            .init(color: .clear, location: 1.0)
+        ], startPoint: .top, endPoint: .bottom)
 
     // MARK: 单张卡片
 
@@ -1219,7 +1245,9 @@ struct AlbumCarouselView: View {
         let lyricsSideDim: CGFloat = (showLyrics && !isCenterCard) ? 0.55 : 0
         // 浅色背景下黑色压暗罩会让两侧封面发灰:非歌词状态压暗
         // 减半、饱和保留更多;歌词状态中心纯黑,侧卡压暗保持原样。
-        let isLightTheme = themeManager.current.isLightBackground
+        let theme = themeManager.current
+        let isLightTheme = theme.isLightBackground
+        let cornerRadius = theme.coverCornerRadius
         let dimScale: CGFloat = (isLightTheme && !showLyrics) ? 0.45 : 1
         let effectiveDim: CGFloat = max(dim * dimScale, lyricsSideDim)
         let effectiveSaturation: CGFloat = isLightTheme && !showLyrics
@@ -1230,16 +1258,16 @@ struct AlbumCarouselView: View {
             // 主封面
             CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
-                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 .saturation(effectiveSaturation)
                 .brightness(-Double(effectiveDim) * 0.10)
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
+                    RoundedRectangle(cornerRadius: cornerRadius)
                         .fill(Color.black.opacity(effectiveDim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
+                    RoundedRectangle(cornerRadius: cornerRadius)
                         .fill(
                             LinearGradient(
                                 colors: [
@@ -1254,7 +1282,7 @@ struct AlbumCarouselView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
                                 colors: [.white.opacity(0.045 + 0.105 * near), .white.opacity(0.008)],
@@ -1307,7 +1335,7 @@ struct AlbumCarouselView: View {
                                    startPoint: .top, endPoint: .bottom)
                 }
                 .frame(width: cardSize, height: cardSize, alignment: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 // 滑动浏览时标题强制可见(界面已自动隐藏也一样),停稳后沉浸态再淡出。
                 .opacity(near * captionVisibility
                          * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
@@ -1326,8 +1354,8 @@ struct AlbumCarouselView: View {
                 .clipped()
                 // 地板倒影:紧贴封面底边(gap=0)连成反光地板,
                 // 上沿方角与封面底无缝衔接,只有下角圆角;整体压暗。
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: themeManager.current.coverCornerRadius,
-                                                  bottomTrailingRadius: themeManager.current.coverCornerRadius, topTrailingRadius: 0))
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: cornerRadius,
+                                                  bottomTrailingRadius: cornerRadius, topTrailingRadius: 0))
                 .saturation(isLightTheme && !showLyrics
                             ? max(0.85, effectiveSaturation * 0.95)
                             : max(0.72, saturation * 0.90))
@@ -1349,22 +1377,9 @@ struct AlbumCarouselView: View {
                          * (reflectionVisible ? 1 : 0)
                          * (showLyrics ? (isCenterCard ? 0 : 0.75) : 1))
                 .mask {
-                    LinearGradient(
-                        stops: isLightTheme && !showLyrics ? [
-                            .init(color: .black.opacity(0.85), location: 0.0),
-                            .init(color: .black.opacity(0.45), location: 0.30),
-                            .init(color: .black.opacity(0.15), location: 0.62),
-                            .init(color: .clear, location: 0.92)
-                        ] : [
-                            .init(color: .black, location: 0.0),
-                            .init(color: .black.opacity(0.92), location: 0.18),
-                            .init(color: .black.opacity(0.55), location: 0.45),
-                            .init(color: .black.opacity(0.22), location: 0.72),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint:   .bottom
-                    )
+                    isLightTheme && !showLyrics
+                        ? Self.reflectionMaskLight
+                        : Self.reflectionMaskDark
                 }
                 .padding(.top, cardSize + reflectGap)
                 .allowsHitTesting(false)
