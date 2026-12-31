@@ -452,6 +452,11 @@ struct ContentView: View {
                 // onAppear/bootstrap 的时序曾把这次加载冲掉,
                 // 设置里已登录、主界面歌单却一直空。
                 loadLiked(force: true)
+            } else {
+                // 退出清搜索/歌词残留（纯状态重置，无界面变化）。
+                exitSearch()
+                globalSearchCache = [:]
+                showLyrics = false
             }
         }
         .onChange(of: scenePhase) { phase in

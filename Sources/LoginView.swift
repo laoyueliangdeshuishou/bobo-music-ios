@@ -247,10 +247,16 @@ struct LoginView: View {
         store.avatarUrl = ""
         store.albums = []
         store.songs = []
+        store.clearAccountState(oldUID: oldUID)
+        AudioPlayer.shared.clearAddressCache()
+        NeteasePlayReporter.shared.clearPending(uid: oldUID)
+        LibrarySyncService.shared.cancelSyncForLogout()
         if clearCache {
             // stop() 后再清:AudioFileCache.clear() 会保留正在播放的文件,
             // 而 stop 异步释放当前文件时 clearRequested 机制会兜底删掉它。
             CoverCache.shared.clearMemoryCache()
+            URLCache.shared.removeAllCachedResponses()
+            NeteasePlayReporter.shared.clearLedger(uid: oldUID)
             Task {
                 await AudioFileCache.shared.clear()
                 await PersistentLibraryCache.clear(uid: oldUID)

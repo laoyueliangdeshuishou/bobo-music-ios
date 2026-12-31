@@ -132,6 +132,19 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set(id, forKey: Self.lastCenterSongIDKey)
     }
     private var didRestoreLastSong = false
+
+    /// 退出登录清账号态内存与恢复点；缓存/设置/主题/配对码保留。
+    func clearAccountState(oldUID: Int) {
+        searchSongs = []
+        playbackQueue = []
+        currentReportContext = nil
+        errorText = ""
+        likedRefreshFailedAt[oldUID] = nil
+        didRestoreLastSong = false
+        let d = UserDefaults.standard
+        d.removeObject(forKey: Self.lastCurrentSongKey)
+        d.removeObject(forKey: Self.lastCenterSongIDKey)
+    }
     /// 列表加载后恢复上次播放歌曲到播放栏(暂停态,不自动播放);
     /// 上次歌曲已不在列表里则不恢复。只恢复一次,后续刷新不覆盖。
     func restoreLastSongIfNeeded() {

@@ -104,6 +104,14 @@ final class LibrarySyncService: ObservableObject {
     private var manifest = Manifest()
     private var manifestLoaded = false
     private var pendingSync: (songs: [NeteaseSong], currentSongID: Int?)?
+    /// 同步代次：退出登录递增作废在途同步，不再以旧账号发请求。
+    private var syncGeneration = 0
+
+    func cancelSyncForLogout() {
+        syncGeneration += 1
+        pendingSync = nil
+        mode = .localOnly
+    }
     private var lastAttemptDate: Date?
     private var lastFingerprint: String?
     private var lastSuccessFingerprint: String?
@@ -327,13 +335,14 @@ final class LibrarySyncService: ObservableObject {
         lastFingerprint = fingerprint
         lastAttemptDate = now
         isSyncing = true
+        let generation = syncGeneration
         Task { @MainActor in
             // 只全量同步一次，之后靠 hash diff 只补新增/变更/缺失。
             // 首次后端抓 5000 首需一段时间：本次打开期间约每 60 秒
             // 重跑 diff 续补新抓好的项直到补齐；关掉下次打开继续。
             // 续跑轮次列表未变跳过 sync-list，撞限流静默退避。
             var round = 0
-            while true {
+            while generation == syncGeneration {
                 round += 1
                 let outcome = await runSync(
                     songs: songs, currentSongID: currentSongID,
@@ -346,7 +355,8 @@ final class LibrarySyncService: ObservableObject {
                 if pendingSync != nil { break } // 有新清单，交给补跑
             }
             isSyncing = false
-            if let pending = pendingSync {
+            if generation == syncGeneration,
+               let pending = pendingSync {
                 pendingSync = nil
                 sync(songs: pending.songs,
                      currentSongID: pending.currentSongID, uid: uid)

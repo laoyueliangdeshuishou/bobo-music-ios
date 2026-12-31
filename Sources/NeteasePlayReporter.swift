@@ -611,6 +611,19 @@ final class NeteasePlayReporter {
     }
 
     /// 旧 weblog 待上报队列直接丢弃不补发（异常数据补发只会再被清理）。
+    /// 退出登录清该账号待重试上报（账本普通退出保留，
+    /// 清缓存时由 clearLedger 删）。
+    func clearPending(uid: Int) {
+        savePending(loadPending().filter { $0.context.uid != uid })
+        deviceNamingRetryAt = deviceNamingRetryAt.filter {
+            !$0.key.hasPrefix("\(uid)|")
+        }
+    }
+
+    func clearLedger(uid: Int) {
+        try? FileManager.default.removeItem(at: ledgerURL(uid: uid))
+    }
+
     private func discardLegacyWeblogQueue() {
         let legacyURL = supportDirectory.appendingPathComponent("pending-play-events.json")
         try? FileManager.default.removeItem(at: legacyURL)

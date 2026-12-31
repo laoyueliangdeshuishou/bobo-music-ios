@@ -170,6 +170,11 @@ enum PersistentLibraryCache {
                 // 同步歌词与 hash 清单随清除缓存一并删除。
                 try? FileManager.default.removeItem(
                     at: base.appendingPathComponent("LibrarySync", isDirectory: true))
+                // 旧版 Caches 歌单文件一并删，否则 loadSongs 会迁移回来。
+                let legacy = FileManager.default.urls(
+                    for: .cachesDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("liked_songs_\(uid).json")
+                try? FileManager.default.removeItem(at: legacy)
                 continuation.resume()
             }
         }
