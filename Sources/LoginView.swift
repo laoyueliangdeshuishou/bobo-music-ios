@@ -21,10 +21,9 @@ struct LoginView: View {
                         .foregroundColor(.white)
                     Spacer()
                     Button(store.isLoggedIn ? "完成" : "取消") { dismiss() }
-                        .foregroundColor(.white)
+                        .modifier(SettingsProminentButton())
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .background { GlassBarBackground(radius: 16, transparent: true) }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
@@ -118,16 +117,13 @@ struct LoginView: View {
                 Button("刷新歌单") { dismiss() }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background { GlassBarBackground(radius: 18, transparent: true) }
-                    .foregroundColor(.white)
+                    .modifier(SettingsProminentButton())
                 Button("退出登录") { showLogoutConfirmation = true }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background { GlassBarBackground(radius: 18, transparent: true) }
-                    .foregroundColor(Color(red: 1.0, green: 0.62, blue: 0.62))
+                    .modifier(SettingsProminentButton())
             }
             .font(.system(size: 13, weight: .medium))
-            .buttonStyle(.plain)
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
@@ -207,8 +203,7 @@ struct LoginView: View {
                 Button("刷新二维码") { model.start(onSuccess: success) }
                     .padding(.horizontal, 24)
                     .padding(.vertical, 10)
-                    .background { GlassBarBackground(radius: 20, transparent: true) }
-                    .foregroundColor(.white)
+                    .modifier(SettingsProminentButton())
             }
         }
     }
@@ -260,6 +255,23 @@ struct LoginView: View {
     }
 }
 
+
+
+/// 设置页按钮：iOS 26 用系统 glassProminent（白），旧系统回退原透明玻璃。
+private struct SettingsProminentButton: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .buttonStyle(.glassProminent)
+                .tint(.white)
+        } else {
+            content
+                .buttonStyle(.plain)
+                .foregroundColor(.white)
+                .background { GlassBarBackground(radius: 18, transparent: true) }
+        }
+    }
+}
 
 /// 设置卡片背景：iOS 26 用系统 clear 玻璃，旧系统回退原透明玻璃。
 private struct SettingsCardGlassBackground: View {
