@@ -36,20 +36,52 @@ final class LibrarySyncService: ObservableObject {
         [baseURL, backupBaseURL]
     }
 
+    /// 佬的网易云 uid:只有他的歌词封面存 InstaBox 服务器,
+    /// 其他账号只本地缓存,绝不调 library 后端(佬 2026-12-31 定)。
+    nonisolated static let ownerUID = 410501829
+    /// 设置「缓存歌词与封面」开关存储键(默认开)。
+    nonisolated static let cacheEnabledKey = "bobo_cache_lyrics_cover"
+
+    /// 三路模式:佬开=服务器同步;别人开=只本地缓存;关=不全量。
+    enum CacheMode: Equatable {
+        case ownerSync
+        case localOnly
+        case off
+    }
+
+    nonisolated static func cacheMode(uid: Int, enabled: Bool) -> CacheMode {
+        guard enabled else { return .off }
+        return uid == ownerUID ? .ownerSync : .localOnly
+    }
+
+    /// 当前模式:开关默认开;uid 取已保存登录 uid(未保存按非 owner,
+    /// 宁可不碰后端也不误发别人歌单)。
+    nonisolated static var currentMode: CacheMode {
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(forKey: cacheEnabledKey) as? Bool ?? true
+        return cacheMode(uid: defaults.integer(forKey: "netease_uid"),
+                         enabled: enabled)
+    }
+
+    @Published private(set) var mode: CacheMode = .localOnly
     @Published private(set) var syncedLyricsCount = 0
     @Published private(set) var syncedCoversCount = 0
     @Published private(set) var lastSyncDate: Date?
     @Published private(set) var isSyncing = false
 
-    /// 设置页一行同步状态文案。
+    /// 设置页一行状态文案:本地进度与服务器备份进度分开写。
     var statusLine: String {
-        if isSyncing {
-            return "同步中 · 歌词 \(syncedLyricsCount) 首 · 封面 \(syncedCoversCount) 张"
-        }
-        guard let lastSyncDate else { return "尚未同步" }
+        let local = "本地歌词 \(syncedLyricsCount) 首 · 本地封面 \(syncedCoversCount) 张"
+        if isSyncing { return "\(local) · 服务器备份中" }
+        guard let lastSyncDate else { return "\(local) · 服务器尚未备份" }
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
-        return "歌词 \(syncedLyricsCount) 首 · 封面 \(syncedCoversCount) 张 · \(formatter.string(from: lastSyncDate))"
+        return "\(local) · 服务器备份 \(formatter.string(from: lastSyncDate))"
+    }
+
+    /// 非 owner 本地缓存进度文案(不涉及服务器)。
+    var localStatusLine: String {
+        "本地封面 \(syncedCoversCount) 张"
     }
 
     // MARK: - 本地清单与歌词存储
@@ -142,6 +174,15 @@ final class LibrarySyncService: ObservableObject {
         }.value
     }
 
+    /// 非 owner 开缓存时:网易云歌词只落本地,不进任何服务器。
+    func saveLocalLyrics(songID: Int, text: String) {
+        guard Self.currentMode == .localOnly, !text.isEmpty else { return }
+        saveLyricEntry(
+            LyricEntry(hash: Self.sha1Hex(Data(text.utf8)),
+                       text: text, override: false),
+            songID: songID)
+    }
+
     private func saveLyricEntry(_ entry: LyricEntry, songID: Int) {
         let url = Self.lyricsDirectory
             .appendingPathComponent("\(songID).json")
@@ -197,7 +238,9 @@ final class LibrarySyncService: ObservableObject {
     nonisolated static func coverURLStrings(
         coverUrl: String, pixelSize: Int
     ) -> [String] {
-        candidateBaseURLs.map {
+        // 非 owner 同步模式绝不碰封面后端,调用方回退网易云 CDN。
+        guard currentMode == .ownerSync else { return [] }
+        return candidateBaseURLs.map {
             coverURLString(base: $0, coverUrl: coverUrl, pixelSize: pixelSize)
         }
     }
@@ -225,7 +268,19 @@ final class LibrarySyncService: ObservableObject {
     /// App 打开（本地缓存 apply）/喜欢列表刷新后调用：后台全量同步，
     /// 不阻塞、不弹错误。同清单 10 分钟内成功过则跳过重复全量比对；
     /// 同步进行中又来新清单则记下、跑完补跑最新一份。
-    func sync(songs: [NeteaseSong], currentSongID: Int?) {
+    func sync(songs: [NeteaseSong], currentSongID: Int?, uid: Int) {
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(
+            forKey: Self.cacheEnabledKey) as? Bool ?? true
+        mode = Self.cacheMode(uid: uid, enabled: enabled)
+        // 关=不全量只播放临时,什么都不补。
+        guard mode != .off else { return }
+        if mode == .localOnly {
+            // 别人开=只本地缓存:封面手机直连网易云后台补齐
+            // (已有不重下),绝不调后端、不发歌单。
+            fillLocalCovers(songs: songs, currentSongID: currentSongID)
+            return
+        }
         guard !songs.isEmpty else { return }
         if isSyncing {
             pendingSync = (songs, currentSongID)
@@ -270,8 +325,29 @@ final class LibrarySyncService: ObservableObject {
             if let pending = pendingSync {
                 pendingSync = nil
                 sync(songs: pending.songs,
-                     currentSongID: pending.currentSongID)
+                     currentSongID: pending.currentSongID, uid: uid)
             }
+        }
+    }
+
+    private var isFillingLocalCovers = false
+
+    /// 本地封面后台补齐:正在播/邻近优先,其余后台补,
+    /// 已有文件不重下(downloadCovers 只下缺失)。
+    private func fillLocalCovers(songs: [NeteaseSong], currentSongID: Int?) {
+        guard !songs.isEmpty, !isFillingLocalCovers else { return }
+        isFillingLocalCovers = true
+        Task { @MainActor in
+            loadManifestIfNeeded()
+            let ordered = Self.prioritized(songs, currentSongID: currentSongID)
+            _ = await downloadCovers(
+                orderedSongs: ordered, specifiedKeys: [], serverHashes: [:])
+            let coverKeys = Set(songs.map { Self.coverKey(for: $0.albumCoverUrl) })
+            syncedCoversCount = manifest.covers.keys
+                .filter { coverKeys.contains($0) }.count
+            persistStatus()
+            saveManifest()
+            isFillingLocalCovers = false
         }
     }
 
@@ -316,6 +392,7 @@ final class LibrarySyncService: ObservableObject {
         // 1) sync-list：只发元数据，绝不带网易云 cookie/凭据
         //    （专用 session 无 cookie 存储，见 makeSession）。
         let listPayload: [String: Any] = [
+            "uid": Self.ownerUID,
             "songs": songs.map { song in
                 [
                     "id": song.id,
@@ -513,9 +590,17 @@ final class LibrarySyncService: ObservableObject {
         _ item: (coverUrl: String, coverKey: String),
         serverHashes: [String: String]
     ) async -> (String, String)? {
-        // 网关优先、旧备用兜底（只认备用机）；网关短超时不拖全量同步，
-        // 备用给足 60 秒等唤醒。
+        // 混合最快版:手机直连网易云 CDN 优先,不等 InstaBox;
+        // 直连失败才试服务器封面(coverURLStrings 已按 owner 门禁)。
         var data: Data?
+        let directKey = CoverCache.shared.sizedCoverURL(
+            for: item.coverUrl, pixelSize: 520)
+        if let directURL = URL(string: directKey),
+           let downloaded = await getData(url: directURL, timeout: 15),
+           isImageData(downloaded) {
+            data = downloaded
+        }
+        if data == nil {
         for (index, urlString) in coverURLStrings(
             coverUrl: item.coverUrl, pixelSize: 520).enumerated() {
             guard let url = URL(string: urlString) else { continue }
@@ -525,6 +610,7 @@ final class LibrarySyncService: ObservableObject {
                 data = downloaded
                 break
             }
+        }
         }
         guard let data else { return nil }
         let sizedKey = CoverCache.shared.sizedCoverURL(

@@ -63,6 +63,8 @@ final class LyricsService {
             timeout: 10) else { return .none }
         if (res["nolyric"] as? Bool) == true { return .none }
         let lrc = (res["lrc"] as? [String: Any])?["lyric"] as? String ?? ""
+        // 非 owner 开缓存:网易云歌词只落本地(服务内按模式门禁)。
+        LibrarySyncService.shared.saveLocalLyrics(songID: id, text: lrc)
         let lines = Self.parseLRC(lrc)
         if !lines.isEmpty { return .synced(lines) }
         // 无时间轴时退回纯文本（去掉时间标签后的非空行）。

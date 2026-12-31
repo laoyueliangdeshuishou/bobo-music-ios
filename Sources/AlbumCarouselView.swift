@@ -485,12 +485,12 @@ final class CoverCache {
     /// 经下载池去重、后台解码，不再下载/解码原图。
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
-        // 中心先显本地 520（CardCover 已处理），800 优先统一域名
-        // 网关、旧备用兜底（library 只认备用机，不走旧主力；
-        // 进 URLCache 300MB 最近使用），都不可达再回退网易云 CDN。
-        // 先查 URLCache；未命中走无缓存 session 拉，成功才手动入
-        // URLCache，避免 404（服务器还没备好）被缓存后长期挡住重试。
-        var data: Data?
+        // 混合最快版:800 手机直连网易云 CDN 优先并行本地缓存,
+        // 不等 InstaBox(唤醒慢);直连失败才回退服务器封面(仅 owner)。
+        let displayKey = sizedCoverURL(for: key, pixelSize: 800)
+        var data = await CoverDataPool.shared.data(
+            for: displayKey, useURLCache: true)
+        if data == nil {
         for backupKey in LibrarySyncService.coverURLStrings(
             coverUrl: key, pixelSize: 800) {
             if let backupURL = URL(string: backupKey),
@@ -503,23 +503,9 @@ final class CoverCache {
             if let downloaded = await CoverDataPool.shared.data(
                 for: backupKey, useURLCache: false) {
                 data = downloaded
-                if let backupURL = URL(string: backupKey),
-                   let response = HTTPURLResponse(
-                       url: backupURL, statusCode: 200,
-                       httpVersion: "HTTP/1.1",
-                       headerFields: ["Content-Type": "image/png"]) {
-                    URLCache.shared.storeCachedResponse(
-                        CachedURLResponse(
-                            response: response, data: downloaded),
-                        for: URLRequest(url: backupURL))
-                }
                 break
             }
         }
-        if data == nil {
-            let displayKey = sizedCoverURL(for: key, pixelSize: 800)
-            data = await CoverDataPool.shared.data(
-                for: displayKey, useURLCache: true)
         }
         guard let data else { return nil }
         let image = await Self.decode(data: data, maxPixelSize: 800)

@@ -9,6 +9,8 @@ struct LoginView: View {
     @StateObject private var model = QRLoginModel()
     @ObservedObject private var librarySync = LibrarySyncService.shared
     @State private var showLogoutConfirmation = false
+    /// 「缓存歌词与封面」开关(预览):默认开,保持现有全量缓存行为。
+    @AppStorage("bobo_cache_lyrics_cover") private var cacheLyricsCover = true
 
     var body: some View {
         NavigationStack {
@@ -160,16 +162,8 @@ struct LoginView: View {
             }
             .padding(.vertical, 10)
             Divider().overlay(Color.white.opacity(0.13))
-            HStack {
-                Text("歌词封面同步")
-                    .font(.system(size: 15, weight: .medium))
-                Spacer()
-                Text(librarySync.statusLine)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.6))
-                    .lineLimit(1)
-            }
-            .padding(.vertical, 10)
+            Toggle("缓存歌词与封面", isOn: $cacheLyricsCover)
+                .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
             ThemeSettingsSection()
                 .padding(.bottom, 10)
