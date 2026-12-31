@@ -25,6 +25,11 @@ struct ThemeManifest: Codable, Equatable, Sendable {
     var version: Int?
     /// 背景图文件名(包内相对名,只认 basename)。
     var background: String?
+    /// 竖屏/横屏专用背景(可缺省,缺省回 background)。
+    var backgroundPortrait: String?
+    var backgroundLandscape: String?
+    /// 状态栏样式:dark=深色字(浅色背景)/light=白色字,可缺省按背景明暗自动。
+    var statusBarStyle: String?
     var preview: String?
     var backgroundColor: String?
     var backgroundGradient: [String]?
@@ -50,6 +55,9 @@ struct ThemeManifest: Codable, Equatable, Sendable {
         name = try? c.decodeIfPresent(String.self, forKey: .name) ?? nil
         version = try? c.decodeIfPresent(Int.self, forKey: .version) ?? nil
         background = try? c.decodeIfPresent(String.self, forKey: .background) ?? nil
+        backgroundPortrait = try? c.decodeIfPresent(String.self, forKey: .backgroundPortrait) ?? nil
+        backgroundLandscape = try? c.decodeIfPresent(String.self, forKey: .backgroundLandscape) ?? nil
+        statusBarStyle = try? c.decodeIfPresent(String.self, forKey: .statusBarStyle) ?? nil
         preview = try? c.decodeIfPresent(String.self, forKey: .preview) ?? nil
         backgroundColor = try? c.decodeIfPresent(String.self, forKey: .backgroundColor) ?? nil
         backgroundGradient = try? c.decodeIfPresent([String].self, forKey: .backgroundGradient) ?? nil
@@ -87,6 +95,10 @@ struct ResolvedTheme {
     var backgroundColor: Color
     var backgroundGradient: [Color]
     var backgroundImage: UIImage?
+    var backgroundPortraitImage: UIImage?
+    var backgroundLandscapeImage: UIImage?
+    /// 浅色背景:状态栏用深色字,暗角/压暗/倒影按浅底适配。
+    var isLightBackground: Bool
     var foreground: Color
     var accent: Color
     var lyricHighlight: Color
@@ -106,7 +118,9 @@ struct ResolvedTheme {
     static let pureBlack = ResolvedTheme(
         id: "default", name: "默认纯黑", version: 0, isDefault: true,
         backgroundColor: .black, backgroundGradient: [],
-        backgroundImage: nil, foreground: .white, accent: .white,
+        backgroundImage: nil, backgroundPortraitImage: nil,
+        backgroundLandscapeImage: nil, isLightBackground: false,
+        foreground: .white, accent: .white,
         lyricHighlight: .white, barBackground: nil, barBorder: nil,
         barGlow: nil, playBackground: nil, playIcon: .white,
         progress: nil, coverCornerRadius: 12, barCornerRadius: nil,
@@ -296,14 +310,43 @@ enum ThemePackValidator {
             throw ThemePackError.invalidManifest
         }
         // 背景图若声明了就必须真实存在(只认 basename,防穿越)。
-        if let background = manifest.background, !background.isEmpty {
-            let name = (background as NSString).lastPathComponent
+        for declared in [manifest.background, manifest.backgroundPortrait,
+                         manifest.backgroundLandscape] {
+            guard let declared, !declared.isEmpty else { continue }
+            let name = (declared as NSString).lastPathComponent
             guard FileManager.default.fileExists(
                 atPath: dir.appendingPathComponent(name).path) else {
                 throw ThemePackError.invalidManifest
             }
         }
         return manifest
+    }
+
+    /// hex 颜色相对亮度 0...1,坏值回 0(按深色处理)。
+    nonisolated static func luminance(ofHex hex: String?) -> Double {
+        guard let normalized = RemoteConfig.normalizedHex(hex) else {
+            return 0
+        }
+        var value: UInt64 = 0
+        Scanner(string: String(normalized.dropFirst()))
+            .scanHexInt64(&value)
+        let r, g, b: Double
+        if normalized.count == 9 {
+            r = Double((value >> 24) & 0xFF) / 255
+            g = Double((value >> 16) & 0xFF) / 255
+            b = Double((value >> 8) & 0xFF) / 255
+        } else if normalized.count == 4 {
+            r = Double((value >> 8) & 0xF) / 15
+            g = Double((value >> 4) & 0xF) / 15
+            b = Double(value & 0xF) / 15
+        } else if normalized.count == 7 {
+            r = Double((value >> 16) & 0xFF) / 255
+            g = Double((value >> 8) & 0xFF) / 255
+            b = Double(value & 0xFF) / 255
+        } else {
+            return 0
+        }
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     nonisolated static func color(_ hex: String?) -> Color? {
@@ -666,11 +709,23 @@ final class ThemeManager: ObservableObject {
     private func resolve(manifest: ThemeManifest, dir: URL)
         -> ResolvedTheme {
         let v = ThemePackValidator.self
-        var image: UIImage?
-        if let background = manifest.background, !background.isEmpty {
-            let name = (background as NSString).lastPathComponent
-            image = UIImage(contentsOfFile:
+        func loadImage(_ declared: String?) -> UIImage? {
+            guard let declared, !declared.isEmpty else { return nil }
+            let name = (declared as NSString).lastPathComponent
+            return UIImage(contentsOfFile:
                 dir.appendingPathComponent(name).path)
+        }
+        let image = loadImage(manifest.background)
+        let portraitImage = loadImage(manifest.backgroundPortrait)
+        let landscapeImage = loadImage(manifest.backgroundLandscape)
+        // 浅色判定:包声明优先,否则按背景色亮度自动。
+        let isLight: Bool
+        switch (manifest.statusBarStyle ?? "").lowercased() {
+        case "dark": isLight = true
+        case "light": isLight = false
+        default:
+            isLight = ThemePackValidator.luminance(
+                ofHex: manifest.backgroundColor) > 0.6
         }
         let gradient = (manifest.backgroundGradient ?? [])
             .prefix(4).compactMap { v.color($0) }
@@ -683,6 +738,9 @@ final class ThemeManager: ObservableObject {
             backgroundColor: v.color(manifest.backgroundColor) ?? .black,
             backgroundGradient: gradient,
             backgroundImage: image,
+            backgroundPortraitImage: portraitImage,
+            backgroundLandscapeImage: landscapeImage,
+            isLightBackground: isLight,
             foreground: v.color(manifest.foregroundColor) ?? .white,
             accent: accent,
             lyricHighlight: v.color(manifest.lyricHighlightColor) ?? accent,
@@ -692,13 +750,13 @@ final class ThemeManager: ObservableObject {
             playBackground: v.color(manifest.playButtonBackgroundColor),
             playIcon: v.color(manifest.playButtonIconColor) ?? .white,
             progress: v.color(manifest.progressColor) ?? accent,
-            coverCornerRadius: v.clampedRadius(
-                manifest.coverCornerRadius, fallback: 12, max: 40),
-            barCornerRadius: manifest.barCornerRadius.map {
-                v.clampedRadius($0, fallback: 22, max: 48)
-            },
-            fontDesign: v.fontDesign(manifest.fontDesign),
-            iconWeight: v.iconWeight(manifest.iconWeight))
+            // 审计撤回(佬:不准改变布局/样式):主题只换背景/
+            // 颜色/材质,封面与播放栏圆角、字体设计、图标粗细
+            // 一律恢复原值,包里写了也不应用。
+            coverCornerRadius: 12,
+            barCornerRadius: nil,
+            fontDesign: .default,
+            iconWeight: nil)
     }
 }
 
@@ -709,25 +767,44 @@ struct ThemeBackgroundView: View {
 
     var body: some View {
         let theme = manager.current
-        ZStack {
-            if theme.isDefault {
-                Color.black
-            } else if theme.backgroundGradient.count >= 2 {
-                LinearGradient(colors: theme.backgroundGradient,
-                               startPoint: .topLeading,
-                               endPoint: .bottomTrailing)
-            } else {
-                theme.backgroundColor
+        // 背景必须锁死在容器尺寸内:scaledToFill 图片若不给固定
+        // frame,会把根 ZStack 撑得比屏幕大,轮播/播放栏被整体
+        // 推移甚至裁出屏幕(真机竖横屏位置都变)。GeometryReader
+        // + 显式 frame 后背景只填充、不参与布局尺寸计算。
+        GeometryReader { geo in
+            ZStack {
+                if theme.isDefault {
+                    Color.black
+                } else if theme.backgroundGradient.count >= 2 {
+                    LinearGradient(colors: theme.backgroundGradient,
+                                   startPoint: .topLeading,
+                                   endPoint: .bottomTrailing)
+                } else {
+                    theme.backgroundColor
+                }
+                if !theme.isDefault, let image = image(for: geo.size) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                        .clipped()
+                }
             }
-            if !theme.isDefault, let image = theme.backgroundImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .clipped()
-            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+    }
+
+    /// 竖屏优先竖图、横屏优先横图,缺省回通用背景图。
+    private func image(for size: CGSize) -> UIImage? {
+        let theme = manager.current
+        if size.height >= size.width {
+            return theme.backgroundPortraitImage ?? theme.backgroundImage
+        }
+        return theme.backgroundLandscapeImage ?? theme.backgroundImage
     }
 }
 

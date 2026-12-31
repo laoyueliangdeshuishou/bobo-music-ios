@@ -331,6 +331,10 @@ struct ContentView: View {
                 if store.errorText == text { store.errorText = "" }
             }
         }
+        // 浅色主题状态栏改深色字(白字压浅粉看不清);默认/深色
+        // 主题传 nil 保持原外观,不强制改系统外观。
+        .preferredColorScheme(themeManager.current.isLightBackground
+                              ? .light : nil)
         .statusBarHidden(isImmersiveHidden)
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
         // 双击沉浸 UI 切换。双击中心封面/歌词方块是切换歌词,
@@ -1064,6 +1068,9 @@ struct GlassBarBackground: View {
     /// 只换材质层,栏的结构排版按钮尺寸形状全不变。
     /// 低版本系统无原生折射,保留原毛玻璃样子不降级。
     var clearRefraction: Bool = false
+    /// 只有播放栏三样式吃主题材质(底色/描边/圆角/发光);
+    /// 设置页/搜索框/横幅/板块条保持原材质原圆角,不被主题改。
+    var themed: Bool = false
     @ObservedObject private var themeManager = ThemeManager.shared
 
     var body: some View {
@@ -1071,8 +1078,8 @@ struct GlassBarBackground: View {
         // 主题只换材质层:圆角/底色/描边/发光,结构尺寸不变;
         // 默认主题走原路径,样子与原来完全一致。
         let shape = RoundedRectangle(
-            cornerRadius: theme.isDefault ? radius
-                : (theme.barCornerRadius ?? radius),
+            cornerRadius: (themed && !theme.isDefault)
+                ? (theme.barCornerRadius ?? radius) : radius,
             style: .continuous)
         ZStack {
             if clearRefraction, #available(iOS 26.0, *) {
@@ -1081,7 +1088,7 @@ struct GlassBarBackground: View {
                 Color.clear.background(.ultraThinMaterial, in: shape)
             }
 
-            if !theme.isDefault, let barBackground = theme.barBackground {
+            if themed, !theme.isDefault, let barBackground = theme.barBackground {
                 shape.fill(barBackground)
             }
 
@@ -1114,8 +1121,15 @@ struct GlassBarBackground: View {
             )
             .blur(radius: 0.6)
 
-            if !theme.isDefault, let barBorder = theme.barBorder {
+            if themed, !theme.isDefault, let barBorder = theme.barBorder {
                 shape.strokeBorder(barBorder, lineWidth: 1.0)
+            }
+
+            // 浅色主题白底播放栏边界弱:补一圈主题前景色淡描边,
+            // 只换材质可读性,不改栏尺寸位置。
+            if themed, theme.isLightBackground {
+                shape.strokeBorder(theme.foreground.opacity(0.22),
+                                   lineWidth: 1.0)
             }
 
             // 边缘高光描边。
@@ -1130,8 +1144,9 @@ struct GlassBarBackground: View {
             )
         }
         .clipShape(shape)
-        .shadow(color: theme.isDefault ? .black.opacity(0.35)
-                    : (theme.barGlow ?? .black.opacity(0.35)),
+        .shadow(color: (themed && !theme.isDefault)
+                    ? (theme.barGlow ?? .black.opacity(0.35))
+                    : .black.opacity(0.35),
                 radius: 14, y: 6)
     }
 }
@@ -1660,7 +1675,7 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 0 : 8)
         .padding(.bottom, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22, clearRefraction: true) }
+        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22, clearRefraction: true, themed: true) }
         .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
                     borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
                     tuning: BeamTuning(strokeOpacity: 1.6, innerOpacity: 1.4, bloomOpacity: 1.6,
@@ -1745,7 +1760,7 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 7 : 12)
         .padding(.bottom, isCompactLandscape ? 10 : 15)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: 20, clearRefraction: true) }
+        .background { GlassBarBackground(radius: 20, clearRefraction: true, themed: true) }
         .overlay(alignment: .bottom) { EdgeProgressControl(accentColor: progressAccent, foreground: theme.foreground, duration: player.duration) }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
@@ -1779,7 +1794,7 @@ struct NowPlayingBar: View {
             LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
                                  longPressAction: { cycleModeWithToast() },
                                  calmPress: true) { player.toggle() } label: {
-                CapsuleProgressRing(accentColor: progressAccent, foreground: theme.foreground, duration: player.duration) {
+                CapsuleProgressRing(accentColor: progressAccent, foreground: theme.foreground, trackOpacity: theme.isLightBackground ? 0.34 : 0.18, duration: player.duration) {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 20, weight: theme.iconWeight ?? .semibold))
                         .foregroundColor(theme.playIcon)
@@ -1800,7 +1815,7 @@ struct NowPlayingBar: View {
         .padding(8)
         .padding(.trailing, 4)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: 32, clearRefraction: true) }
+        .background { GlassBarBackground(radius: 32, clearRefraction: true, themed: true) }
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
@@ -1991,6 +2006,8 @@ private struct EdgeProgressControl: View {
 private struct CapsuleProgressRing<Content: View>: View {
     var accentColor: Color = .white
     var foreground: Color = .white
+    /// 浅底上轨道加深才看得清;默认 0.18 与原来一致。
+    var trackOpacity: Double = 0.18
     let duration: Double
     @ViewBuilder let content: () -> Content
     @ObservedObject private var clock = AudioPlayer.shared.clock
@@ -2000,7 +2017,7 @@ private struct CapsuleProgressRing<Content: View>: View {
         let displayedTime = min(max(clock.currentTime, 0), total)
         ZStack {
             Circle()
-                .stroke(foreground.opacity(0.18), lineWidth: 2.5)
+                .stroke(foreground.opacity(trackOpacity), lineWidth: 2.5)
             Circle()
                 .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
                 .stroke(accentColor,
