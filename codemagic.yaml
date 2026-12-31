@@ -7,7 +7,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
-      xcode: 26.3  # 与 GitHub 主线一致（macos-15 镜像最新 Xcode）；不要用 latest，会跳到下一个大版本
+      xcode: 26.3  # 与 GitHub 主线同锁 26.3（CircleCI m4pro 锁 26.6，见 build-ipa.yml 说明）；不要用 latest
       vars:
         APP_NAME: BOBO_MUSIC
     scripts:
@@ -19,8 +19,15 @@ workflows:
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$CM_ENV"
           echo "APP_VERSION=1.0.$BUILD_NUMBER" >> "$CM_ENV"
           echo "Version: 1.0.$BUILD_NUMBER ($BUILD_NUMBER)"
-      - name: Install XcodeGen
-        script: brew install xcodegen
+      - name: Install XcodeGen (pinned 2.49.1)
+        script: |
+          #!/bin/bash
+          set -e
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          echo "PATH=/tmp/xcodegen-dist/xcodegen/bin:$PATH" >> "$CM_ENV"
+          /tmp/xcodegen-dist/xcodegen/bin/xcodegen --version
       - name: Install confirmed App Icon asset
         script: |
           #!/bin/bash

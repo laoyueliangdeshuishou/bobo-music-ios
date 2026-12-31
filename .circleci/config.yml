@@ -17,7 +17,7 @@ parameters:
 jobs:
   build-ipa:
     macos:
-      xcode: "26.6"
+      xcode: "26.6"  # m4pro 镜像锁定版本；GitHub/Codemagic 锁 26.3，升版三线同批（见 build-ipa.yml）
     resource_class: m4pro.medium
     steps:
       - checkout
@@ -30,7 +30,11 @@ jobs:
             APP_VERSION="1.0.$BUILD_NUMBER"
             echo "Version: $APP_VERSION ($BUILD_NUMBER)"
             xcodebuild -version
-            brew install xcodegen
+            curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+            echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xcodegen.zip" | shasum -a 256 -c -
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+            export PATH="/tmp/xcodegen-dist/xcodegen/bin:$PATH"
+            xcodegen --version
             ICON_SOURCE="bobo_icon_gray8.png"
             ICON_TARGET="Assets.xcassets/AppIcon.appiconset/AppIcon.png"
             test -s "$ICON_SOURCE"
