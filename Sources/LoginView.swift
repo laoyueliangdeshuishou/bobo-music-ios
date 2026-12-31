@@ -233,6 +233,11 @@ struct LoginView: View {
         d.removeObject(forKey: "netease_uid")
         d.removeObject(forKey: "netease_name")
         d.removeObject(forKey: "netease_avatar")
+        // 本地兜底 deviceId 随退出清除，防换账号共用同一设备
+        // 标识被关联；cookie 派生 deviceId 不动（与会话绑定）。
+        // 不做定期轮换：轮换只会让设备列表增殖、记录碎片化。
+        d.removeObject(forKey: "netease_play_report_device_id")
+        d.removeObject(forKey: "netease_play_report_named_device")
         // 凭证在 Keychain：同步删除 Keychain 与旧明文条目。
         NeteaseAPI.clearSession()
         store.isLoggedIn = false

@@ -439,7 +439,7 @@ final class NeteasePlayReporter {
             })).trimmingCharacters(in: .whitespaces)
             if !clipped.isEmpty { return clipped }
         }
-        return "BOBO-MUSIC"
+        return "Windows PC" // 中性兜底，与桌面端伪装口径一致，不自报第三方客户端
     }
 
     /// 与 encodeURIComponent 一致的编码；普通 ASCII 值原样返回。
