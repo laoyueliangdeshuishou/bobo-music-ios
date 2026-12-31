@@ -1001,10 +1001,10 @@ struct ThemeSettingsSection: View {
             // 雪花速度/密度:系统 Slider,调完即时生效并保存。
             Divider().overlay(Color.white.opacity(0.13))
             snowSliderRow(title: "飘落速度",
-                          value: $snowSpeed, range: 0.3...2.5, step: 0.1,
+                          value: $snowSpeed, range: 0.3...2.5,
                           valueText: String(format: "%.1f×", snowSpeed))
             snowSliderRow(title: "雪花密度",
-                          value: $snowDensity, range: 20...200, step: 10,
+                          value: $snowDensity, range: 20...200,
                           valueText: "\(Int(snowDensity.rounded())) 片")
 
             if let message = manager.statusMessage {
@@ -1018,17 +1018,18 @@ struct ThemeSettingsSection: View {
         .task { await manager.refreshRemoteVersions() }
     }
 
+    // 不设 step:连续滑动,拖动不跳格(设步进会一顿一顿);
+    // 显示与实际片数取整即可。
     private func snowSliderRow(title: String,
                                value: Binding<Double>,
                                range: ClosedRange<Double>,
-                               step: Double,
                                valueText: String) -> some View {
         HStack(spacing: 12) {
             Text(title)
                 .font(.system(size: 14))
                 .foregroundColor(.white)
                 .frame(width: 64, alignment: .leading)
-            Slider(value: value, in: range, step: step)
+            Slider(value: value, in: range)
                 .tint(.white)
             Text(valueText)
                 .font(.system(size: 13))
