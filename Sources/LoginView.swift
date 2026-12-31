@@ -170,7 +170,7 @@ struct LoginView: View {
             .padding(.vertical, 10)
         }
         .font(.system(size: 15, weight: .medium))
-        .tint(Color(red: 0.49, green: 0.36, blue: 1.0))
+        .tint(.white)
         .foregroundColor(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
