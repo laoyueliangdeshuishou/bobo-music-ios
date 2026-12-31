@@ -494,6 +494,19 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
     }
 }
 
+/// 下载进度独立状态:进度高频变化只重绘下载行,不牵连
+/// 观察 ThemeManager 的整页(主界面/设置列表)。
+@MainActor
+final class ThemeDownloadProgress: ObservableObject {
+    @Published private(set) var value: Double = 0
+    func set(_ newValue: Double) {
+        // 按 1% 步进发布,避免每个字节回调都触发重绘。
+        let stepped = (newValue * 100).rounded() / 100
+        if stepped != value { value = stepped }
+    }
+    func reset() { value = 0 }
+}
+
 @MainActor
 final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
@@ -504,7 +517,7 @@ final class ThemeManager: ObservableObject {
     /// 服务器 index 里各主题的最新 version(拉不到为空)。
     @Published private(set) var remoteVersions: [String: Int] = [:]
     @Published private(set) var downloadingID: String?
-    @Published private(set) var downloadProgress: Double = 0
+    let downloadProgressState = ThemeDownloadProgress()
     @Published var statusMessage: String?
 
     private var activeDownloader: ThemeDownloadHelper?
@@ -641,7 +654,7 @@ final class ThemeManager: ObservableObject {
         guard downloadingID == nil,
               ThemePackValidator.isValidThemeID(id) else { return }
         downloadingID = id
-        downloadProgress = 0
+        downloadProgressState.reset()
         statusMessage = nil
         defer {
             downloadingID = nil
@@ -679,7 +692,7 @@ final class ThemeManager: ObservableObject {
                         "api/v1/themes/\(id).zip"))
                 let helper = ThemeDownloadHelper { [weak self] progress in
                     Task { @MainActor in
-                        self?.downloadProgress = progress
+                        self?.downloadProgressState.set(progress)
                     }
                 }
                 activeDownloader = helper
@@ -1065,6 +1078,22 @@ struct SnowfallView: View {
 
 // MARK: - 设置页主题区块(唯一新增 UI,主界面布局不动)
 
+private struct DownloadStatusText: View {
+    @ObservedObject var state: ThemeDownloadProgress
+    var body: some View {
+        Text("下载中 \(Int(state.value * 100))%")
+            .font(.system(size: 12))
+            .foregroundColor(.white.opacity(0.6))
+    }
+}
+
+private struct DownloadProgressBar: View {
+    @ObservedObject var state: ThemeDownloadProgress
+    var body: some View {
+        ProgressView(value: state.value)
+    }
+}
+
 struct ThemeSettingsSection: View {
     @ObservedObject private var manager = ThemeManager.shared
     @AppStorage("bobo_snow_speed") private var snowSpeed: Double = 1.0
@@ -1136,7 +1165,7 @@ struct ThemeSettingsSection: View {
 
     private func statusText(for id: String) -> String {
         if manager.downloadingID == id {
-            return "下载中 \(Int(manager.downloadProgress * 100))%"
+            return "下载中"
         }
         if manager.current.id == id {
             return manager.hasUpdate(id) ? "当前使用 · 有更新" : "当前使用"
@@ -1171,9 +1200,14 @@ struct ThemeSettingsSection: View {
                         Text(name)
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(.white)
-                        Text(status)
-                            .font(.system(size: 12))
-                            .foregroundColor(.white.opacity(0.6))
+                        if manager.downloadingID == id {
+                            DownloadStatusText(
+                                state: manager.downloadProgressState)
+                        } else {
+                            Text(status)
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.6))
+                        }
                     }
                     Spacer()
                     trailingIcon(id: id, isCurrent: isCurrent,
@@ -1206,7 +1240,7 @@ struct ThemeSettingsSection: View {
                               isInstalled: Bool) -> some View {
         if manager.downloadingID == id {
             HStack(spacing: 8) {
-                ProgressView(value: manager.downloadProgress)
+                DownloadProgressBar(state: manager.downloadProgressState)
                     .frame(width: 56)
                     .tint(.white)
                 Text("取消")

@@ -332,11 +332,14 @@ final class CoverCache {
     private var prioritiesScheduled = false
 
     private init() {
-        displayStore.totalCostLimit = 128 * 1024 * 1024
-        // 96MB：密集版一次可见 15 张，48MB 滑过几十首就淘汰、滑回要
-        // 重新解码淡入；加大后邻卡预载的缩略图能常驻内存。
-        thumbnailStore.totalCostLimit = 96 * 1024 * 1024
-        URLCache.shared.memoryCapacity = 64 * 1024 * 1024
+        // 内存封面缓存总上限 288MB 收紧到 192MB:800px 展示图
+        // 解码约 2.5MB/张,96MB 约常驻 38 张;520px 缩略图约
+        // 1MB/张,64MB 约 64 张,覆盖可见 15 张+邻卡预载窗口;
+        // URLCache 内存 32MB 只作展示图二级缓存。磁盘缓存不变,
+        // 淘汰后滑回从磁盘解码,不重新下载。
+        displayStore.totalCostLimit = 96 * 1024 * 1024
+        thumbnailStore.totalCostLimit = 64 * 1024 * 1024
+        URLCache.shared.memoryCapacity = 32 * 1024 * 1024
         // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
         // session + 自有 Covers 目录），上限 300MB 只保留最近使用
         // （URLCache 自带 LRU）；网易云 API 用自有 session，不受影响。
