@@ -11,10 +11,6 @@ struct LoginView: View {
     @State private var showLogoutConfirmation = false
     /// 「缓存歌词与封面」开关(预览):默认开,保持现有全量缓存行为。
     @AppStorage("bobo_cache_lyrics_cover") private var cacheLyricsCover = true
-    /// owner 判定:佬 uid 开=同步到 InstaBox;其他账号开=只缓存本地。
-    private var isOwnerAccount: Bool {
-        store.uid == LibrarySyncService.ownerUID
-    }
 
     var body: some View {
         NavigationStack {
@@ -139,16 +135,6 @@ struct LoginView: View {
         .background { SettingsCardGlassBackground() }
     }
 
-    private var cacheLyricsCoverSubtitle: String {
-        if !cacheLyricsCover {
-            return "关闭后不全量缓存，只在播放时临时加载"
-        }
-        if isOwnerAccount {
-            return "开启后封面直连缓存到本地，歌词与备份同步到服务器（InstaBox）· \(librarySync.statusLine)"
-        }
-        return "开启后只缓存到本地，不上传服务器 · \(librarySync.localStatusLine)"
-    }
-
     private var functionsCard: some View {
         VStack(spacing: 0) {
             Toggle("锁定横屏模式", isOn: $store.autoLandscapePlayback)
@@ -176,15 +162,8 @@ struct LoginView: View {
             }
             .padding(.vertical, 10)
             Divider().overlay(Color.white.opacity(0.13))
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("缓存歌词与封面", isOn: $cacheLyricsCover)
-                    .padding(.vertical, 6)
-                Text(cacheLyricsCoverSubtitle)
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.6))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.vertical, 4)
+            Toggle("缓存歌词与封面", isOn: $cacheLyricsCover)
+                .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
             ThemeSettingsSection()
                 .padding(.bottom, 10)
