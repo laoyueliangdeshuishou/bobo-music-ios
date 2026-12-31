@@ -97,7 +97,8 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            ThemeBackgroundView()
+            // 歌词状态暂停背景动画(雪花静止),省电不抢可读性。
+            ThemeBackgroundView(animationsPaused: showLyrics)
 
             if store.albums.isEmpty && !effectiveSearchMode {
                 VStack(spacing: 16) {

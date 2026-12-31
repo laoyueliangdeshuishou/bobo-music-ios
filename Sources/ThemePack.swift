@@ -30,6 +30,8 @@ struct ThemeManifest: Codable, Equatable, Sendable {
     var backgroundLandscape: String?
     /// 状态栏样式:dark=深色字(浅色背景)/light=白色字,可缺省按背景明暗自动。
     var statusBarStyle: String?
+    /// 背景动画:snow=飘落雪花,可缺省;未知值忽略(静态背景,不崩)。
+    var animation: String?
     var preview: String?
     var backgroundColor: String?
     var backgroundGradient: [String]?
@@ -58,6 +60,7 @@ struct ThemeManifest: Codable, Equatable, Sendable {
         backgroundPortrait = try? c.decodeIfPresent(String.self, forKey: .backgroundPortrait) ?? nil
         backgroundLandscape = try? c.decodeIfPresent(String.self, forKey: .backgroundLandscape) ?? nil
         statusBarStyle = try? c.decodeIfPresent(String.self, forKey: .statusBarStyle) ?? nil
+        animation = try? c.decodeIfPresent(String.self, forKey: .animation) ?? nil
         preview = try? c.decodeIfPresent(String.self, forKey: .preview) ?? nil
         backgroundColor = try? c.decodeIfPresent(String.self, forKey: .backgroundColor) ?? nil
         backgroundGradient = try? c.decodeIfPresent([String].self, forKey: .backgroundGradient) ?? nil
@@ -86,6 +89,12 @@ struct ThemeIndexEntry: Codable, Equatable, Sendable {
     var sha256: String?
 }
 
+/// 主题背景动画。未知/缺省一律 none,旧包行为不变。
+enum ThemeAnimation: Equatable, Sendable {
+    case none
+    case snow
+}
+
 /// 解析后的主题插槽。默认主题所有值与原界面一致。
 struct ResolvedTheme {
     var id: String
@@ -99,6 +108,8 @@ struct ResolvedTheme {
     var backgroundLandscapeImage: UIImage?
     /// 浅色背景:状态栏用深色字,暗角/压暗/倒影按浅底适配。
     var isLightBackground: Bool
+    /// 背景动画(只在背景层内,不参与布局、不拦截触摸)。
+    var animation: ThemeAnimation
     var foreground: Color
     var accent: Color
     var lyricHighlight: Color
@@ -120,6 +131,7 @@ struct ResolvedTheme {
         backgroundColor: .black, backgroundGradient: [],
         backgroundImage: nil, backgroundPortraitImage: nil,
         backgroundLandscapeImage: nil, isLightBackground: false,
+        animation: .none,
         foreground: .white, accent: .white,
         lyricHighlight: .white, barBackground: nil, barBorder: nil,
         barGlow: nil, playBackground: nil, playIcon: .white,
@@ -146,6 +158,8 @@ enum ThemeCatalog {
                           swatch: [Color(hex: "#FFF6E8"), Color(hex: "#FF7AA2")]),
         ThemeCatalogEntry(id: "neon-yellow-green", name: "荧光黄绿",
                           swatch: [Color(hex: "#101602"), Color(hex: "#D2FE02")]),
+        ThemeCatalogEntry(id: "snow-night", name: "冬日雪夜",
+                          swatch: [.black, .white]),
     ]
 }
 
@@ -741,6 +755,9 @@ final class ThemeManager: ObservableObject {
             backgroundPortraitImage: portraitImage,
             backgroundLandscapeImage: landscapeImage,
             isLightBackground: isLight,
+            // 动画容错:只认 snow,其余(未知/缺省/类型不对)静态。
+            animation: (manifest.animation ?? "").lowercased() == "snow"
+                ? .snow : .none,
             foreground: v.color(manifest.foregroundColor) ?? .white,
             accent: accent,
             lyricHighlight: v.color(manifest.lyricHighlightColor) ?? accent,
@@ -760,9 +777,12 @@ final class ThemeManager: ObservableObject {
     }
 }
 
-/// 主界面背景:默认纯黑与原来完全一致;主题时静态背景图/渐变,
-/// 不加动态模糊动画,切换只换参数不重建轮播。
+/// 主界面背景:默认纯黑与原来完全一致;主题时背景图/渐变,
+/// 动态主题只在背景层内飘雪花(Canvas 低开销),不加动态模糊,
+/// 切换只换参数不重建轮播。animationsPaused 时雪花静止一帧
+/// (歌词状态省电且不抢歌词可读性)。
 struct ThemeBackgroundView: View {
+    var animationsPaused: Bool = false
     @ObservedObject private var manager = ThemeManager.shared
 
     var body: some View {
@@ -790,6 +810,11 @@ struct ThemeBackgroundView: View {
                                height: geo.size.height)
                         .clipped()
                 }
+                if theme.animation == .snow {
+                    SnowfallView(paused: animationsPaused)
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
@@ -805,6 +830,56 @@ struct ThemeBackgroundView: View {
             return theme.backgroundPortraitImage ?? theme.backgroundImage
         }
         return theme.backgroundLandscapeImage ?? theme.backgroundImage
+    }
+}
+
+/// 飘落雪花(冬日雪夜):Canvas 一次画完 72 片,30fps 上限,
+/// 位置由时间确定性推算(无状态、无定时器累积误差)。
+/// 大小/透明度/速度/横移按片分层,缓慢飘落。暂停、系统减少
+/// 动态效果或 App 非活跃时 TimelineView 停帧,只留静止雪花。
+/// 不拦截触摸,不参与布局(尺寸由父层锁死)。
+struct SnowfallView: View {
+    var paused: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    private static let flakeCount = 72
+
+    var body: some View {
+        TimelineView(.animation(
+            minimumInterval: 1.0 / 30.0,
+            paused: paused || reduceMotion || scenePhase != .active
+        )) { timeline in
+            Canvas { context, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                for i in 0..<Self.flakeCount {
+                    // 确定性伪随机:同一片雪参数恒定,帧间连续。
+                    let seedX = Self.frac(Double(i + 1) * 0.7548776662)
+                    let seedY = Self.frac(Double(i + 1) * 0.5698402909)
+                    let depth = Self.frac(Double(i + 1) * 0.3819660113)
+                    // 速度:每秒下落屏高 3.5%~7.5%,近大远小同步。
+                    let speed = 0.035 + 0.04 * depth
+                    let yFrac = Self.frac(seedY + t * speed)
+                    let y = yFrac * (size.height + 24) - 12
+                    // 轻微横移摆动,幅度随片不同。
+                    let sway = sin(t * (0.35 + 0.3 * depth)
+                                   + Double(i) * 1.7) * (5 + 8 * depth)
+                    let x = seedX * size.width + sway
+                    let radius = 1.0 + 2.2 * depth
+                    let rect = CGRect(x: x - radius, y: y - radius,
+                                      width: radius * 2,
+                                      height: radius * 2)
+                    context.fill(
+                        Path(ellipseIn: rect),
+                        with: .color(.white.opacity(0.3 + 0.55 * depth)))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    nonisolated private static func frac(_ value: Double) -> Double {
+        value - floor(value)
     }
 }
 
