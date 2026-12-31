@@ -109,9 +109,7 @@ final class NeteaseAPI {
     // MARK: - HTTP
 
     private func csrfToken() -> String {
-        HTTPCookieStorage.shared
-            .cookies(for: URL(string: "https://music.163.com")!)?
-            .first(where: { $0.name == "__csrf" })?.value ?? ""
+        Self.bestNeteaseCookies()["__csrf"]?.value ?? ""
     }
 
     /// - Parameter allowNon200Code: 为 true 时跳过 HTTP 状态与业务 code 校验，
@@ -221,10 +219,7 @@ final class NeteaseAPI {
         // 扫全部 cookie 而非 cookies(for:):后者按 domain/path/secure
         // 精确匹配请求 URL,MUSIC_U 若以 .163.com 等形态下发会被
         // 漏判,服务端已登录、本地却显示未登录。
-        (HTTPCookieStorage.shared.cookies ?? []).contains {
-            $0.name == "MUSIC_U" && !$0.value.isEmpty
-                && $0.domain.contains("163.com")
-        }
+        Self.bestNeteaseCookies()["MUSIC_U"] != nil
     }
 
     // MARK: - 喜欢的音乐

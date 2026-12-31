@@ -226,7 +226,7 @@ struct LoginView: View {
         store.currentSong = nil
         let oldUID = store.uid
         let storage = HTTPCookieStorage.shared
-        for c in storage.cookies ?? [] where c.domain.contains("163.com") {
+        for c in storage.cookies ?? [] where NeteaseAPI.isNeteaseDomain(c.domain) {
             storage.deleteCookie(c)
         }
         let d = UserDefaults.standard

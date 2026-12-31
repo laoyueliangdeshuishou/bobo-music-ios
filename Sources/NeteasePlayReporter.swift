@@ -367,11 +367,8 @@ final class NeteasePlayReporter {
     }
 
     private func sessionContext() -> SessionContext? {
-        var cookies: [String: String] = [:]
-        for cookie in HTTPCookieStorage.shared.cookies ?? []
-        where cookie.domain.contains("163.com") && !cookie.value.isEmpty {
-            cookies[cookie.name] = cookie.value
-        }
+        let cookies = NeteaseAPI.bestNeteaseCookies()
+            .mapValues(\.value)
         guard let musicU = cookies["MUSIC_U"], !musicU.isEmpty else { return nil }
         let cid = cookies["WNMCID"] ?? "\(randomHex(3)).\(Int(Date().timeIntervalSince1970 * 1000)).01.0"
         let resolvedDeviceID = cookies["deviceId"] ?? cookies["sDeviceId"] ?? deviceID()

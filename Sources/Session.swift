@@ -6,6 +6,37 @@ import Security
 // 恢复为长期有效。服务端有效期仍由网易云决定，本地 10 年仅防
 // cookie 被清，保留以免改变登录时长。
 extension NeteaseAPI {
+    /// 域名后缀精确匹配：163.com 本身或其子域（带/不带前导点）。
+    /// contains 会误认 evil163.com / 163.com.evil.com。
+    static func isNeteaseDomain(_ domain: String) -> Bool {
+        var d = domain.lowercased()
+        if d.hasPrefix(".") { d.removeFirst() }
+        return d == "163.com" || d.hasSuffix(".163.com")
+    }
+
+    /// 同名 cookie 确定性择优：域名越具体越优先，其次 path=/、
+    /// Secure、过期越晚（服务端轮换胜过本地种子）；过期剔除。
+    static func bestNeteaseCookies() -> [String: HTTPCookie] {
+        func rank(_ c: HTTPCookie) -> (Int, Int, Int, TimeInterval, String) {
+            var d = c.domain.lowercased()
+            if d.hasPrefix(".") { d.removeFirst() }
+            let specificity = d == "music.163.com" ? 3
+                : d.hasSuffix(".music.163.com") ? 2
+                : d == "163.com" ? 0 : 1
+            return (specificity, c.path == "/" ? 1 : 0,
+                    c.isSecure ? 1 : 0,
+                    c.expiresDate?.timeIntervalSince1970 ?? 0, c.value)
+        }
+        var best: [String: HTTPCookie] = [:]
+        for c in HTTPCookieStorage.shared.cookies ?? []
+        where isNeteaseDomain(c.domain) && !c.value.isEmpty
+            && (c.expiresDate.map { $0 > Date() } ?? true) {
+            if let cur = best[c.name], rank(cur) >= rank(c) { continue }
+            best[c.name] = c
+        }
+        return best
+    }
+
     private static let keepNames = ["MUSIC_U", "__csrf", "NMTID"]
     /// 旧版明文存储 key，仅用于迁移读取与清理，不再写入。
     private static let legacyStoreKey = "netease_session_cookies"
@@ -22,12 +53,11 @@ extension NeteaseAPI {
     func persistSession() -> Bool {
         // 扫全部 cookie:cookies(for:) 按 URL 精确匹配会漏掉
         // .163.com 等形态下发的 MUSIC_U,导致存不下凭证。
-        var dict: [String: String] = [:]
-        for c in HTTPCookieStorage.shared.cookies ?? []
-        where Self.keepNames.contains(c.name) && !c.value.isEmpty
-            && c.domain.contains("163.com") {
-            dict[c.name] = c.value
-        }
+        let best = Self.bestNeteaseCookies()
+        let dict = Dictionary(uniqueKeysWithValues:
+            Self.keepNames.compactMap { name in
+                best[name].map { (name, $0.value) }
+            })
         // 已确认登录就先立首装标记:之后 Keychain 里出现条目不会
         // 被 restoreSession 误判为卸载重装残留而删掉。
         UserDefaults.standard.set(true, forKey: Self.installedMarkerKey)
@@ -39,7 +69,7 @@ extension NeteaseAPI {
         // Keychain（ThisDeviceOnly），cookie jar 不再长期落盘。
         let storage = HTTPCookieStorage.shared
         for c in storage.cookies ?? []
-        where Self.keepNames.contains(c.name) && c.domain.contains("163.com") {
+        where Self.keepNames.contains(c.name) && Self.isNeteaseDomain(c.domain) {
             storage.deleteCookie(c)
         }
         Self.seedCookies(dict)
