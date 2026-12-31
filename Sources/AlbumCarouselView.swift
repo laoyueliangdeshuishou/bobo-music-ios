@@ -330,6 +330,44 @@ final class CoverCache {
     /// 调用,合并为约 80ms 一次的最新值下发,不逐卡建字典发任务。
     private var pendingPriorities: [String: Int]?
     private var prioritiesScheduled = false
+    /// 离线熔断:网络封面连续失败达阈值后冷却 20 秒,期间
+    /// 不再发网络请求(磁盘/内存命中不受影响),15 张卡不再
+    /// 各自重试打满弱网;任一成功即复位。
+    private let breakerLock = NSLock()
+    private var consecutiveCoverFailures = 0
+    private var coverCooldownUntil: Date?
+
+    private var coverNetworkCoolingDown: Bool {
+        breakerLock.withLock {
+            if let until = coverCooldownUntil, until > Date() {
+                return true
+            }
+            coverCooldownUntil = nil
+            return false
+        }
+    }
+    private func noteCoverNetworkResult(success: Bool) {
+        breakerLock.withLock {
+            if success {
+                consecutiveCoverFailures = 0
+                coverCooldownUntil = nil
+            } else {
+                consecutiveCoverFailures += 1
+                if consecutiveCoverFailures >= 12 {
+                    coverCooldownUntil = Date().addingTimeInterval(20)
+                    consecutiveCoverFailures = 0
+                }
+            }
+        }
+    }
+    /// 卡片重试等待:原退避与熔断冷却取大,冷却期不空转烧次数。
+    func coverRetryDelayNanoseconds(attempt: Int) -> UInt64 {
+        let backoff = Double(min(8, attempt * attempt)) * 0.5
+        let cooldown = breakerLock.withLock {
+            coverCooldownUntil.map { max(0, $0.timeIntervalSinceNow) } ?? 0
+        }
+        return UInt64(max(backoff, min(cooldown, 20)) * 1_000_000_000)
+    }
 
     private init() {
         // 内存封面缓存总上限 288MB 收紧到 192MB:800px 展示图
@@ -487,7 +525,13 @@ final class CoverCache {
         }
 
         // 3. 磁盘未命中：走网络下载（经过 CoverDataPool 并发门）
-        guard let downloaded = await CoverDataPool.shared.data(for: previewKey, useURLCache: false) else { return nil }
+        // 熔断冷却中直接返回,等卡片退避后重试,不打网络。
+        if coverNetworkCoolingDown { return nil }
+        guard let downloaded = await CoverDataPool.shared.data(for: previewKey, useURLCache: false) else {
+            noteCoverNetworkResult(success: false)
+            return nil
+        }
+        noteCoverNetworkResult(success: true)
 
         // 4. 先解码、成功才存入磁盘（异步，不阻塞返回）：
         // 坏数据不落盘，下次仍可重下（落盘侧另有图片校验兜底）。
@@ -738,7 +782,7 @@ private struct CardCover<Content: View>: View {
                     }
                     attempt += 1
                     if attempt > 8 { break }
-                    try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
+                    try? await Task.sleep(nanoseconds: cache.coverRetryDelayNanoseconds(attempt: attempt))
                 }
                 // 侧卡到此为止，只用缩略图；已加载的展示图保留不降级。
                 guard isCenter, image == nil, !Task.isCancelled else { return }
@@ -800,7 +844,7 @@ struct Cover: View {
                 }
                 attempt += 1
                 if attempt > 8 { break }
-                try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
+                try? await Task.sleep(nanoseconds: cache.coverRetryDelayNanoseconds(attempt: attempt))
             }
         }
     }
