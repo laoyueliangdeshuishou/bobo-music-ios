@@ -69,15 +69,19 @@ final class LibrarySyncService: ObservableObject {
     @Published private(set) var lastSyncDate: Date?
     @Published private(set) var isSyncing = false
 
-    /// 设置页一行同步状态文案。
+    /// 设置页一行状态文案:本地进度与服务器备份进度分开写。
     var statusLine: String {
-        if isSyncing {
-            return "同步中 · 歌词 \(syncedLyricsCount) 首 · 封面 \(syncedCoversCount) 张"
-        }
-        guard let lastSyncDate else { return "尚未同步" }
+        let local = "本地歌词 \(syncedLyricsCount) 首 · 本地封面 \(syncedCoversCount) 张"
+        if isSyncing { return "\(local) · 服务器备份中" }
+        guard let lastSyncDate else { return "\(local) · 服务器尚未备份" }
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
-        return "歌词 \(syncedLyricsCount) 首 · 封面 \(syncedCoversCount) 张 · \(formatter.string(from: lastSyncDate))"
+        return "\(local) · 服务器备份 \(formatter.string(from: lastSyncDate))"
+    }
+
+    /// 非 owner 本地缓存进度文案(不涉及服务器)。
+    var localStatusLine: String {
+        "本地封面 \(syncedCoversCount) 张"
     }
 
     // MARK: - 本地清单与歌词存储
@@ -269,9 +273,14 @@ final class LibrarySyncService: ObservableObject {
         let enabled = defaults.object(
             forKey: Self.cacheEnabledKey) as? Bool ?? true
         mode = Self.cacheMode(uid: uid, enabled: enabled)
-        // 关=不全量只播放临时;别人开=只本地缓存。
-        // 两者都绝不调 sync-list/diff/bundle/封面后端,不发歌单。
-        guard mode == .ownerSync else { return }
+        // 关=不全量只播放临时,什么都不补。
+        guard mode != .off else { return }
+        if mode == .localOnly {
+            // 别人开=只本地缓存:封面手机直连网易云后台补齐
+            // (已有不重下),绝不调后端、不发歌单。
+            fillLocalCovers(songs: songs, currentSongID: currentSongID)
+            return
+        }
         guard !songs.isEmpty else { return }
         if isSyncing {
             pendingSync = (songs, currentSongID)
@@ -318,6 +327,27 @@ final class LibrarySyncService: ObservableObject {
                 sync(songs: pending.songs,
                      currentSongID: pending.currentSongID, uid: uid)
             }
+        }
+    }
+
+    private var isFillingLocalCovers = false
+
+    /// 本地封面后台补齐:正在播/邻近优先,其余后台补,
+    /// 已有文件不重下(downloadCovers 只下缺失)。
+    private func fillLocalCovers(songs: [NeteaseSong], currentSongID: Int?) {
+        guard !songs.isEmpty, !isFillingLocalCovers else { return }
+        isFillingLocalCovers = true
+        Task { @MainActor in
+            loadManifestIfNeeded()
+            let ordered = Self.prioritized(songs, currentSongID: currentSongID)
+            _ = await downloadCovers(
+                orderedSongs: ordered, specifiedKeys: [], serverHashes: [:])
+            let coverKeys = Set(songs.map { Self.coverKey(for: $0.albumCoverUrl) })
+            syncedCoversCount = manifest.covers.keys
+                .filter { coverKeys.contains($0) }.count
+            persistStatus()
+            saveManifest()
+            isFillingLocalCovers = false
         }
     }
 
@@ -560,9 +590,17 @@ final class LibrarySyncService: ObservableObject {
         _ item: (coverUrl: String, coverKey: String),
         serverHashes: [String: String]
     ) async -> (String, String)? {
-        // 网关优先、旧备用兜底（只认备用机）；网关短超时不拖全量同步，
-        // 备用给足 60 秒等唤醒。
+        // 混合最快版:手机直连网易云 CDN 优先,不等 InstaBox;
+        // 直连失败才试服务器封面(coverURLStrings 已按 owner 门禁)。
         var data: Data?
+        let directKey = CoverCache.shared.sizedCoverURL(
+            for: item.coverUrl, pixelSize: 520)
+        if let directURL = URL(string: directKey),
+           let downloaded = await getData(url: directURL, timeout: 15),
+           isImageData(downloaded) {
+            data = downloaded
+        }
+        if data == nil {
         for (index, urlString) in coverURLStrings(
             coverUrl: item.coverUrl, pixelSize: 520).enumerated() {
             guard let url = URL(string: urlString) else { continue }
@@ -572,6 +610,7 @@ final class LibrarySyncService: ObservableObject {
                 data = downloaded
                 break
             }
+        }
         }
         guard let data else { return nil }
         let sizedKey = CoverCache.shared.sizedCoverURL(

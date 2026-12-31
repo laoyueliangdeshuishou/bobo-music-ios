@@ -144,9 +144,9 @@ struct LoginView: View {
             return "关闭后不全量缓存，只在播放时临时加载"
         }
         if isOwnerAccount {
-            return "开启后歌词与封面同步到服务器（InstaBox）· \(librarySync.statusLine)"
+            return "开启后封面直连缓存到本地，歌词与备份同步到服务器（InstaBox）· \(librarySync.statusLine)"
         }
-        return "开启后只缓存到本地，不上传服务器"
+        return "开启后只缓存到本地，不上传服务器 · \(librarySync.localStatusLine)"
     }
 
     private var functionsCard: some View {
