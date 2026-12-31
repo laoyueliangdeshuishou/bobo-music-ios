@@ -5,6 +5,7 @@ import ThinkingOrbsKit
 
 struct ContentView: View {
     @EnvironmentObject var store: AppStore
+    @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showLogin = false
@@ -96,7 +97,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            ThemeBackgroundView()
 
             if store.albums.isEmpty && !effectiveSearchMode {
                 VStack(spacing: 16) {
@@ -124,7 +125,7 @@ struct ContentView: View {
                             .opacity(0.45)
                     }
                 }
-                .foregroundColor(.white)
+                .foregroundColor(themeManager.current.foreground)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -174,6 +175,10 @@ struct ContentView: View {
             // 不再挂在根 ZStack 上——挂根上会把轮播卡片的
             // position/rotation3D 一并隐式动画,滑动收键盘时封面散开拉伸。
             .animation(.easeInOut(duration: 0.25), value: showSearchField)
+
+            // 雪花从封面和播放栏表面飘过(不拦截触摸);
+            // 歌词状态静止,省电不抢可读性。
+            ThemeSnowOverlayView(paused: showLyrics)
         }
         // 服务器下发首页标题 + 板块条：标题下发非空或有可见板块时
         // 才出现；空板块数组保持内置布局（无板块条）。沉浸/暂停隐藏/
@@ -186,7 +191,7 @@ struct ContentView: View {
                 VStack(spacing: 8) {
                     Text(store.remoteConfig.homeTitle)
                         .font(.headline)
-                        .foregroundColor(.white)
+                        .foregroundColor(themeManager.current.foreground)
                         .lineLimit(1)
                     if !store.remoteConfig.visibleHomeSections.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -220,7 +225,7 @@ struct ContentView: View {
                                         }
                                         .foregroundColor(selected
                                             ? store.remoteConfig.accentTextColor
-                                            : .white)
+                                            : themeManager.current.foreground)
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 7)
                                         .background {
@@ -258,7 +263,7 @@ struct ContentView: View {
                         Image(systemName: store.isLoggedIn
                               ? "person.crop.circle.fill" : "info.circle")
                             .font(.system(size: 22))
-                            .foregroundColor(.white)
+                            .foregroundColor(themeManager.current.foreground)
                     }
                 }
                 .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
@@ -278,7 +283,7 @@ struct ContentView: View {
             if !store.errorText.isEmpty {
                 Text(store.errorText)
                     .font(.subheadline)
-                    .foregroundColor(.white)
+                    .foregroundColor(themeManager.current.foreground)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -301,7 +306,7 @@ struct ContentView: View {
                         .foregroundColor(store.remoteConfig.accentColor)
                     Text(store.bannerText)
                         .font(.subheadline)
-                        .foregroundColor(.white)
+                        .foregroundColor(themeManager.current.foreground)
                         .multilineTextAlignment(.leading)
                     Button { store.dismissBanner() } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -330,6 +335,10 @@ struct ContentView: View {
                 if store.errorText == text { store.errorText = "" }
             }
         }
+        // 浅色主题状态栏改深色字(白字压浅粉看不清);默认/深色
+        // 主题传 nil 保持原外观,不强制改系统外观。
+        .preferredColorScheme(themeManager.current.isLightBackground
+                              ? .light : nil)
         .statusBarHidden(isImmersiveHidden)
         .persistentSystemOverlays(isImmersiveHidden ? .hidden : .visible)
         // 双击沉浸 UI 切换。双击中心封面/歌词方块是切换歌词,
@@ -353,7 +362,9 @@ struct ContentView: View {
             LoginView().environmentObject(store)
         }
         // 主题强调色：按钮/高亮跟随服务器下发（坏值已回内置）。
-        .tint(store.remoteConfig.accentColor)
+        .tint(themeManager.current.isDefault
+              ? store.remoteConfig.accentColor
+              : themeManager.current.accent)
         // 维护提示：enabled 时启动弹出，可关掉进本地离线播放，
         // 不锁死界面；同一条本次启动关掉后不再弹，内容变了再弹。
         .alert(
@@ -1061,14 +1072,28 @@ struct GlassBarBackground: View {
     /// 只换材质层,栏的结构排版按钮尺寸形状全不变。
     /// 低版本系统无原生折射,保留原毛玻璃样子不降级。
     var clearRefraction: Bool = false
+    /// 只有播放栏三样式吃主题材质(底色/描边/圆角/发光);
+    /// 设置页/搜索框/横幅/板块条保持原材质原圆角,不被主题改。
+    var themed: Bool = false
+    @ObservedObject private var themeManager = ThemeManager.shared
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let theme = themeManager.current
+        // 主题只换材质层:圆角/底色/描边/发光,结构尺寸不变;
+        // 默认主题走原路径,样子与原来完全一致。
+        let shape = RoundedRectangle(
+            cornerRadius: (themed && !theme.isDefault)
+                ? (theme.barCornerRadius ?? radius) : radius,
+            style: .continuous)
         ZStack {
             if clearRefraction, #available(iOS 26.0, *) {
                 Color.clear.glassEffect(.clear, in: shape)
             } else {
                 Color.clear.background(.ultraThinMaterial, in: shape)
+            }
+
+            if themed, !theme.isDefault, let barBackground = theme.barBackground {
+                shape.fill(barBackground)
             }
 
             if !clearRefraction {
@@ -1100,6 +1125,17 @@ struct GlassBarBackground: View {
             )
             .blur(radius: 0.6)
 
+            if themed, !theme.isDefault, let barBorder = theme.barBorder {
+                shape.strokeBorder(barBorder, lineWidth: 1.0)
+            }
+
+            // 浅色主题白底播放栏边界弱:补一圈主题前景色淡描边,
+            // 只换材质可读性,不改栏尺寸位置。
+            if themed, theme.isLightBackground {
+                shape.strokeBorder(theme.foreground.opacity(0.22),
+                                   lineWidth: 1.0)
+            }
+
             // 边缘高光描边。
             shape.strokeBorder(
                 LinearGradient(
@@ -1112,7 +1148,10 @@ struct GlassBarBackground: View {
             )
         }
         .clipShape(shape)
-        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        .shadow(color: (themed && !theme.isDefault)
+                    ? (theme.barGlow ?? .black.opacity(0.35))
+                    : .black.opacity(0.35),
+                radius: 14, y: 6)
     }
 }
 
@@ -1410,6 +1449,7 @@ struct NowPlayingBar: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var player = AudioPlayer.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
     /// 黑胶唱片旋转角度累积：暂停时冻结当前角度，恢复时接着转，不跳变。
     @StateObject private var melt = LiquidMeltCoordinator()
     /// 长按切模式的黑白小提示:只在切换瞬间弹,平时不留模式角标。
@@ -1419,6 +1459,12 @@ struct NowPlayingBar: View {
     @State private var discStartDate: Date? = nil
 
     private var isCompactLandscape: Bool { verticalSizeClass == .compact }
+    private var theme: ResolvedTheme { themeManager.current }
+    /// 进度色:默认沿用服务器强调色,主题时用主题进度色。
+    private var progressAccent: Color {
+        theme.isDefault ? store.remoteConfig.accentColor
+            : (theme.progress ?? theme.accent)
+    }
     /// 三样式等长居中,以悬浮胶囊长度为准,横竖屏一致。
     private var barMaxWidth: CGFloat { 400 }
     /// 流光只在播放中、界面可见且 App 在前台时跑，锁屏后台与沉浸隐藏都不耗电。
@@ -1457,7 +1503,7 @@ struct NowPlayingBar: View {
                     Text(modeToast.title)
                         .font(.system(size: 13, weight: .semibold))
                 }
-                .foregroundColor(.white)
+                .foregroundColor(theme.foreground)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .background(Capsule().fill(Color.black.opacity(0.85)))
@@ -1515,7 +1561,7 @@ struct NowPlayingBar: View {
         HStack(spacing: 0) {
             LiquidButton(id: "search", coordinator: melt) { onSearch() } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: 17, weight: theme.iconWeight ?? .medium))
                     .frame(width: 36, height: 40)
                     .contentShape(Rectangle())
             }
@@ -1533,7 +1579,7 @@ struct NowPlayingBar: View {
             }
         }
         .buttonStyle(.plain)
-        .foregroundColor(.white)
+        .foregroundColor(theme.foreground)
         .animation(.easeInOut(duration: 0.22), value: isSearchMode)
     }
 
@@ -1544,7 +1590,7 @@ struct NowPlayingBar: View {
             coverButton {
                 Cover(key: song.albumCoverUrl)
                     .frame(width: coverSize, height: coverSize)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: theme.coverCornerRadius, style: .continuous))
                     .offset(y: 0)
             }
 
@@ -1552,14 +1598,14 @@ struct NowPlayingBar: View {
                 if isCompactLandscape {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
-                            .font(.caption.weight(.semibold))
+                            .font(theme.font(size: 12, weight: .semibold))
                             .lineLimit(1)
-                            .foregroundColor(.white)
+                            .foregroundColor(theme.foreground)
                             .layoutPriority(1)
                         Text(song.artist)
-                            .font(.system(size: 9, weight: .regular))
+                            .font(theme.font(size: 9))
                             .lineLimit(1)
-                            .foregroundColor(.white.opacity(0.58))
+                            .foregroundColor(theme.foreground.opacity(0.58))
                             .layoutPriority(0)
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -1567,22 +1613,22 @@ struct NowPlayingBar: View {
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(song.name)
-                            .font(.subheadline.weight(.semibold))
+                            .font(theme.font(size: 15, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .foregroundColor(.white)
+                            .foregroundColor(theme.foreground)
                             .layoutPriority(1)
                         Text(song.artist)
-                            .font(.system(size: 10.5, weight: .regular))
+                            .font(theme.font(size: 10.5))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .foregroundColor(.white.opacity(0.60))
+                            .foregroundColor(theme.foreground.opacity(0.60))
                             .layoutPriority(0)
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
 
-                GlassProgressRow(accentColor: store.remoteConfig.accentColor,
+                GlassProgressRow(accentColor: progressAccent, foreground: theme.foreground,
                                  isCompactLandscape: isCompactLandscape,
                                  duration: player.duration)
 
@@ -1591,7 +1637,7 @@ struct NowPlayingBar: View {
 
                     LiquidButton(id: "prev", coordinator: melt) { store.playPrevious() } label: {
                         Image(systemName: "backward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: theme.iconWeight ?? .medium))
                             .frame(width: 44, height: 40)
                             .contentShape(Rectangle())
                     }
@@ -1601,7 +1647,14 @@ struct NowPlayingBar: View {
                                  longPressAction: { cycleModeWithToast() },
                                  calmPress: true) { player.toggle() } label: {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: isCompactLandscape ? 24 : 23, weight: .semibold))
+                            .font(.system(size: isCompactLandscape ? 24 : 23, weight: theme.iconWeight ?? .semibold))
+                            .foregroundColor(theme.playIcon)
+                            .background {
+                                if let playBackground = theme.playBackground {
+                                    Circle().fill(playBackground)
+                                        .frame(width: 40, height: 40)
+                                }
+                            }
                             .frame(width: 48, height: 42)
                             .contentShape(Rectangle())
                     }
@@ -1609,14 +1662,14 @@ struct NowPlayingBar: View {
 
                     LiquidButton(id: "next", coordinator: melt) { store.playNext() } label: {
                         Image(systemName: "forward.end.fill")
-                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: .medium))
+                            .font(.system(size: isCompactLandscape ? 17 : 16, weight: theme.iconWeight ?? .medium))
                             .frame(width: 44, height: 40)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("下一首")
                 }
                 .buttonStyle(.plain)
-                .foregroundColor(.white)
+                .foregroundColor(theme.foreground)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, isCompactLandscape ? 3 : 0)
                 .offset(y: isCompactLandscape ? -1 : 0)
@@ -1626,7 +1679,7 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 0 : 8)
         .padding(.bottom, isCompactLandscape ? 0 : 8)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22, clearRefraction: true) }
+        .background { GlassBarBackground(radius: isCompactLandscape ? 20 : 22, clearRefraction: true, themed: true) }
         .borderBeam(.md, colorVariant: .colorful, theme: .dark, active: glowActive,
                     borderRadius: isCompactLandscape ? 20.0 : 22.0, strength: 1.0,
                     tuning: BeamTuning(strokeOpacity: 1.6, innerOpacity: 1.4, bloomOpacity: 1.6,
@@ -1676,13 +1729,13 @@ struct NowPlayingBar: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(song.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(theme.font(size: 15, weight: .semibold))
                     .lineLimit(1)
-                    .foregroundColor(.white)
+                    .foregroundColor(theme.foreground)
                 Text(song.artist)
-                    .font(.caption)
+                    .font(theme.font(size: 12))
                     .lineLimit(1)
-                    .foregroundColor(.white.opacity(0.55))
+                    .foregroundColor(theme.foreground.opacity(0.55))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1692,8 +1745,14 @@ struct NowPlayingBar: View {
                                  longPressAction: { cycleModeWithToast() },
                                  calmPress: true) { player.toggle() } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 25, weight: .semibold))
-                    .foregroundColor(.white)
+                    .font(.system(size: 25, weight: theme.iconWeight ?? .semibold))
+                    .foregroundColor(theme.playIcon)
+                    .background {
+                        if let playBackground = theme.playBackground {
+                            Circle().fill(playBackground)
+                                .frame(width: 42, height: 42)
+                        }
+                    }
                     .frame(width: 44, height: 46)
                     .contentShape(Rectangle())
             }
@@ -1705,8 +1764,8 @@ struct NowPlayingBar: View {
         .padding(.top, isCompactLandscape ? 7 : 12)
         .padding(.bottom, isCompactLandscape ? 10 : 15)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: 20, clearRefraction: true) }
-        .overlay(alignment: .bottom) { EdgeProgressControl(accentColor: store.remoteConfig.accentColor, duration: player.duration) }
+        .background { GlassBarBackground(radius: 20, clearRefraction: true, themed: true) }
+        .overlay(alignment: .bottom) { EdgeProgressControl(accentColor: progressAccent, foreground: theme.foreground, duration: player.duration) }
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -1723,13 +1782,13 @@ struct NowPlayingBar: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(song.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(theme.font(size: 15, weight: .semibold))
                     .lineLimit(1)
-                    .foregroundColor(.white)
+                    .foregroundColor(theme.foreground)
                 Text(song.artist)
-                    .font(.caption)
+                    .font(theme.font(size: 12))
                     .lineLimit(1)
-                    .foregroundColor(.white.opacity(0.55))
+                    .foregroundColor(theme.foreground.opacity(0.55))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1739,10 +1798,16 @@ struct NowPlayingBar: View {
             LiquidButton(id: "play", coordinator: melt, hapticStyle: .medium,
                                  longPressAction: { cycleModeWithToast() },
                                  calmPress: true) { player.toggle() } label: {
-                CapsuleProgressRing(accentColor: store.remoteConfig.accentColor, duration: player.duration) {
+                CapsuleProgressRing(accentColor: progressAccent, foreground: theme.foreground, trackOpacity: theme.isLightBackground ? 0.34 : 0.18, duration: player.duration) {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(.white)
+                        .font(.system(size: 20, weight: theme.iconWeight ?? .semibold))
+                        .foregroundColor(theme.playIcon)
+                        .background {
+                            if let playBackground = theme.playBackground {
+                                Circle().fill(playBackground)
+                                    .frame(width: 36, height: 36)
+                            }
+                        }
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
@@ -1754,7 +1819,7 @@ struct NowPlayingBar: View {
         .padding(8)
         .padding(.trailing, 4)
         .frame(maxWidth: barMaxWidth)
-        .background { GlassBarBackground(radius: 32, clearRefraction: true) }
+        .background { GlassBarBackground(radius: 32, clearRefraction: true, themed: true) }
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
@@ -1763,8 +1828,8 @@ struct NowPlayingBar: View {
                                  action: @escaping () -> Void) -> some View {
         LiquidButton(id: label, coordinator: melt, action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size, weight: .medium))
-                .foregroundColor(.white)
+                .font(.system(size: size, weight: theme.iconWeight ?? .medium))
+                .foregroundColor(theme.foreground)
                 .frame(width: width, height: 44)
                 .contentShape(Rectangle())
         }
@@ -1786,6 +1851,7 @@ struct NowPlayingBar: View {
 /// 不牵连播放栏本体、流光与轮播。视觉与原来完全一致。
 private struct GlassProgressRow: View {
     var accentColor: Color = .white
+    var foreground: Color = .white
     let isCompactLandscape: Bool
     let duration: Double
     @ObservedObject private var clock = AudioPlayer.shared.clock
@@ -1802,13 +1868,13 @@ private struct GlassProgressRow: View {
             HStack(spacing: 7) {
                 Text(NowPlayingBar.format(displayedTime))
                     .font(.system(size: 8, weight: .regular, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.58))
+                    .foregroundColor(foreground.opacity(0.58))
                     .fixedSize()
                 progressControl
                     .frame(maxWidth: .infinity)
                 Text(NowPlayingBar.format(duration))
                     .font(.system(size: 8, weight: .regular, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.58))
+                    .foregroundColor(foreground.opacity(0.58))
                     .fixedSize()
             }
             .frame(maxWidth: .infinity)
@@ -1818,14 +1884,14 @@ private struct GlassProgressRow: View {
             HStack(spacing: 8) {
                 Text(NowPlayingBar.format(displayedTime))
                     .font(.system(size: 9, weight: .regular, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.58))
+                    .foregroundColor(foreground.opacity(0.58))
                     .frame(width: 30, alignment: .leading)
                 progressControl
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 3)
                 Text(NowPlayingBar.format(duration))
                     .font(.system(size: 9, weight: .regular, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.58))
+                    .foregroundColor(foreground.opacity(0.58))
                     .frame(width: 30, alignment: .trailing)
             }
             .frame(maxWidth: .infinity)
@@ -1845,7 +1911,7 @@ private struct GlassProgressRow: View {
 
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.22))
+                    .fill(foreground.opacity(0.22))
                     .frame(height: trackHeight)
 
                 Capsule()
@@ -1853,7 +1919,7 @@ private struct GlassProgressRow: View {
                     .frame(width: max(2, thumbX), height: trackHeight)
 
                 Circle()
-                    .fill(Color.white)
+                    .fill(foreground)
                     .frame(width: isCompactLandscape ? 6 : 8, height: isCompactLandscape ? 6 : 8)
                     .position(x: min(max(thumbX, isCompactLandscape ? 3 : 4), max(width - (isCompactLandscape ? 3 : 4), isCompactLandscape ? 3 : 4)), y: controlHeight / 2)
             }
@@ -1890,6 +1956,7 @@ private struct GlassProgressRow: View {
 /// 黑胶样式贴在栏底边的进度，可拖动跳转。只观察进度时钟。
 private struct EdgeProgressControl: View {
     var accentColor: Color = .white
+    var foreground: Color = .white
     let duration: Double
     @ObservedObject private var clock = AudioPlayer.shared.clock
     @State private var isScrubbing = false
@@ -1905,7 +1972,7 @@ private struct EdgeProgressControl: View {
             let width = max(geometry.size.width, 1)
             let progress = min(max(displayedTime / total, 0), 1)
             ZStack(alignment: .bottomLeading) {
-                Rectangle().fill(Color.white.opacity(0.14)).frame(height: 3)
+                Rectangle().fill(foreground.opacity(0.14)).frame(height: 3)
                 Rectangle()
                     .fill(accentColor)
                     .frame(width: width * progress, height: 3)
@@ -1942,6 +2009,9 @@ private struct EdgeProgressControl: View {
 /// 悬浮胶囊的环形进度+播放按钮:环只观察进度时钟。
 private struct CapsuleProgressRing<Content: View>: View {
     var accentColor: Color = .white
+    var foreground: Color = .white
+    /// 浅底上轨道加深才看得清;默认 0.18 与原来一致。
+    var trackOpacity: Double = 0.18
     let duration: Double
     @ViewBuilder let content: () -> Content
     @ObservedObject private var clock = AudioPlayer.shared.clock
@@ -1951,7 +2021,7 @@ private struct CapsuleProgressRing<Content: View>: View {
         let displayedTime = min(max(clock.currentTime, 0), total)
         ZStack {
             Circle()
-                .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
+                .stroke(foreground.opacity(trackOpacity), lineWidth: 2.5)
             Circle()
                 .trim(from: 0, to: min(max(displayedTime / total, 0), 1))
                 .stroke(accentColor,

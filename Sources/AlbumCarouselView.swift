@@ -485,12 +485,12 @@ final class CoverCache {
     /// 经下载池去重、后台解码，不再下载/解码原图。
     func load(_ key: String) async -> UIImage? {
         if let image = cached(key) { return image }
-        // 中心先显本地 520（CardCover 已处理），800 优先统一域名
-        // 网关、旧备用兜底（library 只认备用机，不走旧主力；
-        // 进 URLCache 300MB 最近使用），都不可达再回退网易云 CDN。
-        // 先查 URLCache；未命中走无缓存 session 拉，成功才手动入
-        // URLCache，避免 404（服务器还没备好）被缓存后长期挡住重试。
-        var data: Data?
+        // 混合最快版:800 手机直连网易云 CDN 优先并行本地缓存,
+        // 不等 InstaBox(唤醒慢);直连失败才回退服务器封面(仅 owner)。
+        let displayKey = sizedCoverURL(for: key, pixelSize: 800)
+        var data = await CoverDataPool.shared.data(
+            for: displayKey, useURLCache: true)
+        if data == nil {
         for backupKey in LibrarySyncService.coverURLStrings(
             coverUrl: key, pixelSize: 800) {
             if let backupURL = URL(string: backupKey),
@@ -503,23 +503,9 @@ final class CoverCache {
             if let downloaded = await CoverDataPool.shared.data(
                 for: backupKey, useURLCache: false) {
                 data = downloaded
-                if let backupURL = URL(string: backupKey),
-                   let response = HTTPURLResponse(
-                       url: backupURL, statusCode: 200,
-                       httpVersion: "HTTP/1.1",
-                       headerFields: ["Content-Type": "image/png"]) {
-                    URLCache.shared.storeCachedResponse(
-                        CachedURLResponse(
-                            response: response, data: downloaded),
-                        for: URLRequest(url: backupURL))
-                }
                 break
             }
         }
-        if data == nil {
-            let displayKey = sizedCoverURL(for: key, pixelSize: 800)
-            data = await CoverDataPool.shared.data(
-                for: displayKey, useURLCache: true)
         }
         guard let data else { return nil }
         let image = await Self.decode(data: data, maxPixelSize: 800)
@@ -811,6 +797,7 @@ struct AlbumCarouselView: View {
     /// 双击切换歌词时通知上层,避免同一次双击又触发沉浸 UI 切换。
     var onLyricsToggle: () -> Void = {}
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var themeManager = ThemeManager.shared
     /// 只订阅 isPlaying(标题显隐用):不整体观察 player,播放进度
     /// 每 0.5 秒发布不会牵连轮播 15 张卡重绘。
     @State private var isPlaying = AudioPlayer.shared.isPlaying
@@ -930,9 +917,13 @@ struct AlbumCarouselView: View {
                         cardView(i: i, layoutSize: layoutSize)
                     }
 
+                    // 左右边缘渐隐跟随主题背景色:默认纯黑与原来一致,
+                    // 浅色主题渐隐到背景色,不再是深色竖条暗角。
+                    let edgeColor = themeManager.current.isDefault
+                        ? Color.black : themeManager.current.backgroundColor
                     HStack(spacing: 0) {
                         LinearGradient(
-                            colors: [.black.opacity(0.92), .black.opacity(0.58), .clear],
+                            colors: [edgeColor.opacity(0.92), edgeColor.opacity(0.58), .clear],
                             startPoint: .leading,
                             endPoint: .trailing
                         )
@@ -941,7 +932,7 @@ struct AlbumCarouselView: View {
                         Spacer(minLength: 0)
 
                         LinearGradient(
-                            colors: [.clear, .black.opacity(0.58), .black.opacity(0.92)],
+                            colors: [.clear, edgeColor.opacity(0.58), edgeColor.opacity(0.92)],
                             startPoint: .leading,
                             endPoint: .trailing
                         )
@@ -1196,23 +1187,29 @@ struct AlbumCarouselView: View {
         // A 方案:歌词状态侧卡只降亮度(黑色罩层)不降不透明度,
         // 封面保持实心变暗,不透出背景互相透叠;非歌词状态不变。
         let lyricsSideDim: CGFloat = (showLyrics && !isCenterCard) ? 0.55 : 0
-        let effectiveDim: CGFloat = max(dim, lyricsSideDim)
+        // 浅色背景下黑色压暗罩会让两侧封面发灰:非歌词状态压暗
+        // 减半、饱和保留更多;歌词状态中心纯黑,侧卡压暗保持原样。
+        let isLightTheme = themeManager.current.isLightBackground
+        let dimScale: CGFloat = (isLightTheme && !showLyrics) ? 0.45 : 1
+        let effectiveDim: CGFloat = max(dim * dimScale, lyricsSideDim)
+        let effectiveSaturation: CGFloat = isLightTheme && !showLyrics
+            ? max(0.82, saturation) : saturation
 
         CardCover(key: albums[i].coverUrl, isCenter: isCenterCard) { coverImage in
         ZStack(alignment: .top) {
             // 主封面
             CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .saturation(saturation)
+                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
+                .saturation(effectiveSaturation)
                 .brightness(-Double(effectiveDim) * 0.10)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12)
+                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
                         .fill(Color.black.opacity(effectiveDim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12)
+                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
                         .fill(
                             LinearGradient(
                                 colors: [
@@ -1227,7 +1224,7 @@ struct AlbumCarouselView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
                                 colors: [.white.opacity(0.045 + 0.105 * near), .white.opacity(0.008)],
@@ -1238,7 +1235,8 @@ struct AlbumCarouselView: View {
                         )
                         .allowsHitTesting(false)
                 }
-                .shadow(color: .black.opacity(layout.shadowDark),
+                .shadow(color: .black.opacity(
+                            layout.shadowDark * (isLightTheme ? 0.45 : 1)),
                         radius: CGFloat(15 + 13 * near),
                         x: 0,
                         y: CGFloat(8 + 8 * near))
@@ -1279,7 +1277,7 @@ struct AlbumCarouselView: View {
                                    startPoint: .top, endPoint: .bottom)
                 }
                 .frame(width: cardSize, height: cardSize, alignment: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
                 // 滑动浏览时标题强制可见(界面已自动隐藏也一样),停稳后沉浸态再淡出。
                 .opacity(near * captionVisibility
                          * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
@@ -1298,21 +1296,36 @@ struct AlbumCarouselView: View {
                 .clipped()
                 // 地板倒影:紧贴封面底边(gap=0)连成反光地板,
                 // 上沿方角与封面底无缝衔接,只有下角圆角;整体压暗。
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 12,
-                                                  bottomTrailingRadius: 12, topTrailingRadius: 0))
-                .saturation(max(0.72, saturation * 0.90))
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: themeManager.current.coverCornerRadius,
+                                                  bottomTrailingRadius: themeManager.current.coverCornerRadius, topTrailingRadius: 0))
+                .saturation(isLightTheme && !showLyrics
+                            ? max(0.85, effectiveSaturation * 0.95)
+                            : max(0.72, saturation * 0.90))
                 // 歌词状态两侧倒影以亮度压暗为主(与主封面 A 方案协调),
                 // 不再靠大幅降不透明度;倒影本身的地板渐隐保留。
-                .brightness(-0.06 - Double(effectiveDim) * 0.06
+                .brightness((isLightTheme && !showLyrics ? -0.02 : -0.06)
+                            - Double(effectiveDim) * 0.06
                             - ((showLyrics && !isCenterCard) ? 0.30 : 0))
-                .contrast(1.06)
-                .blur(radius: min(0.35, 0.10 + af * 0.08))
+                .contrast(isLightTheme && !showLyrics ? 1.0 : 1.06)
+                .blur(radius: isLightTheme && !showLyrics
+                      ? min(0.8, 0.35 + af * 0.12)
+                      : min(0.35, 0.10 + af * 0.08))
                 // 歌词状态:中心倒影完全去掉,两侧倒影保留变暗;切回封面恢复。
-                .opacity(max(0.16, 0.58 - Double(af) * 0.09) * (reflectionVisible ? 1 : 0)
+                // 浅底上倒影不透明度降低、渐隐提前,避免半透明
+                // 矩形硬边;默认/深色主题数值与原来完全一致。
+                .opacity((isLightTheme && !showLyrics
+                          ? max(0.08, 0.34 - Double(af) * 0.06)
+                          : max(0.16, 0.58 - Double(af) * 0.09))
+                         * (reflectionVisible ? 1 : 0)
                          * (showLyrics ? (isCenterCard ? 0 : 0.75) : 1))
                 .mask {
                     LinearGradient(
-                        stops: [
+                        stops: isLightTheme && !showLyrics ? [
+                            .init(color: .black.opacity(0.85), location: 0.0),
+                            .init(color: .black.opacity(0.45), location: 0.30),
+                            .init(color: .black.opacity(0.15), location: 0.62),
+                            .init(color: .clear, location: 0.92)
+                        ] : [
                             .init(color: .black, location: 0.0),
                             .init(color: .black.opacity(0.92), location: 0.18),
                             .init(color: .black.opacity(0.55), location: 0.45),

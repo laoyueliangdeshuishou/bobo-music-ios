@@ -63,6 +63,8 @@ final class LyricsService {
             timeout: 10) else { return .none }
         if (res["nolyric"] as? Bool) == true { return .none }
         let lrc = (res["lrc"] as? [String: Any])?["lyric"] as? String ?? ""
+        // 非 owner 开缓存:网易云歌词只落本地(服务内按模式门禁)。
+        LibrarySyncService.shared.saveLocalLyrics(songID: id, text: lrc)
         let lines = Self.parseLRC(lrc)
         if !lines.isEmpty { return .synced(lines) }
         // 无时间轴时退回纯文本（去掉时间标签后的非空行）。
@@ -176,6 +178,7 @@ struct LyricsView: View {
     var onClose: () -> Void
 
     @ObservedObject private var clock = AudioPlayer.shared.clock
+    @ObservedObject private var themeManager = ThemeManager.shared
     @State private var state: LyricsState = .loading
     @State private var lastManualScroll = Date.distantPast
     /// 点行 seek 与双击切回消歧：单击延迟 0.32 秒待确认不是双击，
@@ -186,7 +189,7 @@ struct LyricsView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
             .mask {
                 LinearGradient(
                     stops: [
@@ -235,10 +238,12 @@ struct LyricsView: View {
         case .loading:
             VStack(spacing: 12) {
                 ProgressView()
-                    .tint(Color(red: 0.82, green: 1.0, blue: 0.01))
+                    .tint(themeManager.current.isDefault
+                          ? Color(red: 0.82, green: 1.0, blue: 0.01)
+                          : themeManager.current.accent)
                 Text("正在加载歌词…")
                     .font(.footnote)
-                    .foregroundColor(.white.opacity(0.6))
+                    .foregroundColor(themeManager.current.foreground.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -247,10 +252,10 @@ struct LyricsView: View {
             VStack(spacing: 12) {
                 Image(systemName: "music.note")
                     .font(.system(size: 32, weight: .light))
-                    .foregroundColor(.white.opacity(0.4))
+                    .foregroundColor(themeManager.current.foreground.opacity(0.4))
                 Text("暂无歌词")
                     .font(.footnote)
-                    .foregroundColor(.white.opacity(0.6))
+                    .foregroundColor(themeManager.current.foreground.opacity(0.6))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
@@ -258,8 +263,8 @@ struct LyricsView: View {
         case .plain(let text):
             ScrollView {
                 Text(text)
-                    .font(.system(size: 15))
-                    .foregroundColor(.white.opacity(0.85))
+                    .font(themeManager.current.font(size: 15))
+                    .foregroundColor(themeManager.current.foreground.opacity(0.85))
                     .lineSpacing(7)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
@@ -295,10 +300,12 @@ struct LyricsView: View {
                 LazyVStack(alignment: .center, spacing: 14) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
                         Text(line.text)
-                            .font(.system(size: i == current ? 20 : 15,
-                                          weight: i == current ? .bold : .regular))
+                            .font(themeManager.current.font(
+                                size: i == current ? 20 : 15,
+                                weight: i == current ? .bold : .regular))
                             .foregroundColor(i == current
-                                ? .white : .white.opacity(0.45))
+                                ? themeManager.current.lyricHighlight
+                                : themeManager.current.foreground.opacity(0.45))
                             .lineSpacing(3)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
