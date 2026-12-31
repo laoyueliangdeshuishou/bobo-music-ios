@@ -157,6 +157,14 @@ final class AudioPlayer: ObservableObject {
         try? session.setActive(true, options: .notifyOthersOnDeactivation)
     }
 
+    /// 仅停止路径释放音频会话：通知其他 App 可恢复播放，并让系统
+    /// 撤下本 App 的 Now Playing 条目。暂停不释放（锁屏条目与
+    /// 续播意图都要保留），故 pause()/中断路径绝不调用这里。
+    private func deactivateSession() {
+        try? AVAudioSession.sharedInstance().setActive(
+            false, options: .notifyOthersOnDeactivation)
+    }
+
     /// 定时发布播放进度,供播放栏进度条使用
     private func setupTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
@@ -504,8 +512,9 @@ final class AudioPlayer: ObservableObject {
         Task {
             guard let img = await CoverCache.shared.load(coverUrl) else { return }
             // 歌已经切走就不再写入，避免旧封面覆盖新歌
-            guard self.nowPlayingKey == key else { return }
-            var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            guard self.nowPlayingKey == key, !self.isStopped,
+                  var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo
+            else { return }
             cur[MPMediaItemPropertyArtwork] = Self.artwork(img)
             MPNowPlayingInfoCenter.default().nowPlayingInfo = cur
         }
@@ -516,9 +525,11 @@ final class AudioPlayer: ObservableObject {
     /// 直接用它回滚会让锁屏进度跳回开头、暂停中的旧歌也显示为播放中，
     /// 故补回总时长并按实际进度/播放状态刷新一次。
     func restoreNowPlaying(title: String, artist: String, album: String, coverUrl: String) {
+        // 已停止时不复活锁屏条目（回滚只发生在旧歌仍在播/暂停时）。
+        guard !isStopped else { return }
         setNowPlaying(title: title, artist: artist, album: album, coverUrl: coverUrl)
-        if duration.isFinite, duration > 0 {
-            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        if duration.isFinite, duration > 0,
+           var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             info[MPMediaItemPropertyPlaybackDuration] = duration
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
@@ -530,7 +541,11 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func refreshNowPlayingState() {
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        // stop 已清条目后绝不以空字典重建：只有进度/速率的空白
+        // 条目会在锁屏复活。无条目或已停止时直接返回。
+        guard !isStopped,
+              var info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        else { return }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentSeconds
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -550,12 +565,15 @@ final class AudioPlayer: ObservableObject {
                 let seconds = loadedDuration.seconds
                 guard seconds.isFinite, seconds > 0 else { return }
                 self.duration = seconds
-                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                self.durationTimeoutTask?.cancel()
+                self.durationTimeoutTask = nil
+                // 时长迟到时条目可能已被 stop 清掉，不以空字典复活。
+                guard !self.isStopped,
+                      var info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+                else { return }
                 info[MPMediaItemPropertyPlaybackDuration] = seconds
                 info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-                self.durationTimeoutTask?.cancel()
-                self.durationTimeoutTask = nil
             } catch {
                 // 只清理仍属于当前播放项的超时任务，避免旧任务影响新歌曲。
                 guard !Task.isCancelled,
@@ -1111,6 +1129,9 @@ final class AudioPlayer: ObservableObject {
         onPauseOrStop?()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
+        // 停止才释放会话（暂停不释放）：否则其他 App 被压住不恢复，
+        // 系统也可能保留/复活本 App 的空白 Now Playing 条目。
+        deactivateSession()
         endTransition()
     }
 
