@@ -529,7 +529,7 @@ final class NeteasePlayReporter {
         let digest = md5Hex("nobody\(apiPath)use\(json)md5forencrypt")
         let text = "\(apiPath)-36cd479b6b5-\(json)-36cd479b6b5-\(digest)"
         guard let textData = text.data(using: .utf8) else { return nil }
-        let keyData = Data("e82ckenh8dichen8".utf8)
+        let keyData = Data(NeteaseAPIKeys.eapiKey.utf8)
         var out = [UInt8](repeating: 0, count: textData.count + kCCBlockSizeAES128)
         var outLen = 0
         let status = textData.withUnsafeBytes { tPtr in

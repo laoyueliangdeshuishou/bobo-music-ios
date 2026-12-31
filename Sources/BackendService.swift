@@ -369,13 +369,15 @@ extension Color {
 /// library 请求只认备用机（网关 → 旧备用，绝不走旧主力）。
 /// 设计原则：所有请求失败静默，播放永远不依赖后端。
 enum BackendService {
+    // 后端域名单一定义处（体检38）：LibrarySync 等一律引用此处，
+    // 不再各写一份字面量。nonisolated 供任意隔离域读取。
     /// 统一域名网关（专属后端域名）。
-    static let gatewayBaseURL = URL(string: "https://ihor.cc.cd")!
+    nonisolated static let gatewayBaseURL = URL(string: "https://ihor.cc.cd")!
     /// 旧主力后端（Uppcoder Spark），仅网关不可达时 fallback。
-    static let legacyPrimaryBaseURL = URL(
+    nonisolated static let legacyPrimaryBaseURL = URL(
         string: "https://vyjemfb8-express-my-first-app.apps-5.websson.cloud")!
     /// 旧备用后端（InstaBox，歌词/封面库所在机）。
-    static let legacyBackupBaseURL = URL(
+    nonisolated static let legacyBackupBaseURL = URL(
         string: "https://8787-agrjzewqxkuglos75h7emni7o4.instabox.tech")!
 
     /// 普通接口候选顺序：网关 → 旧主力 → 旧备用。
