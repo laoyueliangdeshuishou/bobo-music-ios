@@ -114,12 +114,14 @@ struct LoginView: View {
             }
             HStack(spacing: 8) {
                 // 关闭设置页即强制刷新歌单(见 ContentView onChange showLogin)。
-                Button("刷新歌单") { dismiss() }
-                    .frame(maxWidth: .infinity)
+                Button { dismiss() } label: {
+                    Text("刷新歌单").frame(maxWidth: .infinity)
+                }
                     .padding(.vertical, 9)
                     .modifier(SettingsProminentButton())
-                Button("退出登录") { showLogoutConfirmation = true }
-                    .frame(maxWidth: .infinity)
+                Button { showLogoutConfirmation = true } label: {
+                    Text("退出登录").frame(maxWidth: .infinity)
+                }
                     .padding(.vertical, 9)
                     .modifier(SettingsProminentButton())
             }
@@ -170,7 +172,7 @@ struct LoginView: View {
             .padding(.vertical, 10)
         }
         .font(.system(size: 15, weight: .medium))
-        .tint(.white)
+        .tint(Color(white: 0.62))
         .foregroundColor(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -264,6 +266,7 @@ private struct SettingsProminentButton: ViewModifier {
             content
                 .buttonStyle(.glassProminent)
                 .tint(.white)
+                .foregroundColor(.black)
         } else {
             content
                 .buttonStyle(.plain)
