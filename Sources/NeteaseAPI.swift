@@ -13,8 +13,9 @@ enum APIError: Error, LocalizedError {
             return m
         case .sessionExpired:
             return "登录已过期，请重新登录"
-        case .business(let code, let message):
-            if let message, !message.isEmpty { return "\(message)（\(code)）" }
+        case .business(let code, _):
+            // 服务端 message 是响应原文，不进界面（可能含账号/
+            // 风控细节）；只给通用文案+业务码。
             return "接口返回错误（\(code)）"
         }
     }
@@ -169,8 +170,10 @@ final class NeteaseAPI {
             }
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            let raw = String((String(data: data, encoding: .utf8) ?? "(空)").prefix(120))
-            throw APIError.failed("无法解析响应: \(raw)")
+            // 响应原文（网关错误页/风控页可能含敏感内容）不进
+            // 错误提示、不落日志；只给通用文案。前缀保持
+            // 「无法解析响应」，登录瞬时错误判定靠它识别。
+            throw APIError.failed("无法解析响应，请稍后再试")
         }
         if !allowNon200Code {
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
