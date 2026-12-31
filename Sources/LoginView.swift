@@ -9,7 +9,6 @@ struct LoginView: View {
     @StateObject private var model = QRLoginModel()
     @ObservedObject private var librarySync = LibrarySyncService.shared
     @State private var showLogoutConfirmation = false
-    @Namespace private var styleSegmentNamespace
 
     var body: some View {
         NavigationStack {
@@ -139,49 +138,27 @@ struct LoginView: View {
     private var functionsCard: some View {
         VStack(spacing: 0) {
             Toggle("锁定横屏模式", isOn: $store.autoLandscapePlayback)
+                .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
             Toggle("自动隐藏界面", isOn: $store.autoHideLandscapeUI)
+                .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
             Toggle("暂停时隐藏界面", isOn: $store.hideUIWhenPaused)
+                .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
             Toggle("播放光效", isOn: $store.playbackGlowEnabled)
+                .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
             VStack(alignment: .leading, spacing: 8) {
                 Text("播放栏样式")
                     .font(.system(size: 15, weight: .medium))
-                HStack(spacing: 3) {
+                Picker("播放栏样式", selection: $store.playerBarStyle) {
                     ForEach(PlayerBarStyle.allCases, id: \.self) { style in
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.30)) {
-                                store.playerBarStyle = style
-                            }
-                        } label: {
-                            Text(style.title)
-                                .font(.system(size: 12, weight: store.playerBarStyle == style ? .semibold : .regular))
-                                .foregroundColor(store.playerBarStyle == style ? .black : .white.opacity(0.75))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .background {
-                                    if store.playerBarStyle == style {
-                                        Capsule().fill(
-                                            LinearGradient(colors: [.white.opacity(0.92), .white.opacity(0.62)],
-                                                           startPoint: .top, endPoint: .bottom))
-                                            .matchedGeometryEffect(
-                                                id: "styleSegmentThumb",
-                                                in: styleSegmentNamespace)
-                                    }
-                                }
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
+                        Text(style.title).tag(style)
                     }
                 }
-                .padding(3)
-                .background {
-                    Capsule().fill(Color.white.opacity(0.10))
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.8))
-                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
             .padding(.vertical, 10)
             Divider().overlay(Color.white.opacity(0.13))
@@ -196,7 +173,8 @@ struct LoginView: View {
             }
             .padding(.vertical, 10)
         }
-        .toggleStyle(LiquidGlassToggleStyle())
+        .font(.system(size: 15, weight: .medium))
+        .tint(Color(red: 0.49, green: 0.36, blue: 1.0))
         .foregroundColor(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -279,59 +257,6 @@ struct LoginView: View {
             }
         }
         model.start(onSuccess: success)
-    }
-}
-
-/// C3 slim liquid-glass switch: 48x24 flat track, glowing edge when on.
-private struct LiquidGlassToggleStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 16) {
-            configuration.label
-                .font(.system(size: 15, weight: .medium))
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.28)) {
-                    configuration.isOn.toggle()
-                }
-            } label: {
-                ZStack {
-                    Capsule()
-                        .fill(Color.white.opacity(configuration.isOn ? 0.24 : 0.07))
-                        .overlay {
-                            Capsule().strokeBorder(
-                                Color.white.opacity(configuration.isOn ? 0.65 : 0.20),
-                                lineWidth: 1
-                            )
-                        }
-                        .shadow(color: .white.opacity(configuration.isOn ? 0.25 : 0),
-                                radius: 6, x: 0, y: 0)
-
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [.white, Color(white: 0.82)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .shadow(color: .black.opacity(0.40), radius: 3, x: 0, y: 1)
-                        .frame(width: 20, height: 20)
-                        .offset(x: configuration.isOn ? 12 : -12)
-                }
-                .frame(width: 48, height: 24)
-                .frame(width: 56, height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("设置开关")
-            .accessibilityValue(configuration.isOn ? "开启" : "关闭")
-            .accessibilityAddTraits(.isButton)
-        }
-        .frame(minHeight: 42)
-        .animation(.easeInOut(duration: 0.28), value: configuration.isOn)
     }
 }
 
