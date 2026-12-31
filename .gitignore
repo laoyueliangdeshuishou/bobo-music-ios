@@ -1,0 +1,15 @@
+# Xcode / SwiftPM
+DerivedData/
+.build/
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcshareddata/swiftpm/
+# XcodeGen 生成物（project.yml 为源，CI 现生成）
+*.xcodeproj/
+# 打包产物
+*.ipa
+*.dSYM.zip
+build/
+# 系统与编辑器
+.DS_Store
+*.swp
