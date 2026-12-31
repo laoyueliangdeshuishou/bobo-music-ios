@@ -548,7 +548,7 @@ final class LibrarySyncService: ObservableObject {
             index += batch.count
             guard let json = await postJSON(
                 path: "/api/v1/library/lyrics/bundle",
-                payload: ["ids": batch]) else {
+                payload: ["ids": batch], maxBytes: 16 << 20) else {
                 continue // 单批失败不拖垮整轮，下次同步再补
             }
             // 空文本不落盘、不记 manifest、不计进度：服务器后续
@@ -718,7 +718,8 @@ final class LibrarySyncService: ObservableObject {
     /// POST JSON：网关优先、旧备用兜底（library 只认备用，不走旧主力）。
     /// 非 2xx/传输失败/非 JSON 换下一个候选，全失败 nil（静默容错）。
     /// 网关短超时（15 秒）不拖同步，备用给足 60 秒等唤醒。
-    private func postJSON(path: String, payload: [String: Any]) async -> Any? {
+    private func postJSON(path: String, payload: [String: Any],
+                          maxBytes: Int = 4 << 20) async -> Any? {
         guard let body = try? JSONSerialization.data(withJSONObject: payload)
         else { return nil }
         for (index, base) in Self.candidateBaseURLs.enumerated() {
@@ -734,7 +735,7 @@ final class LibrarySyncService: ObservableObject {
             // library 域名/路径才带，没存不带）。
             PairingCodeStore.applyToken(to: &request)
             guard let (data, response) = try? await Self.session.data(
-                    for: request),
+                    for: request, maxBytes: maxBytes),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
                   !data.isEmpty,
@@ -752,7 +753,8 @@ final class LibrarySyncService: ObservableObject {
         // 同一入口也下网易云 CDN 直连封面：applyToken 门禁只认
         // library 域名/路径，CDN 请求不会带配对码头。
         PairingCodeStore.applyToken(to: &request)
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await session.data(
+                    for: request, maxBytes: 4 << 20),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               !data.isEmpty else { return nil }

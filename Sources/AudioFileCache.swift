@@ -376,7 +376,11 @@ actor AudioFileCache {
             excluding: job.key)
         var stagingURL: URL?
         do {
-            let (downloadURL, response) = try await URLSession.shared.download(from: job.audioURL)
+            let cap = min(Int64(256 << 20),
+                          max(Int64(64 << 20),
+                              Self.estimatedBytes(for: job) * 2))
+            let (downloadURL, response) = try await CappedDownloader(
+                maxBytes: cap).download(from: job.audioURL)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
                   !Task.isCancelled,

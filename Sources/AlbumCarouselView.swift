@@ -161,7 +161,8 @@ private actor CoverDataPool {
         // CDN 请求门禁不通过、绝不带头（见 PairingCodeStore）。
         PairingCodeStore.applyToken(to: &request)
         let session = useURLCache ? Self.cachedSession : Self.noDiskCacheSession
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await session.data(
+                    for: request, maxBytes: useURLCache ? 8 << 20 : 4 << 20),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               !data.isEmpty else { return nil }
@@ -616,7 +617,8 @@ final class CoverCache {
         // CDN 请求门禁不通过、绝不带头（见 PairingCodeStore）。
         PairingCodeStore.applyToken(to: &request)
         guard !Task.isCancelled,
-              let (data, response) = try? await CoverDataPool.noDiskCacheSession.data(for: request),
+              let (data, response) = try? await CoverDataPool.noDiskCacheSession.data(
+                    for: request, maxBytes: 4 << 20),
               !Task.isCancelled,
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),

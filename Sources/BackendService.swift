@@ -336,7 +336,7 @@ enum BackendService {
             request.timeoutInterval = 3
             request.cachePolicy = .reloadIgnoringLocalCacheData
             guard let (data, response) = try? await Self.guardedSession.data(
-                    for: request),
+                    for: request, maxBytes: 512 << 10),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let config = try? JSONDecoder().decode(
                     RemoteConfig.self, from: data) else {

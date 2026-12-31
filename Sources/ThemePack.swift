@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import CryptoKit
 import ZIPFoundation
+import ImageIO
 
 // MARK: - 可下载主题皮肤包
 //
@@ -434,6 +435,14 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
                     didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        // 下载中截断：超包上限立刻取消，不等下完填磁盘/内存。
+        if totalBytesWritten > ThemePackValidator.maxZipBytes
+            || totalBytesExpectedToWrite
+                > ThemePackValidator.maxZipBytes {
+            downloadTask.cancel()
+            finish(.failure(ThemePackError.sizeMismatch))
+            return
+        }
         guard totalBytesExpectedToWrite > 0 else { return }
         onProgress(Double(totalBytesWritten)
                    / Double(totalBytesExpectedToWrite))
@@ -751,7 +760,7 @@ final class ThemeManager: ObservableObject {
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         let (data, response) = try await Self.guardedSession.data(
-            for: request)
+            for: request, maxBytes: 256 << 10)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let finalURL = response.url,
               Self.isAllowedThemeURL(finalURL) else {
@@ -772,11 +781,28 @@ final class ThemeManager: ObservableObject {
     private func resolve(manifest: ThemeManifest, dir: URL)
         -> ResolvedTheme {
         let v = ThemePackValidator.self
+        var imageCache: [String: UIImage] = [:]
         func loadImage(_ declared: String?) -> UIImage? {
             guard let declared, !declared.isEmpty else { return nil }
             let name = (declared as NSString).lastPathComponent
-            return UIImage(contentsOfFile:
-                dir.appendingPathComponent(name).path)
+            if let hit = imageCache[name] { return hit }
+            // 降采样到 2048 长边：不限像素的背景图整张解码可达
+            // 数百 MB，三张常驻必爆内存；全屏展示 2048 足够。
+            let url = dir.appendingPathComponent(name)
+            guard let source = CGImageSourceCreateWithURL(
+                    url as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2048,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                    source, 0, options as CFDictionary)
+            else { return nil }
+            let image = UIImage(cgImage: cg)
+            imageCache[name] = image
+            return image
         }
         let image = loadImage(manifest.background)
         let portraitImage = loadImage(manifest.backgroundPortrait)

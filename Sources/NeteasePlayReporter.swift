@@ -234,7 +234,7 @@ final class NeteasePlayReporter {
         // 网络异常时同一 payload 最多重试 3 次（短间隔）；拿到响应后按业务结果判定，不再重试。
         for attempt in 1...3 {
             do {
-                let (data, _) = try await Self.guardedSession.data(for: request)
+                let (data, _) = try await Self.guardedSession.data(for: request, maxBytes: 256 << 10)
                 guard isCurrentAccount(context.uid) else { return false }
                 guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       (object["code"] as? Int) == 200,
@@ -516,7 +516,7 @@ final class NeteasePlayReporter {
             forHTTPHeaderField: "Cookie"
         )
         request.httpBody = Data("params=\(params)".utf8)
-        guard let (data, _) = try? await Self.guardedSession.data(for: request),
+        guard let (data, _) = try? await Self.guardedSession.data(for: request, maxBytes: 256 << 10),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
         return (object["code"] as? Int) == 200

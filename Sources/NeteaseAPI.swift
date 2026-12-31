@@ -120,7 +120,8 @@ final class NeteaseAPI {
     /// - Parameter timeout: 单请求超时（秒），默认 15；取播放地址传更短，
     ///   喜欢列表详情等大/慢请求传更长，避免误杀。
     func post(path: String, body: [String: Any], allowNon200Code: Bool = false,
-              timeout: TimeInterval = 15) async throws -> [String: Any] {
+              timeout: TimeInterval = 15,
+              maxBytes: Int = 8 << 20) async throws -> [String: Any] {
         var comps = URLComponents()
         comps.scheme = "https"
         comps.host = "music.163.com"
@@ -147,7 +148,7 @@ final class NeteaseAPI {
         }.joined(separator: "&")
         req.httpBody = form.data(using: .utf8)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, maxBytes: maxBytes)
         // 手动收割 Set-Cookie 入共享存储:扫码 803 的 MUSIC_U 必须
         // 真正落进 HTTPCookieStorage,后续 isLoggedIn/persistSession
         // 才认得到。URLSession 本应自动存,但 cookie 的 domain/path/
@@ -267,7 +268,8 @@ final class NeteaseAPI {
 
         // 详情一次拉 1000 首，响应大、弱网慢，给 30 秒避免误杀。
         let r2 = try await post(path: "/v3/playlist/detail",
-                                body: ["id": lid, "n": 1000, "s": 0], timeout: 30)
+                                body: ["id": lid, "n": 1000, "s": 0], timeout: 30,
+                                maxBytes: 16 << 20)
         guard let playlist = r2["playlist"] as? [String: Any] else {
             throw APIError.failed("喜欢歌单详情缺失")
         }
@@ -288,7 +290,8 @@ final class NeteaseAPI {
             let chunk = Array(missing[start..<min(start + 500, missing.count)])
             start += 500
             let c = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
-            let r = try await post(path: "/v3/song/detail", body: ["c": c], timeout: 30)
+            let r = try await post(path: "/v3/song/detail", body: ["c": c],
+                                   timeout: 30, maxBytes: 16 << 20)
             for t in (r["songs"] as? [[String: Any]] ?? []) {
                 if let s = parseSong(t) { byId[s.id] = s }
             }

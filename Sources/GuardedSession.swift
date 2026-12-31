@@ -157,3 +157,90 @@ final class GuardedSession: NSObject, URLSessionDataDelegate,
         st.cont.resume(returning: (st.data, resp))
     }
 }
+
+/// 带大小上限与重定向策略的文件下载（音频缓存用）：超限取消，
+/// 失败走调用方现有清理路径。音频直链可能是 http，重定向
+/// 放行同 host 或网易云域名，其余不跟随。
+final class CappedDownloader: NSObject, URLSessionDownloadDelegate,
+    @unchecked Sendable {
+    private var continuation:
+        CheckedContinuation<(URL, URLResponse), Error>?
+    private var session: URLSession?
+    private let maxBytes: Int64
+
+    init(maxBytes: Int64) {
+        self.maxBytes = maxBytes
+    }
+
+    func download(from url: URL) async throws -> (URL, URLResponse) {
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            let session = URLSession(configuration: .default,
+                                     delegate: self, delegateQueue: nil)
+            self.session = session
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let from = task.originalRequest?.url,
+              let to = request.url,
+              to.host?.lowercased() == from.host?.lowercased()
+                || URLPolicy.host(to, isUnder: "126.net")
+                || URLPolicy.host(to, isUnder: "163.com"),
+              !URLPolicy.isPrivateHost(to.host ?? "") else {
+            completionHandler(nil)
+            return
+        }
+        var r = request
+        if to.host?.lowercased() != from.host?.lowercased() {
+            r.setValue(nil, forHTTPHeaderField: "Cookie")
+            r.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(r)
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > maxBytes
+            || totalBytesExpectedToWrite > maxBytes {
+            downloadTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession,
+                    downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard let response = downloadTask.response else {
+            finish(.failure(URLError(.badServerResponse)))
+            return
+        }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bobo-audio-\(UUID().uuidString).tmp")
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            finish(.success((dest, response)))
+        } catch {
+            finish(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error { finish(.failure(error)) }
+    }
+
+    private func finish(
+        _ result: Result<(URL, URLResponse), Error>) {
+        let cont = continuation
+        continuation = nil
+        session?.finishTasksAndInvalidate()
+        cont?.resume(with: result)
+    }
+}
