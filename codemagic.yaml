@@ -15,7 +15,8 @@ workflows:
         script: |
           #!/bin/bash
           set -e
-          BUILD_NUMBER=$((1000 + ${BUILD_NUMBER:-1}))
+          # 四线统一版本号：UTC epoch 分钟，跨线单调递增（原 1000+ 线内号会跨线降级）
+          BUILD_NUMBER=$(( $(date -u +%s) / 60 ))
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$CM_ENV"
           echo "APP_VERSION=1.0.$BUILD_NUMBER" >> "$CM_ENV"
           echo "Version: 1.0.$BUILD_NUMBER ($BUILD_NUMBER)"

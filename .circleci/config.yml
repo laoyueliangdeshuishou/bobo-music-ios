@@ -6,7 +6,7 @@
 #   CircleCI 额度也耗尽后，GitHub PR 构建超 10 分钟 -> Codemagic 接力。
 # 本线不随 push/PR 自动跑：workflow 仅在 pipeline parameter
 # manual_trigger=true 时运行，由监控 hook 经 CircleCI API 手动触发。
-# 版本号 1.0.(3000+CIRCLE_BUILD_NUM) 与其他线区分。
+# 版本号四线统一：1.0.(UTC epoch 分钟)，跨线单调递增不降级。
 version: 2.1
 
 parameters:
@@ -26,7 +26,7 @@ jobs:
           command: |
             set -ex
             APP_NAME=BOBO_MUSIC
-            BUILD_NUMBER=$((3000 + ${CIRCLE_BUILD_NUM:-1}))
+            BUILD_NUMBER=$(( $(date -u +%s) / 60 ))
             APP_VERSION="1.0.$BUILD_NUMBER"
             echo "Version: $APP_VERSION ($BUILD_NUMBER)"
             xcodebuild -version
