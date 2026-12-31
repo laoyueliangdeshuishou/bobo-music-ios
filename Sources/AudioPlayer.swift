@@ -88,6 +88,9 @@ final class AudioPlayer: ObservableObject {
     private var seekGeneration = 0
 
     var onTrackEnded: (() -> Void)?
+    /// 用户暂停/停止时通知 AppStore 作废待起播的查缓存/取址任务，
+    /// 避免地址迟到返回后覆盖暂停/停止意图抢播。
+    var onPauseOrStop: (() -> Void)?
     /// 起播后失败（item 失败/播到一半失败/看门狗超时）：与自然播完分开，
     /// 由 AppStore 计入自动连播失败上限后再决定跳歌或停播。
     var onPlaybackFailed: (() -> Void)?
@@ -990,6 +993,7 @@ final class AudioPlayer: ObservableObject {
         stopWatchdogTimer()
         player.pause()
         isPlaying = false
+        onPauseOrStop?()
         pausedAt = Date()
         pendingResumeAfterInterruption = false
         wasPlayingBeforeInterruption = false
@@ -1093,6 +1097,7 @@ final class AudioPlayer: ObservableObject {
         currentSourceIsLocalFile = false
         didRetryAfterLocalCacheFailure = false
         Task { await AudioFileCache.shared.clearActivePlayback() }
+        onPauseOrStop?()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         endTransition()

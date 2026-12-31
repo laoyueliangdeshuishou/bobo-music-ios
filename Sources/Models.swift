@@ -495,6 +495,10 @@ final class AppStore: ObservableObject {
     }
     /// 仅手动切歌递增；自然播放结束触发的自动连播不会改变此值。
     @Published private(set) var manualTrackChangeToken = 0
+    /// 播放意图代次：每次 play() 递增；查缓存/取址期间用户暂停、
+    /// 停止或新切歌都会使旧任务失效，地址回来时校验代次+歌曲 id
+    /// 才起播，避免暂停被迟到的起播覆盖、连切时旧任务抢播重启。
+    private var playbackIntentGeneration = 0
     /// 自动连播连续跳过无法播放歌曲的次数，成功起播或手动切歌清零；设上限防快速连跳失控。
     private var consecutiveAutoSkipFailures = 0
     enum TrackChangeOrigin { case manual, automatic }
@@ -506,6 +510,11 @@ final class AppStore: ObservableObject {
         }
         AudioPlayer.shared.onPreviousCommand = { [weak self] in
             self?.playPrevious()
+        }
+        // 取址期间暂停/停止（播放栏、锁屏、耳机拔出、登出停播）使
+        // 待起播任务失效：地址迟到返回时不再覆盖暂停/停止意图。
+        AudioPlayer.shared.onPauseOrStop = { [weak self] in
+            self?.playbackIntentGeneration += 1
         }
         // stop 后点播放（已无 currentItem）或长暂停/失败恢复：有当前
         // 歌曲就重拉地址、重建 item 并 seek 回快照位置续播；
@@ -692,6 +701,8 @@ final class AppStore: ObservableObject {
             manualTrackChangeToken += 1
             consecutiveAutoSkipFailures = 0
         }
+        playbackIntentGeneration += 1
+        let intentGeneration = playbackIntentGeneration
         // 快照切歌前的歌曲：手动切歌取址失败时回滚到它（仍在播/暂停中），
         // 避免界面与锁屏已是新歌、实际却还在播旧歌。token 防快速连切时
         // 旧任务的失败处理覆盖用户最新选择。
@@ -709,7 +720,8 @@ final class AppStore: ObservableObject {
             if let cached = await AudioFileCache.shared.cachedFileURL(
                 songID: song.id, expectedDuration: song.durationSeconds
             ) {
-                guard currentSong?.id == song.id else { return }
+                guard intentGeneration == playbackIntentGeneration,
+                      currentSong?.id == song.id else { return }
                 // 命中缓存不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
                 AudioPlayer.shared.play(
                     url: cached.url, trackID: song.id, quality: cached.quality,
@@ -717,10 +729,12 @@ final class AppStore: ObservableObject {
                 )
                 return
             }
-            guard currentSong?.id == song.id else { return }
+            guard intentGeneration == playbackIntentGeneration,
+                  currentSong?.id == song.id else { return }
             guard let source = await AudioPlayer.shared.address(for: song.id) else {
                 // 已被更新的切歌取代时不做任何回滚/停播，交给新任务处理。
-                guard currentSong?.id == song.id,
+                guard intentGeneration == playbackIntentGeneration,
+                      currentSong?.id == song.id,
                       trackChangeToken == manualTrackChangeToken else { return }
                 CoverPreloadCoordinator.shared.setPlaybackBusy(false)
                 // 自动连播到无版权/失效歌曲时跳过继续，避免静默停住；
@@ -752,7 +766,8 @@ final class AppStore: ObservableObject {
                 }
                 return
             }
-            guard currentSong?.id == song.id else { return }
+            guard intentGeneration == playbackIntentGeneration,
+                  currentSong?.id == song.id else { return }
             // 拿到地址不等于起播成功，不在此清零失败计数（见 onPlaybackStarted）。
             // 试听源可播但 cacheSourceURL 传 nil 不入整曲缓存；
             // 非试听以实际码率为 quality 入缓存。
@@ -825,6 +840,9 @@ final class AppStore: ObservableObject {
         guard let cur = currentSong,
               let i = queue.firstIndex(where: { $0.id == cur.id }) else { return }
         if AudioPlayer.shared.currentSeconds > 3 || i == 0 {
+            // 回到本曲开头视为新意图：作废可能在途的取址任务，
+            // 避免它迟到返回后抢播覆盖本次操作。
+            playbackIntentGeneration += 1
             AudioPlayer.shared.seek(to: 0)
             AudioPlayer.shared.resume()
             return
