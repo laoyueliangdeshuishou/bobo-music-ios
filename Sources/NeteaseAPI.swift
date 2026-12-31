@@ -240,14 +240,22 @@ final class NeteaseAPI {
         // 搜索接口的 id 可能以 NSNumber 形态返回,与喜欢列表统一兼容。
         guard let id = (t["id"] as? Int) ?? (t["id"] as? NSNumber)?.intValue,
               let name = t["name"] as? String else { return nil }
-        let ar = (t["ar"] as? [[String: Any]])?.first
+        // 多歌手全名（数据层）：ar/artists 全部歌手按接口顺序
+        // 以「 / 」连接，不再只取第一个。界面各处歌手行本就是
+        // 单行截断，长名不会挤布局（是否要滚动/展开待预览拍板）。
+        let artistDicts = (t["ar"] as? [[String: Any]])
+            ?? (t["artists"] as? [[String: Any]]) ?? []
+        let artistNames = artistDicts
+            .compactMap { $0["name"] as? String }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         let al = t["al"] as? [String: Any]
         // dt 为歌曲时长（毫秒）；缺失/非正时为 nil，缓存时长校验放行。
         let dtMs = (t["dt"] as? Int) ?? (t["dt"] as? NSNumber)?.intValue ?? 0
         return NeteaseSong(
             id:            id,
             name:          name,
-            artist:        ar?["name"]   as? String ?? "",
+            artist:        artistNames.joined(separator: " / "),
             albumId:       (al?["id"] as? Int) ?? (al?["id"] as? NSNumber)?.intValue ?? 0,
             albumName:     al?["name"]   as? String ?? "",
             albumCoverUrl: al?["picUrl"] as? String ?? "",
@@ -256,12 +264,12 @@ final class NeteaseAPI {
     }
 
     func fetchLikedSongs(uid: Int) async throws -> [NeteaseSong] {
+        // 拉一批歌单按标识认喜欢歌单，不假设 playlists[0]：
+        // 置顶/排序变化时第一张未必是「我喜欢的音乐」。
         let r1 = try await post(path: "/user/playlist",
-                                body: ["uid": uid, "limit": 1, "offset": 0])
-        guard
-            let lists = r1["playlist"] as? [[String: Any]],
-            let lid   = (lists.first?["id"] as? Int)
-                ?? (lists.first?["id"] as? NSNumber)?.intValue
+                                body: ["uid": uid, "limit": 100, "offset": 0])
+        guard let lists = r1["playlist"] as? [[String: Any]],
+              let lid = Self.likedPlaylistID(in: lists, uid: uid)
         else { throw APIError.failed("喜欢歌单列表缺失") }
         // 保存喜欢歌单 id，播放上报 sourceId 用真实来源（按 uid 隔离）。
         UserDefaults.standard.set(lid, forKey: "netease_liked_playlist_id_\(uid)")
@@ -302,6 +310,53 @@ final class NeteaseAPI {
             return tracks.compactMap(parseSong)
         }
         return trackIds.compactMap { byId[$0] }
+    }
+
+    /// 按可靠标识识别喜欢歌单，优先级：specialType == 5
+    /// （喜欢歌单专用类型）→ 歌单名「我喜欢的音乐」且创建者
+    /// 是本人 → 同名且非订阅 → 本人创建、非订阅且名含
+    /// 「喜欢的音乐」。都不命中返回 nil 报错，绝不退回
+    /// playlists[0] 猜（猜错会把别的歌单当曲库覆盖缓存）。
+    private static func likedPlaylistID(
+        in lists: [[String: Any]], uid: Int
+    ) -> Int? {
+        func intValue(_ value: Any?) -> Int? {
+            (value as? Int) ?? (value as? NSNumber)?.intValue
+                ?? Int(value as? String ?? "")
+        }
+        func playlistID(_ list: [String: Any]) -> Int? {
+            intValue(list["id"])
+        }
+        func isSubscribed(_ list: [String: Any]) -> Bool {
+            (list["subscribed"] as? Bool)
+                ?? (list["subscribed"] as? NSNumber)?.boolValue ?? false
+        }
+        func creatorID(_ list: [String: Any]) -> Int? {
+            let creator = list["creator"] as? [String: Any]
+            return intValue(creator?["userId"]) ?? intValue(list["userId"])
+        }
+        func name(_ list: [String: Any]) -> String {
+            (list["name"] as? String) ?? ""
+        }
+        let candidates: [[String: Any]?] = [
+            lists.first { intValue($0["specialType"]) == 5 },
+            lists.first {
+                name($0) == "我喜欢的音乐" && creatorID($0) == uid
+            },
+            lists.first {
+                name($0) == "我喜欢的音乐" && !isSubscribed($0)
+            },
+            lists.first {
+                creatorID($0) == uid && !isSubscribed($0)
+                    && name($0).contains("喜欢的音乐")
+            }
+        ]
+        for candidate in candidates {
+            if let candidate, let id = playlistID(candidate) {
+                return id
+            }
+        }
+        return nil
     }
 
     /// 全局搜索一页结果:songs 已按 id 去重,rawCount 为接口本页原始
