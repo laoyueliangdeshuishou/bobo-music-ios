@@ -340,6 +340,9 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
             var request = URLRequest(url: url)
             request.timeoutInterval = 60
             request.cachePolicy = .reloadIgnoringLocalCacheData
+            // 防边缘/CDN 负缓存:上传前请求过的 404 不能被缓存住。
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue("no-cache", forHTTPHeaderField: "Pragma")
             let task = session.downloadTask(with: request)
             self.task = task
             task.resume()
@@ -484,7 +487,9 @@ final class ThemeManager: ObservableObject {
         activeDownloader?.cancel()
     }
 
-    /// 拉 index 只为显示可更新状态,失败静默。
+    /// 打开主题区块时拉 index:成功清掉旧错误提示(例如上传前点
+    /// 下载留下的红字,不能一直挂着误导成仍失败);失败给出当前
+    /// 真实状态,不静默保留旧提示。下载进行中不覆盖其状态。
     func refreshRemoteVersions() async {
         if let (_, entries) = await fetchIndex() {
             var versions: [String: Int] = [:]
@@ -492,6 +497,12 @@ final class ThemeManager: ObservableObject {
                 versions[entry.id] = entry.version ?? 1
             }
             remoteVersions = versions
+            if downloadingID == nil {
+                statusMessage = nil
+            }
+        } else if downloadingID == nil {
+            statusMessage = ThemePackError.indexUnavailable
+                .errorDescription
         }
     }
 
@@ -506,14 +517,31 @@ final class ThemeManager: ObservableObject {
             downloadingID = nil
             activeDownloader = nil
         }
-        var lastError: Error = ThemePackError.indexUnavailable
+        // 错误按阶段取最真实的一条:任一线路 index 成功后,后续
+        // 下载/校验失败不能被最后一条备用线路的 index 404 覆盖成
+        // 「列表获取失败」。优先级:下载/校验 > 包不在列表 > 列表拉不到。
+        var bestError: Error = ThemePackError.indexUnavailable
+        func record(_ error: Error) {
+            func priority(_ e: Error) -> Int {
+                guard let packError = e as? ThemePackError else { return 3 }
+                switch packError {
+                case .indexUnavailable: return 1
+                case .notInIndex: return 2
+                default: return 3
+                }
+            }
+            if priority(error) >= priority(bestError) {
+                bestError = error
+            }
+        }
         for base in BackendService.candidateBaseURLs {
             do {
                 let entries = try await fetchIndex(from: base)
                 guard let entry = entries.first(where: { $0.id == id })
                 else { throw ThemePackError.notInIndex }
-                let zipURL = base.appendingPathComponent(
-                    "api/v1/themes/\(id).zip")
+                let zipURL = Self.cacheBustedURL(
+                    base.appendingPathComponent(
+                        "api/v1/themes/\(id).zip"))
                 let helper = ThemeDownloadHelper { [weak self] progress in
                     Task { @MainActor in
                         self?.downloadProgress = progress
@@ -545,11 +573,11 @@ final class ThemeManager: ObservableObject {
                 statusMessage = error.errorDescription
                 return
             } catch {
-                lastError = error
+                record(error)
                 continue
             }
         }
-        statusMessage = (lastError as? ThemePackError)?.errorDescription
+        statusMessage = (bestError as? ThemePackError)?.errorDescription
             ?? ThemePackError.downloadFailed.errorDescription
     }
 
@@ -574,12 +602,27 @@ final class ThemeManager: ObservableObject {
         return nil
     }
 
+    /// 给主题请求加时间戳查询参数,绕开边缘/CDN 对旧 404 的负缓存
+    /// (服务器 Cache-Control: max-age=300,上传前请求过可能被缓存)。
+    nonisolated static func cacheBustedURL(_ url: URL) -> URL {
+        guard var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false) else { return url }
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        components.queryItems = [URLQueryItem(name: "t",
+                                              value: String(stamp))]
+        return components.url ?? url
+    }
+
     private func fetchIndex(from base: URL) async throws
         -> [ThemeIndexEntry] {
         var request = URLRequest(
-            url: base.appendingPathComponent("api/v1/themes/index.json"))
-        request.timeoutInterval = 8
+            url: Self.cacheBustedURL(
+                base.appendingPathComponent(
+                    "api/v1/themes/index.json")))
+        request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         let (data, response) = try await URLSession.shared.data(
             for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
