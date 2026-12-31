@@ -451,6 +451,7 @@ final class LibrarySyncService: ObservableObject {
 
         // 2) diff：本地 hash 清单换缺失/变更清单（容错解析多种形状）。
         let diffPayload: [String: Any] = [
+            "uid": Self.ownerUID,
             "lyrics": manifest.lyrics,
             "covers520": manifest.covers
         ]
@@ -558,7 +559,8 @@ final class LibrarySyncService: ObservableObject {
             index += batch.count
             guard let json = await postJSON(
                 path: "/api/v1/library/lyrics/bundle",
-                payload: ["ids": batch], maxBytes: 16 << 20) else {
+                payload: ["uid": Self.ownerUID, "ids": batch],
+                maxBytes: 16 << 20) else {
                 continue // 单批失败不拖垮整轮，下次同步再补
             }
             // 空文本不落盘、不记 manifest、不计进度：服务器后续
