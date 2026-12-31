@@ -7,10 +7,10 @@ import SwiftUI
 /// 保证旧后端/坏数据不影响 App（向后兼容）。
 struct RemoteConfig: Codable, Equatable {
     struct Features: Codable, Equatable {
+        // 只保留真正接了的开关（体检40）：thinkingOrbs /
+        // serverLyrics / serverCover 从未被读取，已删；服务器
+        // 继续下发同名字段会被解码忽略，无兼容问题。
         var borderBeamTrial: Bool?
-        var thinkingOrbs: Bool?
-        var serverLyrics: Bool?
-        var serverCover: Bool?
     }
 
     struct Theme: Codable, Equatable {
