@@ -1057,7 +1057,7 @@ enum PlaybackOrientation {
             guard !alreadyInRequestedOrientation else { continue }
 
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
-                print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
+                AppLog.playback.error("orientation update failed")
             }
         }
     }

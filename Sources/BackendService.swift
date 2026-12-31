@@ -428,6 +428,7 @@ enum BackendService {
             UserDefaults.standard.set(data, forKey: cacheKey)
             return config
         }
+        AppLog.backend.warning("remote config fetch failed on all candidates")
         return nil
     }
 }

@@ -219,8 +219,16 @@ actor AudioFileCache {
 
     private func saveIndex() {
         let entries = records.values.sorted { $0.cachedAt < $1.cachedAt }
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        guard let data = try? JSONEncoder().encode(entries) else {
+            AppLog.cache.error("audio index encode failed")
+            return
+        }
+        do {
+            try data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            AppLog.cache.error(
+                "audio index write failed: \(String(describing: type(of: error)), privacy: .public)")
+        }
         // 原子写会换新文件，排除备份标记每次写后重新落上。
         Self.applyProtection(to: indexURL)
     }
@@ -490,6 +498,8 @@ actor AudioFileCache {
             totalCachedBytes += finalSize
             saveIndex()
         } catch {
+            AppLog.cache.error(
+                "audio cache store failed: \(String(describing: type(of: error)), privacy: .public)")
             if let stagingURL { try? fileManager.removeItem(at: stagingURL) }
         }
     }
