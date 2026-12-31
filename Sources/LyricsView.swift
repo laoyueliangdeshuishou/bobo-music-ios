@@ -104,7 +104,7 @@ final class LyricsService {
             URLQueryItem(name: "artist_name", value: song.artist),
         ]
         guard let url = search.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let data = await lrclibData(url, maxBytes: 4 << 20),
               let list = try? JSONDecoder().decode([LRCLIBTrack].self, from: data)
         else { return .none }
         let picked = list.first { !($0.syncedLyrics ?? "").isEmpty } ?? list.first
@@ -112,10 +112,25 @@ final class LyricsService {
         return state
     }
 
+    /// LRCLIB 请求：8 秒超时、大小上限、重定向只许 lrclib.net。
+    /// 注：歌名/歌手发往第三方目前无界面告知（可见变化待预览）。
+    private static let lrclibSession = GuardedSession(
+        configuration: .ephemeral
+    ) { _, to in URLPolicy.host(to, isUnder: "lrclib.net") }
+
+    private func lrclibData(_ url: URL, maxBytes: Int) async -> Data? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        guard let (data, response) = try? await Self.lrclibSession.data(
+                for: request, maxBytes: maxBytes),
+              (response as? HTTPURLResponse)?.statusCode == 200
+        else { return nil }
+        return data
+    }
+
     private func fetchLRCLIB(_ url: URL?) async -> LRCLIBTrack? {
         guard let url,
-              let (data, response) = try? await URLSession.shared.data(from: url),
-              (response as? HTTPURLResponse)?.statusCode == 200
+              let data = await lrclibData(url, maxBytes: 1 << 20)
         else { return nil }
         return try? JSONDecoder().decode(LRCLIBTrack.self, from: data)
     }
