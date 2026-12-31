@@ -77,6 +77,7 @@ final class NeteasePlayReporter {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = support.appendingPathComponent("BOBOMusic", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(dir)
         return dir
     }()
 
@@ -579,7 +580,7 @@ final class NeteasePlayReporter {
 
     private func savePending(_ events: [PendingUpload]) {
         guard let data = try? JSONEncoder().encode(events) else { return }
-        try? data.write(to: pendingURL, options: .atomic)
+        try? data.write(to: pendingURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func ledgerURL(uid: Int) -> URL {
@@ -602,7 +603,7 @@ final class NeteasePlayReporter {
             entries = Array(entries.suffix(maxLedgerEntries))
         }
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     /// 旧 weblog 待上报队列直接丢弃不补发（异常数据补发只会再被清理）。

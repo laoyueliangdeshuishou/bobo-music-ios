@@ -5,6 +5,14 @@ import ImageIO
 /// BOBO MUSIC 本地持久化资料与封面存储。
 /// 歌曲列表按网易云 UID 隔离；公开封面按请求 URL 的 SHA-256 去重。
 enum PersistentLibraryCache {
+    /// 敏感/可重下数据不进设备备份（账本/队列/清单/缓存均在此列）。
+    static func excludeFromBackup(_ url: URL) {
+        var u = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? u.setResourceValues(values)
+    }
+
     private static let rootName = "BOBOMusic"
     private static let libraryName = "LibraryCache"
     private static let coverName = "Covers"
@@ -124,7 +132,7 @@ enum PersistentLibraryCache {
         let generation = saveGeneration.current()
         saveQueue.async {
             guard saveGeneration.current() == generation else { return }
-            try? data.write(to: destination, options: .atomic)
+            try? data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
         return songs
     }
@@ -142,7 +150,7 @@ enum PersistentLibraryCache {
             guard saveGeneration.current() == generation,
                   let data = try? JSONEncoder().encode(songs) else { return }
             let destination = libraryDirectory(uid: uid).appendingPathComponent("liked_songs.json")
-            try? data.write(to: destination, options: .atomic)
+            try? data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
@@ -228,7 +236,7 @@ enum PersistentLibraryCache {
                     continuation.resume(returning: false)
                     return
                 }
-                let ok = (try? data.write(to: coverFileURL(for: key), options: .atomic)) != nil
+                let ok = (try? data.write(to: coverFileURL(for: key), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil
                 continuation.resume(returning: ok)
             }
         }

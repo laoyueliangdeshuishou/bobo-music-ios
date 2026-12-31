@@ -707,6 +707,7 @@ final class ThemeManager: ObservableObject {
         let fm = FileManager.default
         try fm.createDirectory(at: themesRoot,
                                withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(themesRoot)
         let dest = themeDir(id)
         if fm.fileExists(atPath: dest.path) {
             _ = try fm.replaceItemAt(dest, withItemAt: staging)

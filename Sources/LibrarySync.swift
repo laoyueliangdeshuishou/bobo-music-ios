@@ -134,6 +134,7 @@ final class LibrarySyncService: ObservableObject {
             .appendingPathComponent("LibrarySync", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: url, withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(url)
         return url
     }
 
@@ -160,7 +161,7 @@ final class LibrarySyncService: ObservableObject {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(
                 to: Self.syncDirectory.appendingPathComponent("manifest.json"),
-                options: .atomic)
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
@@ -211,7 +212,7 @@ final class LibrarySyncService: ObservableObject {
             .appendingPathComponent("\(songID).json")
         Task.detached(priority: .utility) {
             guard let data = try? JSONEncoder().encode(entry) else { return }
-            try? data.write(to: url, options: .atomic)
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 

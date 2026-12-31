@@ -35,6 +35,14 @@ extension NeteaseAPI {
         // 写 Keychain 失败不回退明文 UserDefaults(既有安全取舍)。
         guard Self.writeKeychain(dict) else { return false }
         UserDefaults.standard.removeObject(forKey: Self.legacyStoreKey)
+        // 服务端下发的持久凭证 cookie 降级为会话版：真凭证只留
+        // Keychain（ThisDeviceOnly），cookie jar 不再长期落盘。
+        let storage = HTTPCookieStorage.shared
+        for c in storage.cookies ?? []
+        where Self.keepNames.contains(c.name) && c.domain.contains("163.com") {
+            storage.deleteCookie(c)
+        }
+        Self.seedCookies(dict)
         return true
     }
 
@@ -84,14 +92,15 @@ extension NeteaseAPI {
     }
 
     private static func seedCookies(_ dict: [String: String]) {
-        let expires = Date().addingTimeInterval(60 * 60 * 24 * 365 * 10)
+        // 会话 cookie（无 expires、不落盘）+ host-only：每次启动
+        // 由 restoreSession 从 Keychain 重种，10 年期与全子域
+        // 共享都无必要，只扩大凭证暴露面。
         for (name, value) in dict where keepNames.contains(name) {
             if let c = HTTPCookie(properties: [
-                .domain:  ".music.163.com",
+                .domain:  "music.163.com",
                 .path:    "/",
                 .name:    name,
                 .value:   value,
-                .expires: expires,
                 .secure:  "TRUE"
             ]) { HTTPCookieStorage.shared.setCookie(c) }
         }
