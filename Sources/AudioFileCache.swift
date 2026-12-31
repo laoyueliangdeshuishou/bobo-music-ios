@@ -17,6 +17,9 @@ private struct AudioCacheEntry: Codable {
     let cachedAt: Date
     /// 落盘时实测时长（秒）；旧条目为 nil，首次命中时校验并回填。
     var durationSeconds: Double? = nil
+    /// 最近播放/访问时间，淘汰时最旧优先；旧索引无此字段，
+    /// 可选解码为 nil，淘汰排序回退 cachedAt，兼容旧索引。
+    var lastPlayedAt: Date? = nil
 }
 
 private struct AudioCacheJob: Sendable {
@@ -135,7 +138,8 @@ actor AudioFileCache {
                     key: key, songID: entry.songID, audioURL: entry.audioURL,
                     quality: entry.quality, fileName: entry.fileName,
                     fileSize: entry.fileSize, cachedAt: entry.cachedAt,
-                    durationSeconds: entry.durationSeconds
+                    durationSeconds: entry.durationSeconds,
+                    lastPlayedAt: entry.lastPlayedAt
                 )
                 guard let existing = records[key] else {
                     records[key] = migrated
@@ -164,7 +168,8 @@ actor AudioFileCache {
                 key: entry.key, songID: entry.songID, audioURL: entry.audioURL,
                 quality: entry.quality, fileName: entry.fileName,
                 fileSize: size, cachedAt: entry.cachedAt,
-                durationSeconds: entry.durationSeconds
+                durationSeconds: entry.durationSeconds,
+                lastPlayedAt: entry.lastPlayedAt
             )
             total += size
         }
@@ -237,15 +242,17 @@ actor AudioFileCache {
                     continue
                 }
             }
-            let current = records[entry.key] ?? entry
+            var current = records[entry.key] ?? entry
             let size = actualSize(at: url)
             if size != current.fileSize {
                 totalCachedBytes += (size - current.fileSize)
-                var updated = current
-                updated.fileSize = size
-                records[entry.key] = updated
-                saveIndex()
+                current.fileSize = size
             }
+            // 命中即记最近播放时间，淘汰按此排序（最久未播先删），
+            // 不再按落盘时间误删常听的老缓存。
+            current.lastPlayedAt = Date()
+            records[entry.key] = current
+            saveIndex()
             return (url, current.quality)
         }
         return nil
@@ -347,7 +354,25 @@ actor AudioFileCache {
         workerRunning = false
     }
 
+    /// 下载大小估算：码率×预期时长留 5% 余量；时长未知按
+    /// 5 分钟估算且不低于 10MB，只用于下载前腾空间判定，
+    /// 落盘前仍按实际大小把关容量上限。
+    private static func estimatedBytes(for job: AudioCacheJob) -> Int64 {
+        let bytesPerSecond = Int64(max(job.quality, 0)) / 8
+        if let duration = job.expectedDuration, duration > 0,
+           bytesPerSecond > 0 {
+            return Int64(Double(bytesPerSecond) * duration * 1.05) + 1_048_576
+        }
+        return max(bytesPerSecond * 300, 10 * 1_048_576)
+    }
+
     private func download(_ job: AudioCacheJob) async {
+        // 先淘汰后下载：估算大小会超缓存上限、或磁盘可用空间
+        // 放不下估算文件时，先删最久未播的缓存腾空间，
+        // 避免下到一半磁盘满整曲作废。
+        evictBeforeDownload(
+            estimatedBytes: Self.estimatedBytes(for: job),
+            excluding: job.key)
         var stagingURL: URL?
         do {
             let (downloadURL, response) = try await URLSession.shared.download(from: job.audioURL)
@@ -420,7 +445,9 @@ actor AudioFileCache {
                 audioURL: job.audioURL.absoluteString,
                 quality: job.quality, fileName: fileName,
                 fileSize: finalSize, cachedAt: Date(),
-                durationSeconds: duration.seconds
+                durationSeconds: duration.seconds,
+                // 入队约等于起播时刻，作最近播放时间初值。
+                lastPlayedAt: job.enqueuedAt
             )
             totalCachedBytes += finalSize
             saveIndex()
@@ -429,10 +456,34 @@ actor AudioFileCache {
         }
     }
 
+    /// 下载前按需淘汰：超缓存上限或磁盘可用空间不足时，
+    /// 按最近播放最旧优先腾出估算大小。尽力而为，腾不够也
+    /// 照常下载（落盘前按实际大小再把关），不因估算误杀。
+    private func evictBeforeDownload(estimatedBytes: Int64, excluding key: String) {
+        var required = totalCachedBytes + estimatedBytes - Self.maximumBytes
+        let freeBytes = (try? directory.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+        if let freeBytes, freeBytes < estimatedBytes {
+            required = max(required, estimatedBytes - freeBytes)
+        }
+        guard required > 0 else { return }
+        _ = evictOldestFilesIfNeeded(
+            for: estimatedBytes, excluding: key,
+            minimumRequiredBytes: required, bestEffort: true)
+    }
+
     /// 使用增量计数器 totalCachedBytes 快速判断是否需要淘汰，
     /// 只有真正超限时才扫描全量文件；消除了每次下载都做全量磁盘 IO 的开销。
-    private func evictOldestFilesIfNeeded(for incomingBytes: Int64, excluding key: String) -> Bool {
-        guard totalCachedBytes + incomingBytes > Self.maximumBytes else { return true }
+    /// minimumRequiredBytes 供下载前腾空间（磁盘可用空间不足时
+    /// 即使未超缓存上限也要淘汰）；bestEffort 时腾不够也先删
+    /// 能删的，落盘把关时则要求足额、不足放弃入缓存。
+    private func evictOldestFilesIfNeeded(
+        for incomingBytes: Int64, excluding key: String,
+        minimumRequiredBytes: Int64 = 0, bestEffort: Bool = false
+    ) -> Bool {
+        guard totalCachedBytes + incomingBytes > Self.maximumBytes
+                || minimumRequiredBytes > 0 else { return true }
 
         // 超限：先对 records 做一次精确校验（惰性，只在真正需要淘汰时执行）。
         var verified: [(key: String, entry: AudioCacheEntry, size: Int64)] = []
@@ -450,32 +501,39 @@ actor AudioFileCache {
         // 用精确值修正计数器（孤儿保留字节不丢）
         totalCachedBytes = verifiedTotal + preservedOrphanBytes
 
-        guard totalCachedBytes + incomingBytes > Self.maximumBytes else {
+        let required = max(
+            totalCachedBytes + incomingBytes - Self.maximumBytes,
+            minimumRequiredBytes)
+        guard required > 0 else {
             saveIndex()
             return true
         }
 
+        // 淘汰按最近播放最旧优先；旧条目无 lastPlayedAt 回退落盘时间。
         let candidates = verified
             .filter { $0.key != key && $0.key != activePlaybackKey }
             .sorted {
-                if $0.entry.cachedAt != $1.entry.cachedAt { return $0.entry.cachedAt < $1.entry.cachedAt }
+                let lhs = $0.entry.lastPlayedAt ?? $0.entry.cachedAt
+                let rhs = $1.entry.lastPlayedAt ?? $1.entry.cachedAt
+                if lhs != rhs { return lhs < rhs }
                 return $0.key < $1.key
             }
 
-        let required = totalCachedBytes + incomingBytes - Self.maximumBytes
         let removable = candidates.reduce(Int64(0)) { $0 + $1.size }
-        guard removable >= required else {
+        guard bestEffort || removable >= required else {
             saveIndex()
             return false
         }
 
-        for candidate in candidates where totalCachedBytes + incomingBytes > Self.maximumBytes {
+        var evictedBytes: Int64 = 0
+        for candidate in candidates where evictedBytes < required {
             try? fileManager.removeItem(at: fileURL(for: candidate.entry))
             records[candidate.key] = nil
             totalCachedBytes -= candidate.size
+            evictedBytes += candidate.size
         }
         saveIndex()
-        return totalCachedBytes + incomingBytes <= Self.maximumBytes
+        return evictedBytes >= required
     }
 
     /// 清理时保留当前正在播放的文件；该曲切走/停止后再释放受保护文件。
