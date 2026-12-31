@@ -1465,7 +1465,7 @@ struct AlbumCarouselView: View {
             pendingCenterTap?.cancel()
             lastCenterTap = .distantPast
             animateTo(i)
-            store.play(song, queue: queue)
+            store.play(song, queue: queue, queueIsLiked: !isSearchMode)
             return
         }
         // 中心封面:双击切换歌词,单击播放/暂停。
@@ -1476,7 +1476,7 @@ struct AlbumCarouselView: View {
             pendingCenterTap = nil
             lastCenterTap = .distantPast
             // 中心不是当前播放歌曲时先播它,歌词才对得上。
-            if store.currentSong?.id != song.id { store.play(song, queue: queue) }
+            if store.currentSong?.id != song.id { store.play(song, queue: queue, queueIsLiked: !isSearchMode) }
             onLyricsToggle()
             withAnimation(.easeInOut(duration: 0.35)) { showLyrics = true }
             return
@@ -1489,7 +1489,7 @@ struct AlbumCarouselView: View {
             if store.currentSong?.id == song.id {
                 AudioPlayer.shared.toggle()
             } else {
-                store.play(song, queue: queue)
+                store.play(song, queue: queue, queueIsLiked: !isSearchMode)
             }
         }
     }

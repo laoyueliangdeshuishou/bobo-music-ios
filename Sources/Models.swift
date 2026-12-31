@@ -95,6 +95,9 @@ final class AppStore: ObservableObject {
     /// 列表;上一首/下一首/自动下一首/预加载都按它走。当前歌曲不在
     /// 队列里时回退喜欢列表。
     private var playbackQueue: [NeteaseSong] = []
+    /// 队列来源是否为喜欢列表：刷新喜欢列表时只同步这类队列，
+    /// 搜索队列保持搜索顺序不动。
+    private var playbackQueueIsLiked = false
     private var effectiveQueue: [NeteaseSong] {
         if let cur = currentSong, playbackQueue.contains(where: { $0.id == cur.id }) {
             return playbackQueue
@@ -110,6 +113,7 @@ final class AppStore: ObservableObject {
     func exitSearchPlaybackQueue() {
         if let cur = currentSong, songs.contains(where: { $0.id == cur.id }) {
             playbackQueue = []
+            playbackQueueIsLiked = false
         }
     }
     @Published var currentSong: NeteaseSong? = nil {
@@ -137,6 +141,7 @@ final class AppStore: ObservableObject {
     func clearAccountState(oldUID: Int) {
         searchSongs = []
         playbackQueue = []
+        playbackQueueIsLiked = false
         currentReportContext = nil
         errorText = ""
         likedRefreshFailedAt[oldUID] = nil
@@ -149,6 +154,9 @@ final class AppStore: ObservableObject {
     /// 上次歌曲已不在列表里则不恢复。只恢复一次,后续刷新不覆盖。
     func restoreLastSongIfNeeded() {
         guard !didRestoreLastSong, currentSong == nil else { return }
+        // 首次列表为空（缓存未到/刷新未回）不消费恢复机会：
+        // 等非空列表 apply 时再恢复，不被空列表吞掉。
+        guard !songs.isEmpty else { return }
         didRestoreLastSong = true
         guard let data = UserDefaults.standard.data(forKey: Self.lastCurrentSongKey),
               let saved = try? JSONDecoder().decode(NeteaseSong.self, from: data),
@@ -676,6 +684,9 @@ final class AppStore: ObservableObject {
 
     /// 把歌曲列表应用到界面(每首歌一张封面)
     func apply(songs list: [NeteaseSong]) {
+        // 空列表不覆盖已有曲库/队列，也不消费首次恢复（与
+        // loadLiked 的空结果保护口径一致）。
+        guard !list.isEmpty else { return }
         var seen = Set<Int>()
         var result: [NeteaseAlbum] = []
         for s in list where seen.insert(s.id).inserted {
@@ -684,12 +695,38 @@ final class AppStore: ObservableObject {
         }
         songs = list
         albums = result
+        syncPlaybackQueueAfterLikedRefresh(list)
+        // 当前歌曲元数据随刷新更新（歌名/歌手/封面），只换对象
+        // 不动播放器，正在播的歌与位置不受影响。
+        if let cur = currentSong,
+           let match = list.first(where: { $0.id == cur.id }),
+           match != cur {
+            currentSong = match
+        }
         restoreLastSongIfNeeded()
         // 打开 App（本地缓存先显示）/喜欢列表刷新后，后台全量同步
         // 歌词+520 封面到备服务器清单；不阻塞、不弹错误，
         // 流量与 WiFi 都全量，当前播放与邻近优先。
         LibrarySyncService.shared.sync(
             songs: list, currentSongID: currentSong?.id, uid: uid)
+    }
+
+    /// 喜欢列表刷新后同步播放队列：喜欢来源的队列换成新列表
+    /// （增删/重排即时生效于上一首/下一首/自动连播/预载），
+    /// 搜索来源队列不动。当前歌曲已被移出喜欢时不打断播放：
+    /// 把它按旧位置插入新列表，播完后顺新列表接下去。
+    private func syncPlaybackQueueAfterLikedRefresh(_ list: [NeteaseSong]) {
+        guard playbackQueueIsLiked, !playbackQueue.isEmpty else { return }
+        guard let cur = currentSong,
+              !list.contains(where: { $0.id == cur.id }) else {
+            playbackQueue = list
+            return
+        }
+        let oldIndex = playbackQueue.firstIndex(where: { $0.id == cur.id })
+            ?? list.count
+        var merged = list
+        merged.insert(cur, at: min(oldIndex, merged.count))
+        playbackQueue = merged
     }
 
     /// 读取本地缓存,成功则立即显示
@@ -739,8 +776,15 @@ final class AppStore: ObservableObject {
     }
 
     func play(_ song: NeteaseSong, origin: TrackChangeOrigin = .manual, startAt: Double = 0,
-              queue: [NeteaseSong]? = nil) {
-        if let queue { playbackQueue = queue }
+              queue: [NeteaseSong]? = nil, queueIsLiked: Bool? = nil) {
+        if let queue {
+            playbackQueue = queue
+            // 来源未明示时按与喜欢列表是否同序推断；内部切歌
+            // 明示沿用原来源（当前歌被移出喜欢后队列含插入的
+            // 当前歌，与新列表不同序，不能误判成搜索队列）。
+            playbackQueueIsLiked = queueIsLiked
+                ?? (queue.map(\.id) == songs.map(\.id))
+        }
         if origin == .manual {
             manualTrackChangeToken += 1
             consecutiveAutoSkipFailures = 0
@@ -858,24 +902,24 @@ final class AppStore: ObservableObject {
         guard let cur = currentSong,
               let i = queue.firstIndex(where: { $0.id == cur.id }) else { return }
         if playbackMode == .repeatOne && origin == .automatic && !fromFailure {
-            play(cur, origin: .automatic, queue: queue)
+            play(cur, origin: .automatic, queue: queue, queueIsLiked: playbackQueueIsLiked)
             return
         }
         if playbackMode == .shuffle {
             guard queue.count > 1 else {
-                play(cur, origin: origin, queue: queue)
+                play(cur, origin: origin, queue: queue, queueIsLiked: playbackQueueIsLiked)
                 return
             }
             var j = Int.random(in: 0..<queue.count)
             while j == i { j = Int.random(in: 0..<queue.count) }
-            play(queue[j], origin: origin, queue: queue)
+            play(queue[j], origin: origin, queue: queue, queueIsLiked: playbackQueueIsLiked)
             return
         }
         guard i + 1 < queue.count else {
             AudioPlayer.shared.stop()
             return
         }
-        play(queue[i + 1], origin: origin, queue: queue)
+        play(queue[i + 1], origin: origin, queue: queue, queueIsLiked: playbackQueueIsLiked)
     }
 
     // 上一首:已播放超过 3 秒,或已经是第一首时,回到本曲开头
@@ -891,7 +935,7 @@ final class AppStore: ObservableObject {
             AudioPlayer.shared.resume()
             return
         }
-        play(queue[i - 1], queue: queue)
+        play(queue[i - 1], queue: queue, queueIsLiked: playbackQueueIsLiked)
     }
 
     func nextSongAfter(_ song: NeteaseSong) -> NeteaseSong? {
