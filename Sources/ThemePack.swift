@@ -616,6 +616,10 @@ final class ThemeManager: ObservableObject {
         "8787-agrjzewqxkuglos75h7emni7o4.instabox.tech",
     ]
 
+    nonisolated static let guardedSession = GuardedSession(
+        configuration: .default
+    ) { _, to in isAllowedThemeURL(to) }
+
     nonisolated static func isAllowedThemeURL(_ url: URL) -> Bool {
         url.scheme?.lowercased() == "https"
             && allowedThemeHosts.contains(url.host?.lowercased() ?? "")
@@ -746,7 +750,7 @@ final class ThemeManager: ObservableObject {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
-        let (data, response) = try await URLSession.shared.data(
+        let (data, response) = try await Self.guardedSession.data(
             for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let finalURL = response.url,

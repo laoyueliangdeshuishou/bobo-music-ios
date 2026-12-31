@@ -36,11 +36,22 @@ private actor CoverDataPool {
     /// 520px 缩略图专用 session：无磁盘缓存。缩略图只存自有 Covers 目录
     /// （有容量上限与 LRU 淘汰），不再与 URLCache 双份存储；
     /// 800px 展示图仍走 URLSession.shared + URLCache。
-    static let noDiskCacheSession: URLSession = {
+    static let noDiskCacheSession: GuardedSession = {
         let configuration = URLSessionConfiguration.default
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration)
+        return GuardedSession(configuration: configuration) { _, to in
+            to.host.map { !URLPolicy.isPrivateHost($0) } ?? false
+        }
+    }()
+
+    /// 800px 展示图：保留共享 URLCache，但重定向终点受控。
+    static let cachedSession: GuardedSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = .shared
+        return GuardedSession(configuration: configuration) { _, to in
+            to.host.map { !URLPolicy.isPrivateHost($0) } ?? false
+        }
     }()
 
     private struct Waiter {
@@ -89,7 +100,7 @@ private actor CoverDataPool {
     func data(for key: String, useURLCache: Bool) async -> Data? {
         let flightKey = key + (useURLCache ? "#urlcache" : "#nocache")
         if let task = inFlight[flightKey] { return await task.value }
-        guard let url = URL(string: key)?.httpsUpgradedForNeteaseCDN else { return nil }
+        guard let url = URLPolicy.normalizedExternal(key) else { return nil }
         let task = Task.detached(priority: .userInitiated) {
             await CoverDataPool.shared.download(url, key: key, useURLCache: useURLCache)
         }
@@ -149,7 +160,7 @@ private actor CoverDataPool {
         // 配对码头：只加在佬 uid 的 library 封面请求上，网易云
         // CDN 请求门禁不通过、绝不带头（见 PairingCodeStore）。
         PairingCodeStore.applyToken(to: &request)
-        let session = useURLCache ? URLSession.shared : Self.noDiskCacheSession
+        let session = useURLCache ? Self.cachedSession : Self.noDiskCacheSession
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
@@ -420,7 +431,8 @@ final class CoverCache {
     private func computeSizedCoverURL(for key: String, pixelSize: Int) -> String {
         guard var components = URLComponents(string: key),
               let host = components.host?.lowercased(),
-              host.hasSuffix("music.126.net") else { return key }
+              host == "music.126.net"
+                || host.hasSuffix(".music.126.net") else { return key }
         var items = components.queryItems ?? []
         items.removeAll { $0.name == "param" }
         items.append(URLQueryItem(name: "param", value: "\(pixelSize)y\(pixelSize)"))
@@ -593,7 +605,7 @@ final class CoverCache {
 
     /// 独立的后台预加载请求可随预加载任务取消，不占用可见封面的共享下载池。
     private static func downloadPreloadData(for key: String) async -> Data? {
-        guard let url = URL(string: key) else { return nil }
+        guard let url = URLPolicy.normalizedExternal(key) else { return nil }
         // 预加载的是 520px 缩略图，只落 Covers 目录，不进 URLCache 避免双份。
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 25)

@@ -694,7 +694,7 @@ final class LibrarySyncService: ObservableObject {
 
     /// 流量全量：显式允许昂贵（蜂窝）与受限（低数据模式）网络，
     /// 不自行加节流。首请求给足 60 秒等备服务器唤醒。
-    private nonisolated static func makeSession() -> URLSession {
+    private nonisolated static func makeSession() -> GuardedSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -705,7 +705,12 @@ final class LibrarySyncService: ObservableObject {
         configuration.allowsExpensiveNetworkAccess = true
         configuration.allowsConstrainedNetworkAccess = true
         configuration.waitsForConnectivity = false
-        return URLSession(configuration: configuration)
+        // 重定向只许 library 候选域名互跳或网易云 CDN 封面。
+        return GuardedSession(configuration: configuration) { _, to in
+            candidateBaseURLs.compactMap(\.host)
+                .contains(to.host?.lowercased() ?? "")
+                || URLPolicy.host(to, isUnder: "music.126.net")
+        }
     }
 
     private nonisolated static let session = makeSession()

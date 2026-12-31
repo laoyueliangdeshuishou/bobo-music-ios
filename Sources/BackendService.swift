@@ -306,6 +306,14 @@ enum BackendService {
         [gatewayBaseURL, legacyBackupBaseURL]
     }
 
+    /// 配置请求重定向只许三候选域名互跳。
+    static let guardedSession = GuardedSession(
+        configuration: .default
+    ) { _, to in
+        candidateBaseURLs.compactMap(\.host)
+            .contains(to.host?.lowercased() ?? "")
+    }
+
     private static let cacheKey = "bobo_remote_config"
 
     /// 上次成功拉到的配置；启动先应用缓存再等网络，防主题/文案闪烁。
@@ -327,7 +335,7 @@ enum BackendService {
                 url: base.appendingPathComponent("api/v1/config"))
             request.timeoutInterval = 3
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            guard let (data, response) = try? await URLSession.shared.data(
+            guard let (data, response) = try? await Self.guardedSession.data(
                     for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let config = try? JSONDecoder().decode(

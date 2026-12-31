@@ -31,7 +31,7 @@ struct SongPlaybackSource {
 final class NeteaseAPI {
     static let shared = NeteaseAPI()
 
-    private let session: URLSession
+    private let session: GuardedSession
 
     // weapi 加密常量统一由 NeteaseAPIKeys 管理
     private let nonce     = NeteaseAPIKeys.nonce
@@ -47,7 +47,10 @@ final class NeteaseAPI {
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies    = true
         config.httpCookieStorage       = .shared
-        session = URLSession(configuration: config)
+        // 重定向只许同 host（weapi 不该跨域跳）。
+        session = GuardedSession(configuration: config) { from, to in
+            to.host?.lowercased() == from.host?.lowercased()
+        }
         setupDefaultCookies()
     }
 
@@ -118,7 +121,15 @@ final class NeteaseAPI {
     ///   喜欢列表详情等大/慢请求传更长，避免误杀。
     func post(path: String, body: [String: Any], allowNon200Code: Bool = false,
               timeout: TimeInterval = 15) async throws -> [String: Any] {
-        let url = URL(string: "https://music.163.com/weapi\(path)?csrf_token=\(csrfToken())")!
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "music.163.com"
+        comps.path = "/weapi" + path
+        comps.queryItems = [URLQueryItem(name: "csrf_token",
+                                         value: csrfToken())]
+        guard let url = comps.url else {
+            throw APIError.failed("接口地址不合法")
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.httpMethod = "POST"
@@ -339,7 +350,8 @@ final class NeteaseAPI {
     /// 时回退请求值 320000。
     private static func parsePlaybackSource(_ item: [String: Any]) -> SongPlaybackSource? {
         guard let urlStr = item["url"] as? String, !urlStr.isEmpty,
-              let url = URL(string: urlStr) else { return nil }
+              let url = URLPolicy.normalizedExternal(
+                urlStr, allowHTTP: true) else { return nil }
         let br = (item["br"] as? Int) ?? (item["br"] as? NSNumber)?.intValue ?? 0
         let trial = item["freeTrialInfo"]
         let isTrial = trial != nil && !(trial is NSNull)

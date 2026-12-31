@@ -33,6 +33,13 @@ struct PlayReportContext: Codable, Equatable {
 final class NeteasePlayReporter {
     static let shared = NeteasePlayReporter()
 
+    /// 上报带手动 Cookie 头：重定向只许同 host，跨域不跟随。
+    private static let guardedSession = GuardedSession(
+        configuration: .default
+    ) { from, to in
+        to.host?.lowercased() == from.host?.lowercased()
+    }
+
     // 伪装桌面客户端的固定版本对，不透传 iOS 登录态的 appver/osver。
     private let desktopVersion = "3.1.37"
     private let desktopVersionCode = "205354"
@@ -227,7 +234,7 @@ final class NeteasePlayReporter {
         // 网络异常时同一 payload 最多重试 3 次（短间隔）；拿到响应后按业务结果判定，不再重试。
         for attempt in 1...3 {
             do {
-                let (data, _) = try await URLSession.shared.data(for: request)
+                let (data, _) = try await Self.guardedSession.data(for: request)
                 guard isCurrentAccount(context.uid) else { return false }
                 guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       (object["code"] as? Int) == 200,
@@ -509,7 +516,7 @@ final class NeteasePlayReporter {
             forHTTPHeaderField: "Cookie"
         )
         request.httpBody = Data("params=\(params)".utf8)
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
+        guard let (data, _) = try? await Self.guardedSession.data(for: request),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
         return (object["code"] as? Int) == 200

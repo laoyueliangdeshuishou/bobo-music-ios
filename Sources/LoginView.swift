@@ -342,7 +342,11 @@ final class QRLoginModel: ObservableObject {
                 }
             }
             guard let key else { throw lastError }
-            qr = Self.makeQR("https://music.163.com/login?codekey=\(key)")
+            var loginComps = URLComponents(
+                string: "https://music.163.com/login")!
+            loginComps.queryItems = [
+                URLQueryItem(name: "codekey", value: key)]
+            qr = Self.makeQR(loginComps.url?.absoluteString ?? "")
             status = "请用网易云音乐 App 扫码登录"
 
             // 轮询:瞬时网络错误不判失败,保持二维码与当前状态继续轮询,

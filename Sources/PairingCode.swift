@@ -71,6 +71,7 @@ enum PairingCodeStore {
     /// 网易云/LRCLIB/其他域名请求绝不带头；没存配对码不带头。
     static func applyToken(to request: inout URLRequest) {
         guard let url = request.url,
+              url.scheme?.lowercased() == "https",
               UserDefaults.standard.integer(forKey: "netease_uid")
                 == LibrarySyncService.ownerUID,
               let host = url.host,
