@@ -178,7 +178,7 @@ struct ContentView: View {
 
             // 雪花从封面和播放栏表面飘过(不拦截触摸);
             // 歌词状态静止,省电不抢可读性。
-            ThemeSnowOverlayView(paused: showLyrics)
+            ThemeSnowOverlayView(paused: false)
         }
         // 服务器下发首页标题 + 板块条：标题下发非空或有可见板块时
         // 才出现；空板块数组保持内置布局（无板块条）。沉浸/暂停隐藏/
@@ -1570,7 +1570,7 @@ struct NowPlayingBar: View {
                 LiquidButton(id: "exitSearch", coordinator: melt) { onExitSearch() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(Color(red: 1.0, green: 0.56, blue: 0.64))
+                        .foregroundColor(.white)
                         .frame(width: 32, height: 40)
                         .contentShape(Rectangle())
                 }
