@@ -97,8 +97,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // 歌词状态暂停背景动画(雪花静止),省电不抢可读性。
-            ThemeBackgroundView(animationsPaused: showLyrics)
+            ThemeBackgroundView()
 
             if store.albums.isEmpty && !effectiveSearchMode {
                 VStack(spacing: 16) {
@@ -176,6 +175,10 @@ struct ContentView: View {
             // 不再挂在根 ZStack 上——挂根上会把轮播卡片的
             // position/rotation3D 一并隐式动画,滑动收键盘时封面散开拉伸。
             .animation(.easeInOut(duration: 0.25), value: showSearchField)
+
+            // 雪花从封面和播放栏表面飘过(不拦截触摸);
+            // 歌词状态静止,省电不抢可读性。
+            ThemeSnowOverlayView(paused: showLyrics)
         }
         // 服务器下发首页标题 + 板块条：标题下发非空或有可见板块时
         // 才出现；空板块数组保持内置布局（无板块条）。沉浸/暂停隐藏/

@@ -151,13 +151,9 @@ struct ThemeCatalogEntry: Identifiable {
 }
 
 enum ThemeCatalog {
+    // 佬 2026-12-31 定:其他主题全部删掉,只留冬日雪夜
+    // (加内置默认纯黑)。
     static let entries: [ThemeCatalogEntry] = [
-        ThemeCatalogEntry(id: "lava-red-black", name: "熔岩红黑",
-                          swatch: [Color(hex: "#2A0705"), Color(hex: "#FF3B30")]),
-        ThemeCatalogEntry(id: "cream-sheep", name: "奶油懒羊羊",
-                          swatch: [Color(hex: "#FFF6E8"), Color(hex: "#FF7AA2")]),
-        ThemeCatalogEntry(id: "neon-yellow-green", name: "荧光黄绿",
-                          swatch: [Color(hex: "#101602"), Color(hex: "#D2FE02")]),
         ThemeCatalogEntry(id: "snow-night", name: "冬日雪夜",
                           swatch: [.black, .white]),
     ]
@@ -507,14 +503,28 @@ final class ThemeManager: ObservableObject {
     }
 
     private init() {
+        // 已删主题的本地包一并清掉,不留残留。
+        let keep = Set(ThemeCatalog.entries.map(\.id))
+        if let dirs = try? FileManager.default.contentsOfDirectory(
+            at: themesRoot, includingPropertiesForKeys: nil) {
+            for dir in dirs where !keep.contains(dir.lastPathComponent) {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
         refreshInstalled()
         // 已选主题包损坏/丢失自动回默认,不让坏包锁死界面。
         if let selected = UserDefaults.standard
-            .string(forKey: Self.selectedKey), selected != "default" {
+            .string(forKey: Self.selectedKey), selected != "default",
+           ThemeCatalog.entries.contains(where: { $0.id == selected }) {
             if !applyInstalled(id: selected) {
                 UserDefaults.standard.removeObject(forKey: Self.selectedKey)
                 current = .pureBlack
             }
+        } else if let selected = UserDefaults.standard
+            .string(forKey: Self.selectedKey), selected != "default" {
+            // 当前主题已被删:回默认纯黑。
+            UserDefaults.standard.removeObject(forKey: Self.selectedKey)
+            current = .pureBlack
         }
     }
 
@@ -778,11 +788,9 @@ final class ThemeManager: ObservableObject {
 }
 
 /// 主界面背景:默认纯黑与原来完全一致;主题时背景图/渐变,
-/// 动态主题只在背景层内飘雪花(Canvas 低开销),不加动态模糊,
-/// 切换只换参数不重建轮播。animationsPaused 时雪花静止一帧
-/// (歌词状态省电且不抢歌词可读性)。
+/// 不加动态模糊,切换只换参数不重建轮播。雪花不在背景层,
+/// 见 ThemeSnowOverlayView(从封面表面飘过)。
 struct ThemeBackgroundView: View {
-    var animationsPaused: Bool = false
     @ObservedObject private var manager = ThemeManager.shared
 
     var body: some View {
@@ -810,11 +818,6 @@ struct ThemeBackgroundView: View {
                                height: geo.size.height)
                         .clipped()
                 }
-                if theme.animation == .snow {
-                    SnowfallView(paused: animationsPaused)
-                        .frame(width: geo.size.width,
-                               height: geo.size.height)
-                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
@@ -833,49 +836,132 @@ struct ThemeBackgroundView: View {
     }
 }
 
-/// 飘落雪花(冬日雪夜):Canvas 一次画完 72 片,30fps 上限,
-/// 位置由时间确定性推算(无状态、无定时器累积误差)。
-/// 大小/透明度/速度/横移按片分层,缓慢飘落。暂停、系统减少
-/// 动态效果或 App 非活跃时 TimelineView 停帧,只留静止雪花。
-/// 不拦截触摸,不参与布局(尺寸由父层锁死)。
+/// 雪花覆盖层(佬定:从封面和播放栏表面飘过):盖在轮播与
+/// 播放栏之上,不拦截触摸,不参与布局。歌词状态静止一帧,
+/// 省电且不抢歌词可读性。
+struct ThemeSnowOverlayView: View {
+    var paused: Bool = false
+    @ObservedObject private var manager = ThemeManager.shared
+
+    var body: some View {
+        if manager.current.animation == .snow {
+            GeometryReader { geo in
+                SnowfallView(paused: paused)
+                    .frame(width: geo.size.width,
+                           height: geo.size.height)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// 飘落雪花(冬日雪夜):规则六角晶体雪花 ❄️,Canvas 一次
+/// 画完,30fps 上限,位置由时间确定性推算(无状态、无定时器
+/// 累积误差)。轨迹不规则:每片自己的漂移方向(有的向左、
+/// 有的向右、中途慢慢变向,不统一往一个方向),下落忽快
+/// 忽慢,还会慢慢打转。速度/密度由设置页系统滑杆调,
+/// @AppStorage 保存、重启保持。暂停、系统减少动态效果或
+/// App 非活跃时停帧,只留静止雪花。
 struct SnowfallView: View {
     var paused: Bool = false
+    @AppStorage("bobo_snow_speed") private var speedMul: Double = 1.0
+    @AppStorage("bobo_snow_density") private var density: Double = 80
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    private static let flakeCount = 72
-
     var body: some View {
+        let count = min(200, max(20, Int(density.rounded())))
+        let speed = min(2.5, max(0.3, speedMul))
         TimelineView(.animation(
             minimumInterval: 1.0 / 30.0,
             paused: paused || reduceMotion || scenePhase != .active
         )) { timeline in
             Canvas { context, size in
                 let t = timeline.date.timeIntervalSinceReferenceDate
-                for i in 0..<Self.flakeCount {
-                    // 确定性伪随机:同一片雪参数恒定,帧间连续。
-                    let seedX = Self.frac(Double(i + 1) * 0.7548776662)
-                    let seedY = Self.frac(Double(i + 1) * 0.5698402909)
-                    let depth = Self.frac(Double(i + 1) * 0.3819660113)
-                    // 速度:每秒下落屏高 3.5%~7.5%,近大远小同步。
-                    let speed = 0.035 + 0.04 * depth
-                    let yFrac = Self.frac(seedY + t * speed)
-                    let y = yFrac * (size.height + 24) - 12
-                    // 轻微横移摆动,幅度随片不同。
-                    let sway = sin(t * (0.35 + 0.3 * depth)
-                                   + Double(i) * 1.7) * (5 + 8 * depth)
-                    let x = seedX * size.width + sway
-                    let radius = 1.0 + 2.2 * depth
-                    let rect = CGRect(x: x - radius, y: y - radius,
-                                      width: radius * 2,
-                                      height: radius * 2)
-                    context.fill(
-                        Path(ellipseIn: rect),
-                        with: .color(.white.opacity(0.3 + 0.55 * depth)))
+                for i in 0..<count {
+                    drawFlake(i, t: t, speed: speed,
+                              size: size, in: &context)
                 }
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private func drawFlake(_ i: Int, t: Double, speed: Double,
+                           size: CGSize,
+                           in context: inout GraphicsContext) {
+        // 确定性伪随机:同一片雪参数恒定,帧间连续。
+        let seedX = Self.frac(Double(i + 1) * 0.7548776662)
+        let seedY = Self.frac(Double(i + 1) * 0.5698402909)
+        let depth = Self.frac(Double(i + 1) * 0.3819660113)
+        let seedA = Self.frac(Double(i + 1) * 0.6180339887)
+        let seedB = Self.frac(Double(i + 1) * 0.4142135624)
+        let seedC = Self.frac(Double(i + 1) * 0.7320508076)
+
+        // 下落:基础速度随深度分层,叠加周期变化忽快忽慢。
+        let fallSpeed = (0.035 + 0.04 * depth) * speed
+        let wobblePhase = seedA * 6.2832
+        let yFrac = Self.frac(
+            seedY + t * fallSpeed
+            + 0.012 * sin(t * (0.5 + 0.6 * seedB) + wobblePhase))
+        let y = yFrac * (size.height + 48) - 24
+
+        // 横向:每片自己的漂移方向与幅度,随时间慢慢变向;
+        // 再叠两层摆动。没有全局风向,不会一起往一边飘。
+        let driftAmp = (seedB - 0.5) * 140
+        let drift = driftAmp
+            * sin(t * (0.05 + 0.08 * seedC) + seedC * 6.2832)
+        let sway = sin(t * (0.4 + 0.5 * seedA) + Double(i) * 1.7)
+            * (8 + 18 * depth)
+            + sin(t * (1.1 + 0.9 * seedC) + seedA * 12.566)
+            * (3 + 6 * depth)
+        var x = seedX * size.width + drift + sway
+        x = x.truncatingRemainder(dividingBy: size.width + 48)
+        if x < -24 { x += size.width + 48 }
+
+        // 规则六角晶体:大小/透明度随深度,慢慢打转。
+        let radius = (2.5 + 7.5 * depth) * (0.75 + 0.5 * seedC)
+        let rotation = seedA * 3.1416
+            + t * (seedB - 0.5) * 0.9 * speed
+            + 0.3 * sin(t * 0.6 + wobblePhase)
+        let branches = seedC < 0.5 ? 2 : 3
+
+        var ctx = context
+        ctx.translateBy(x: x, y: y)
+        ctx.rotate(by: .radians(rotation))
+        ctx.stroke(
+            Self.flakePath(radius: radius, branches: branches),
+            with: .color(.white.opacity(0.35 + 0.6 * depth)),
+            style: StrokeStyle(lineWidth: max(0.8, radius * 0.11),
+                               lineCap: .round))
+    }
+
+    /// ❄️ 规则雪花路径:6 条等长主臂,每臂对称分叉。
+    nonisolated private static func flakePath(
+        radius: Double, branches: Int) -> Path {
+        var path = Path()
+        for arm in 0..<6 {
+            let angle = Double(arm) * Double.pi / 3
+            let ex = cos(angle) * radius
+            let ey = sin(angle) * radius
+            path.move(to: .zero)
+            path.addLine(to: CGPoint(x: ex, y: ey))
+            for b in 1...branches {
+                let fracPos = 0.35 + 0.28 * Double(b)
+                let branchLen = radius * (0.42 - 0.1 * Double(b))
+                let bx = cos(angle) * radius * fracPos
+                let by = sin(angle) * radius * fracPos
+                for sign in [-1.0, 1.0] {
+                    let ba = angle + sign * 0.85
+                    path.move(to: CGPoint(x: bx, y: by))
+                    path.addLine(to: CGPoint(
+                        x: bx + cos(ba) * branchLen,
+                        y: by + sin(ba) * branchLen))
+                }
+            }
+        }
+        return path
     }
 
     nonisolated private static func frac(_ value: Double) -> Double {
@@ -887,6 +973,8 @@ struct SnowfallView: View {
 
 struct ThemeSettingsSection: View {
     @ObservedObject private var manager = ThemeManager.shared
+    @AppStorage("bobo_snow_speed") private var snowSpeed: Double = 1.0
+    @AppStorage("bobo_snow_density") private var snowDensity: Double = 80
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -910,6 +998,15 @@ struct ThemeSettingsSection: View {
                          isInstalled: manager.isInstalled(entry.id))
             }
 
+            // 雪花速度/密度:系统 Slider,调完即时生效并保存。
+            Divider().overlay(Color.white.opacity(0.13))
+            snowSliderRow(title: "飘落速度",
+                          value: $snowSpeed, range: 0.3...2.5, step: 0.1,
+                          valueText: String(format: "%.1f×", snowSpeed))
+            snowSliderRow(title: "雪花密度",
+                          value: $snowDensity, range: 20...200, step: 10,
+                          valueText: "\(Int(snowDensity.rounded())) 片")
+
             if let message = manager.statusMessage {
                 Text(message)
                     .font(.system(size: 12))
@@ -919,6 +1016,27 @@ struct ThemeSettingsSection: View {
             }
         }
         .task { await manager.refreshRemoteVersions() }
+    }
+
+    private func snowSliderRow(title: String,
+                               value: Binding<Double>,
+                               range: ClosedRange<Double>,
+                               step: Double,
+                               valueText: String) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 14))
+                .foregroundColor(.white)
+                .frame(width: 64, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+                .tint(.white)
+            Text(valueText)
+                .font(.system(size: 13))
+                .foregroundColor(.white.opacity(0.6))
+                .frame(width: 52, alignment: .trailing)
+                .monospacedDigit()
+        }
+        .frame(minHeight: 44)
     }
 
     private func statusText(for id: String) -> String {
