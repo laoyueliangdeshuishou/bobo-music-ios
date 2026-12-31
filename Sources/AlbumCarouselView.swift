@@ -379,9 +379,10 @@ final class CoverCache {
         thumbnailStore.totalCostLimit = 64 * 1024 * 1024
         URLCache.shared.memoryCapacity = 32 * 1024 * 1024
         // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
-        // session + 自有 Covers 目录），上限 300MB 只保留最近使用
-        // （URLCache 自带 LRU）；网易云 API 用自有 session，不受影响。
-        URLCache.shared.diskCapacity = 300 * 1024 * 1024
+        // session + 自有 Covers 目录），磁盘上限 300MB 收紧到 128MB
+        // 只保留最近使用（URLCache 自带 LRU）；网易云 API 用自有
+        // session，不受影响。全量同步规格不变(见下总预算)。
+        URLCache.shared.diskCapacity = 128 * 1024 * 1024
         // 一次性清理存量双份数据：旧版本把 520px 图同时存进了 URLCache，
         // 升级首启清掉，800px 图随后按需重下（中心卡短暂先显 520px 图）。
         let purgeKey = "bobo.coverCache.urlCachePurged.v1"
