@@ -636,7 +636,7 @@ final class AppStore: ObservableObject {
         // 歌词+520 封面到备服务器清单；不阻塞、不弹错误，
         // 流量与 WiFi 都全量，当前播放与邻近优先。
         LibrarySyncService.shared.sync(
-            songs: list, currentSongID: currentSong?.id)
+            songs: list, currentSongID: currentSong?.id, uid: uid)
     }
 
     /// 读取本地缓存,成功则立即显示

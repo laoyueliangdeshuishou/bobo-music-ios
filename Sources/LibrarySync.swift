@@ -36,6 +36,34 @@ final class LibrarySyncService: ObservableObject {
         [baseURL, backupBaseURL]
     }
 
+    /// 佬的网易云 uid:只有他的歌词封面存 InstaBox 服务器,
+    /// 其他账号只本地缓存,绝不调 library 后端(佬 2026-12-31 定)。
+    nonisolated static let ownerUID = 410501829
+    /// 设置「缓存歌词与封面」开关存储键(默认开)。
+    nonisolated static let cacheEnabledKey = "bobo_cache_lyrics_cover"
+
+    /// 三路模式:佬开=服务器同步;别人开=只本地缓存;关=不全量。
+    enum CacheMode: Equatable {
+        case ownerSync
+        case localOnly
+        case off
+    }
+
+    nonisolated static func cacheMode(uid: Int, enabled: Bool) -> CacheMode {
+        guard enabled else { return .off }
+        return uid == ownerUID ? .ownerSync : .localOnly
+    }
+
+    /// 当前模式:开关默认开;uid 取已保存登录 uid(未保存按非 owner,
+    /// 宁可不碰后端也不误发别人歌单)。
+    nonisolated static var currentMode: CacheMode {
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(forKey: cacheEnabledKey) as? Bool ?? true
+        return cacheMode(uid: defaults.integer(forKey: "netease_uid"),
+                         enabled: enabled)
+    }
+
+    @Published private(set) var mode: CacheMode = .localOnly
     @Published private(set) var syncedLyricsCount = 0
     @Published private(set) var syncedCoversCount = 0
     @Published private(set) var lastSyncDate: Date?
@@ -142,6 +170,15 @@ final class LibrarySyncService: ObservableObject {
         }.value
     }
 
+    /// 非 owner 开缓存时:网易云歌词只落本地,不进任何服务器。
+    func saveLocalLyrics(songID: Int, text: String) {
+        guard Self.currentMode == .localOnly, !text.isEmpty else { return }
+        saveLyricEntry(
+            LyricEntry(hash: Self.sha1Hex(Data(text.utf8)),
+                       text: text, override: false),
+            songID: songID)
+    }
+
     private func saveLyricEntry(_ entry: LyricEntry, songID: Int) {
         let url = Self.lyricsDirectory
             .appendingPathComponent("\(songID).json")
@@ -197,7 +234,9 @@ final class LibrarySyncService: ObservableObject {
     nonisolated static func coverURLStrings(
         coverUrl: String, pixelSize: Int
     ) -> [String] {
-        candidateBaseURLs.map {
+        // 非 owner 同步模式绝不碰封面后端,调用方回退网易云 CDN。
+        guard currentMode == .ownerSync else { return [] }
+        return candidateBaseURLs.map {
             coverURLString(base: $0, coverUrl: coverUrl, pixelSize: pixelSize)
         }
     }
@@ -225,7 +264,14 @@ final class LibrarySyncService: ObservableObject {
     /// App 打开（本地缓存 apply）/喜欢列表刷新后调用：后台全量同步，
     /// 不阻塞、不弹错误。同清单 10 分钟内成功过则跳过重复全量比对；
     /// 同步进行中又来新清单则记下、跑完补跑最新一份。
-    func sync(songs: [NeteaseSong], currentSongID: Int?) {
+    func sync(songs: [NeteaseSong], currentSongID: Int?, uid: Int) {
+        let defaults = UserDefaults.standard
+        let enabled = defaults.object(
+            forKey: Self.cacheEnabledKey) as? Bool ?? true
+        mode = Self.cacheMode(uid: uid, enabled: enabled)
+        // 关=不全量只播放临时;别人开=只本地缓存。
+        // 两者都绝不调 sync-list/diff/bundle/封面后端,不发歌单。
+        guard mode == .ownerSync else { return }
         guard !songs.isEmpty else { return }
         if isSyncing {
             pendingSync = (songs, currentSongID)
@@ -270,7 +316,7 @@ final class LibrarySyncService: ObservableObject {
             if let pending = pendingSync {
                 pendingSync = nil
                 sync(songs: pending.songs,
-                     currentSongID: pending.currentSongID)
+                     currentSongID: pending.currentSongID, uid: uid)
             }
         }
     }
@@ -316,6 +362,7 @@ final class LibrarySyncService: ObservableObject {
         // 1) sync-list：只发元数据，绝不带网易云 cookie/凭据
         //    （专用 session 无 cookie 存储，见 makeSession）。
         let listPayload: [String: Any] = [
+            "uid": Self.ownerUID,
             "songs": songs.map { song in
                 [
                     "id": song.id,

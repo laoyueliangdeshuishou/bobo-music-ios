@@ -11,9 +11,10 @@ struct LoginView: View {
     @State private var showLogoutConfirmation = false
     /// 「缓存歌词与封面」开关(预览):默认开,保持现有全量缓存行为。
     @AppStorage("bobo_cache_lyrics_cover") private var cacheLyricsCover = true
-    /// owner 判定占位:正式落地时换成佬账号 uid 判定
-    /// (佬账号开=同步到 InstaBox;其他账号开=只缓存本地)。
-    private static let isOwnerAccountPlaceholder = true
+    /// owner 判定:佬 uid 开=同步到 InstaBox;其他账号开=只缓存本地。
+    private var isOwnerAccount: Bool {
+        store.uid == LibrarySyncService.ownerUID
+    }
 
     var body: some View {
         NavigationStack {
@@ -140,9 +141,9 @@ struct LoginView: View {
 
     private var cacheLyricsCoverSubtitle: String {
         if !cacheLyricsCover {
-            return "关闭后不全量缓存歌词与封面"
+            return "关闭后不全量缓存，只在播放时临时加载"
         }
-        if Self.isOwnerAccountPlaceholder {
+        if isOwnerAccount {
             return "开启后歌词与封面同步到服务器（InstaBox）· \(librarySync.statusLine)"
         }
         return "开启后只缓存到本地，不上传服务器"
