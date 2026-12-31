@@ -21,6 +21,10 @@ jobs:
     resource_class: m4pro.medium
     steps:
       - checkout
+      - restore_cache:
+          keys:
+            - spm-{{ checksum "project.yml" }}-{{ checksum "Package.resolved" }}
+            - spm-
       - run:
           name: Build unsigned IPA
           command: |
@@ -43,22 +47,6 @@ jobs:
             WIDTH=$(sips -g pixelWidth "$ICON_TARGET" | awk '/pixelWidth/ {print $2}')
             HEIGHT=$(sips -g pixelHeight "$ICON_TARGET" | awk '/pixelHeight/ {print $2}')
             test "$WIDTH" = "1024" && test "$HEIGHT" = "1024"
-            cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
-            {
-              "images": [
-                {
-                  "filename": "AppIcon.png",
-                  "idiom": "universal",
-                  "platform": "ios",
-                  "size": "1024x1024"
-                }
-              ],
-              "info": {
-                "author": "xcode",
-                "version": 1
-              }
-            }
-            JSON
             xcodegen generate
             mkdir -p BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
             cp Package.resolved BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
@@ -101,6 +89,11 @@ jobs:
             mkdir -p artifacts
             cp BOBO_MUSIC.ipa artifacts/
             cp build.log artifacts/ || true
+      - save_cache:
+          key: spm-{{ checksum "project.yml" }}-{{ checksum "Package.resolved" }}
+          paths:
+            - ~/Library/Caches/org.swift.swiftpm
+            - build/SourcePackages
       - store_artifacts:
           path: artifacts
 

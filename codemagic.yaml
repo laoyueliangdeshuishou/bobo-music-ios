@@ -41,22 +41,6 @@ workflows:
           WIDTH=$(sips -g pixelWidth "$ICON_TARGET" | awk '/pixelWidth/ {print $2}')
           HEIGHT=$(sips -g pixelHeight "$ICON_TARGET" | awk '/pixelHeight/ {print $2}')
           test "$WIDTH" = "1024" && test "$HEIGHT" = "1024"
-          cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
-          {
-            "images": [
-              {
-                "filename": "AppIcon.png",
-                "idiom": "universal",
-                "platform": "ios",
-                "size": "1024x1024"
-              }
-            ],
-            "info": {
-              "author": "xcode",
-              "version": 1
-            }
-          }
-          JSON
       - name: Generate Xcode project
         script: |
           xcodegen generate
@@ -108,6 +92,9 @@ workflows:
           cp -R "$APP" Payload/
           ditto -c -k --norsrc --noextattr --keepParent Payload BOBO_MUSIC.ipa
           unzip -l BOBO_MUSIC.ipa | head -25
+    cache_paths:
+      - $HOME/Library/Caches/org.swift.swiftpm
+      - build/SourcePackages
     artifacts:
       - BOBO_MUSIC.ipa
       - build.log
