@@ -152,8 +152,10 @@ enum ThemePackError: LocalizedError {
         case .downloadFailed: return "主题包下载失败，检查网络后重试"
         case .sizeMismatch, .checksumMismatch:
             return "主题包校验失败，未应用，当前主题保持不变"
-        case .unsafeArchive, .invalidManifest:
-            return "主题包内容不合法，未应用，当前主题保持不变"
+        case .unsafeArchive:
+            return "主题包解压失败，未应用，当前主题保持不变"
+        case .invalidManifest:
+            return "主题包清单不合法，未应用，当前主题保持不变"
         case .cancelled: return "已取消下载"
         }
     }
@@ -227,7 +229,13 @@ enum ThemePackValidator {
         }
         var entryCount = 0
         var totalBytes: UInt64 = 0
-        let stagingPath = stagingDir.standardizedFileURL.path
+        // 规范化 staging 根目录:真机临时目录在 /var/... 下,
+        // standardizedFileURL 对已存在目录与尚不存在的目标文件
+        // 可能一个解析成 /private/var/...、一个保留 /var/...,
+        // 直接做字符串前缀比对会把合法条目误拒。故两边都先
+        // resolvingSymlinksInPath 再按路径组件比对。
+        let stagingComponents = stagingDir
+            .resolvingSymlinksInPath().standardizedFileURL.pathComponents
         for entry in archive {
             entryCount += 1
             guard entryCount <= maxEntries,
@@ -245,13 +253,28 @@ enum ThemePackValidator {
                 throw ThemePackError.unsafeArchive
             }
             let dest = stagingDir.appendingPathComponent(entry.path)
-            guard dest.standardizedFileURL.path
-                    .hasPrefix(stagingPath + "/") else {
+            let parent = dest.deletingLastPathComponent()
+            try fm.createDirectory(
+                at: parent, withIntermediateDirectories: true)
+            // 父目录已真实存在,先解析其符号链接再拼文件名,
+            // 与 staging 根目录同口径规范化后做组件级前缀校验。
+            // isSafeEntryPath 已拒绝 ..、.、绝对路径与反斜杠,
+            // 这里再兜底防符号链接穿越,防护强度不降。
+            let destComponents = parent.resolvingSymlinksInPath()
+                .standardizedFileURL
+                .appendingPathComponent(dest.lastPathComponent)
+                .pathComponents
+            guard destComponents.count > stagingComponents.count,
+                  Array(destComponents.prefix(stagingComponents.count))
+                    == stagingComponents else {
                 throw ThemePackError.unsafeArchive
             }
-            try fm.createDirectory(
-                at: dest.deletingLastPathComponent(),
-                withIntermediateDirectories: true)
+            // 目标已存在且是符号链接时拒绝,防 extract 跟随链接写出。
+            if let values = try? dest.resourceValues(
+                forKeys: [.isSymbolicLinkKey]),
+               values.isSymbolicLink == true {
+                throw ThemePackError.unsafeArchive
+            }
             do {
                 _ = try archive.extract(entry, to: dest)
             } catch {
