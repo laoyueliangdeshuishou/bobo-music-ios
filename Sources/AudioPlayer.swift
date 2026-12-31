@@ -46,6 +46,15 @@ final class AudioPlayer: ObservableObject {
     private var urls: [Int: SongPlaybackSource] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<SongPlaybackSource?, Never>] = [:]
+    /// 地址代次：淘汰/清缓存/LRU 淘汰时递增，在途请求完成时
+    /// 代次已变则结果不写回缓存（取消只是协作式，请求仍可能
+    /// 成功返回）。inflightGenerations 记每个在途任务的代次，
+    /// 完成清理时只删自己的登记，不误删淘汰后新起的任务。
+    private var addressGenerations: [Int: Int] = [:]
+    private var inflightGenerations: [Int: Int] = [:]
+    /// 预热 asset 纪元：任一 asset 被淘汰/全清时递增，在途预热
+    /// 完成时纪元已变则不把已淘汰的 asset 写回。
+    private var assetEpoch = 0
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
     private var assetStamps: [URL: Date] = [:]
@@ -775,6 +784,7 @@ final class AudioPlayer: ObservableObject {
         resetPlaybackWatchdog()
 
         // 预热的 asset 同样已失效，全部丢弃，下次切歌重新预热
+        assetEpoch += 1
         assets.removeAll()
         assetOrder.removeAll()
         assetStamps.removeAll()
@@ -944,19 +954,34 @@ final class AudioPlayer: ObservableObject {
     // 不会命中只剩几十秒有效期的临界地址。
     private let urlCacheTTL: TimeInterval = 12 * 60
 
+    private func addressGeneration(for id: Int) -> Int {
+        addressGenerations[id] ?? 0
+    }
+
     func address(for id: Int) async -> SongPlaybackSource? {
         if let hit = urls[id], Date().timeIntervalSince(stamps[id] ?? .distantPast) < urlCacheTTL {
             return hit
         }
         if let job = inflight[id] { return await job.value }
+        let generation = addressGeneration(for: id)
         let job = Task<SongPlaybackSource?, Never> {
             guard let source = try? await NeteaseAPI.shared.fetchSongURL(id: id) else { return nil }
-            self.remember(id: id, source: source)
+            // 淘汰后在途结果不写回：代次已变（淘汰/清缓存/LRU）
+            // 或任务已取消时只把结果交给原调用方，不进缓存。
+            if !Task.isCancelled,
+               generation == self.addressGeneration(for: id) {
+                self.remember(id: id, source: source)
+            }
             return source
         }
         inflight[id] = job
+        inflightGenerations[id] = generation
         let source = await job.value
-        inflight[id] = nil
+        // 只清自己的登记：淘汰后新起的任务不能被旧任务误删。
+        if inflightGenerations[id] == generation {
+            inflight[id] = nil
+            inflightGenerations[id] = nil
+        }
         return source
     }
 
@@ -964,22 +989,33 @@ final class AudioPlayer: ObservableObject {
     /// 在回到前台检测到 item 失败时调用，确保重播时拿到新鲜 URL。
     /// 退出登录清签名地址与预热 asset，防下一账号复用旧地址。
     func clearAddressCache() {
+        // 先递增全部已知 id 的代次再取消：在途请求即使成功
+        // 返回也不写回。代次表不清零，清零会让旧代次重新对上。
+        for id in Set(inflight.keys).union(urls.keys) {
+            addressGenerations[id] = addressGeneration(for: id) + 1
+        }
         for job in inflight.values { job.cancel() }
         inflight.removeAll()
+        inflightGenerations.removeAll()
         urls.removeAll()
         stamps.removeAll()
+        assetEpoch += 1
         assets.removeAll()
         assetOrder.removeAll()
         assetStamps.removeAll()
     }
 
     func evictAddress(for id: Int) {
+        // 先递增代次：在途请求完成时据此放弃写回，淘汰不被
+        // 迟到的成功结果撤销。
+        addressGenerations[id] = addressGeneration(for: id) + 1
         // 地址失效时对应预热 asset 一并淘汰，避免 play() 复用到过期签名地址。
         if let source = urls[id] { evictAsset(for: source.url) }
         urls.removeValue(forKey: id)
         stamps.removeValue(forKey: id)
         inflight[id]?.cancel()
         inflight.removeValue(forKey: id)
+        inflightGenerations.removeValue(forKey: id)
     }
 
     /// LRU 淘汰：超过 400 条时移除最老的 25%，保留最近预热的地址。
@@ -990,8 +1026,15 @@ final class AudioPlayer: ObservableObject {
         let evictCount = urls.count / 4
         let oldest = stamps.sorted { $0.value < $1.value }.prefix(evictCount).map(\.key)
         for key in oldest {
+            // LRU 淘汰同样递增代次并取消在途：被淘汰 id 的
+            // 在途结果写回会立刻撤销淘汰、缓存上限失守。
+            addressGenerations[key] = addressGeneration(for: key) + 1
+            if let evicted = urls[key] { evictAsset(for: evicted.url) }
             urls.removeValue(forKey: key)
             stamps.removeValue(forKey: key)
+            inflight[key]?.cancel()
+            inflight.removeValue(forKey: key)
+            inflightGenerations.removeValue(forKey: key)
         }
     }
 
@@ -1011,11 +1054,19 @@ final class AudioPlayer: ObservableObject {
         let requestedAt = Date()
         let batch = Task { (try? await NeteaseAPI.shared.fetchSongURLs(ids: needed)) ?? [:] }
         for id in needed {
+            let generation = addressGeneration(for: id)
+            inflightGenerations[id] = generation
             inflight[id] = Task<SongPlaybackSource?, Never> {
                 let fetched = await batch.value
-                // evictAddress 取消后不再回填，避免把已清除的旧地址写回缓存。
-                guard !Task.isCancelled else { return nil }
-                self.inflight[id] = nil
+                // 淘汰后不再回填：取消与代次双校验，避免把已
+                // 清除的旧地址写回缓存；清理只删自己的登记。
+                guard !Task.isCancelled,
+                      generation == self.addressGeneration(for: id)
+                else { return nil }
+                if self.inflightGenerations[id] == generation {
+                    self.inflight[id] = nil
+                    self.inflightGenerations[id] = nil
+                }
                 // 批量请求期间若已有更新的地址写入，不用较旧的批量结果覆盖。
                 if let stamp = self.stamps[id], stamp > requestedAt, let current = self.urls[id] {
                     return current
@@ -1035,6 +1086,7 @@ final class AudioPlayer: ObservableObject {
     private let warmedAssetTTL: TimeInterval = 10 * 60
 
     private func evictAsset(for url: URL) {
+        assetEpoch += 1
         assets.removeValue(forKey: url)
         assetStamps.removeValue(forKey: url)
         assetOrder.removeAll { $0 == url }
@@ -1042,8 +1094,15 @@ final class AudioPlayer: ObservableObject {
 
     /// 解析地址后,为该歌曲预热 AVURLAsset,切歌时可更快起播
     func warmAsset(for id: Int) {
+        let generation = addressGeneration(for: id)
+        let epoch = assetEpoch
         Task {
             guard let url = await address(for: id)?.url else { return }
+            // 取址期间地址被淘汰/asset 被清：不把已淘汰的
+            // asset 写回，play() 时按新地址现建。
+            guard generation == addressGeneration(for: id),
+                  epoch == assetEpoch,
+                  urls[id]?.url == url else { return }
             if assets[url] != nil {
                 // 已有新鲜预热直接复用；过期则淘汰后重新预热。
                 if Date().timeIntervalSince(assetStamps[url] ?? .distantPast) < warmedAssetTTL { return }
@@ -1056,10 +1115,13 @@ final class AudioPlayer: ObservableObject {
             if assetOrder.count > 6 {
                 evictAsset(for: assetOrder[0])
             }
+            let writtenEpoch = assetEpoch
             // 预热失败或不可播时淘汰，别把坏 asset 留给 play() 复用；
             // 仅当缓存里仍是本次 asset 时才删，避免误删期间新建的。
+            // 加载期间被淘汰（纪元已变）同样不留。
             let playable = (try? await asset.load(.isPlayable)) ?? false
-            if !playable, assets[url] === asset {
+            if (!playable || writtenEpoch != assetEpoch),
+               assets[url] === asset {
                 evictAsset(for: url)
             }
         }
