@@ -5,6 +5,7 @@
 - Source: https://github.com/Jakubantalik/Libraries.dev
 - Pinned revision: d25a1ec56affa146096b509626b2eb87ce8d1587
 - License: MIT
+- Platform floor: iOS 17 / macOS 14 (matches app deployment target iOS 17)
 
 MIT License
 
@@ -32,4 +33,5 @@ SOFTWARE.
 
 - Source: https://github.com/weichsel/ZIPFoundation (0.9.20)
 - License: MIT
+- Platform floor: iOS 9
 - Used for: downloading and extracting theme skin packs (zip) in Settings.

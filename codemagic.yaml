@@ -66,6 +66,8 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             2>&1 | tee build.log || {
               echo "===== 构建错误摘要 ====="
               grep -E "error:|ld: |Undefined symbol|clang: error|BUILD FAILED|The following build commands failed" build.log | tail -50
@@ -77,16 +79,15 @@ workflows:
           set -e
           APP="build/Build/Products/Release-iphoneos/${APP_NAME}.app"
           test -d "$APP"
-          if [ ! -f "$APP/Info.plist" ]; then
-            cp Info.plist "$APP/Info.plist"
-          fi
+          test -f "$APP/Info.plist"
           test -s "$APP/Assets.car"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon" "$APP/Info.plist" >/dev/null
-          plutil -replace CFBundleExecutable -string "$APP_NAME" "$APP/Info.plist"
-          plutil -replace CFBundleIdentifier -string "com.bobo.music" "$APP/Info.plist"
-          plutil -replace CFBundleName -string "$APP_NAME" "$APP/Info.plist"
-          plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$APP/Info.plist"
-          plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Info.plist"
+          # Info.plist 只校验不改写：值应由工程设置展开，漂移直接失败
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")" = "$APP_NAME"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")" = "com.bobo.music"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$APP/Info.plist")" = "$APP_NAME"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")" = "$APP_VERSION"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")" = "$BUILD_NUMBER"
           rm -rf Payload BOBO_MUSIC.ipa
           mkdir -p Payload
           cp -R "$APP" Payload/
