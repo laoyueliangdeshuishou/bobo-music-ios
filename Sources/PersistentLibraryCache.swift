@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import ImageIO
 
 /// BOBO MUSIC 本地持久化资料与封面存储。
 /// 歌曲列表按网易云 UID 隔离；公开封面按请求 URL 的 SHA-256 去重。
@@ -178,6 +179,12 @@ enum PersistentLibraryCache {
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
                 return nil
             }
+            // 空文件是坏封面：删掉并按未命中处理，调用方走网络重下，
+            // 不再每次命中空文件返回空数据。
+            guard !data.isEmpty else {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
             // LRU touch 节流：修改时间早于约 1 天才更新，避免每次命中都写盘。
             if let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
                Date().timeIntervalSince(modified) > 86_400 {
@@ -188,8 +195,30 @@ enum PersistentLibraryCache {
         }.value
     }
 
+    /// 落盘前校验图片数据：能被 ImageIO 识别出类型且至少一帧
+    /// 才写入。错误页 HTML、截断到只剩残片等坏数据不落盘，
+    /// 避免坏封面入目录后每次命中都解码失败、永不重下。
+    /// 只验头部不全量解码，全量同步数千张也不拖慢；
+    /// 头部完好但正文截断的由读取侧解码失败删文件兜底。
+    private static func isDecodableImageData(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != nil else { return false }
+        return CGImageSourceGetCount(source) > 0
+    }
+
+    /// 删除指定封面文件（读取解码失败时清坏文件）。
+    /// 与保存/clear 共用串行队列，删除与在途保存不穿插。
+    static func removeCoverData(for key: String) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            saveQueue.async {
+                try? FileManager.default.removeItem(at: coverFileURL(for: key))
+                continuation.resume()
+            }
+        }
+    }
+
     static func saveCoverData(_ data: Data, for key: String) async {
-        guard !data.isEmpty else { return }
+        guard !data.isEmpty, isDecodableImageData(data) else { return }
         // 与 clear 共用串行队列并复查代次：在途封面保存不把
         // 已清掉的封面目录写回。
         let generation = saveGeneration.current()
