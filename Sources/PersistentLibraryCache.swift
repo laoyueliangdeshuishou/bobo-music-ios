@@ -16,6 +16,26 @@ enum PersistentLibraryCache {
     private static let coverCacheTrimTargetBytes = 1_050_000_000
     private static let trimState = CoverTrimState()
 
+    /// 保存代次：clear 时递增，clear 之前发起、尚未落盘的保存
+    /// （歌曲列表/封面）在串行队列里复查代次后放弃，不把已清掉
+    /// 的数据写回。clear 之后新发起的保存用新代次、正常落盘。
+    private final class SaveGenerationState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+
+        func current() -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+
+        func bump() {
+            lock.lock(); defer { lock.unlock() }
+            value += 1
+        }
+    }
+
+    private static let saveGeneration = SaveGenerationState()
+
     /// trim 的并发与节流状态，全部经锁保护。
     private final class CoverTrimState: @unchecked Sendable {
         private let lock = NSLock()
@@ -98,36 +118,52 @@ enum PersistentLibraryCache {
               let songs = try? JSONDecoder().decode([NeteaseSong].self, from: data) else {
             return nil
         }
-        try? data.write(to: destination, options: .atomic)
+        // 迁移写盘走串行队列并复查代次：与 clear 并发时不把
+        // 已清掉的列表写回（歌曲本身照常返回给调用方显示）。
+        let generation = saveGeneration.current()
+        saveQueue.async {
+            guard saveGeneration.current() == generation else { return }
+            try? data.write(to: destination, options: .atomic)
+        }
         return songs
     }
 
-    /// 歌曲列表写盘串行队列：JSON 编码与 atomic 写盘移出主线程，
-    /// 串行保证多次保存不乱序、后写覆盖先写。
+    /// 写盘串行队列：歌曲列表、封面保存与 clear 删除共用一条，
+    /// 串行保证多次保存不乱序，且 clear 的删除不会被在途保存
+    /// 穿插写回；配合保存代次双重防复活。
     private static let saveQueue = DispatchQueue(
         label: "bobo.library-cache.save", qos: .utility
     )
 
     static func saveSongs(_ songs: [NeteaseSong], uid: Int) {
+        let generation = saveGeneration.current()
         saveQueue.async {
-            guard let data = try? JSONEncoder().encode(songs) else { return }
+            guard saveGeneration.current() == generation,
+                  let data = try? JSONEncoder().encode(songs) else { return }
             let destination = libraryDirectory(uid: uid).appendingPathComponent("liked_songs.json")
             try? data.write(to: destination, options: .atomic)
         }
     }
 
     static func clear(uid: Int) async {
-        await Task.detached(priority: .utility) {
-            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent(rootName, isDirectory: true)
-            let library = base.appendingPathComponent(libraryName, isDirectory: true)
-                .appendingPathComponent(String(uid), isDirectory: true)
-            try? FileManager.default.removeItem(at: library)
-            try? FileManager.default.removeItem(at: base.appendingPathComponent(coverName, isDirectory: true))
-            // 同步歌词与 hash 清单随清除缓存一并删除。
-            try? FileManager.default.removeItem(
-                at: base.appendingPathComponent("LibrarySync", isDirectory: true))
-        }.value
+        // 先递增代次作废在途保存，再把删除排进同一串行队列：
+        // 排在删除前的保存先落盘后被删，排在删除后但代次已旧的
+        // 保存复查时放弃，清掉的数据不被写回。
+        saveGeneration.bump()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            saveQueue.async {
+                let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent(rootName, isDirectory: true)
+                let library = base.appendingPathComponent(libraryName, isDirectory: true)
+                    .appendingPathComponent(String(uid), isDirectory: true)
+                try? FileManager.default.removeItem(at: library)
+                try? FileManager.default.removeItem(at: base.appendingPathComponent(coverName, isDirectory: true))
+                // 同步歌词与 hash 清单随清除缓存一并删除。
+                try? FileManager.default.removeItem(
+                    at: base.appendingPathComponent("LibrarySync", isDirectory: true))
+                continuation.resume()
+            }
+        }
     }
 
     static func hasCoverData(for key: String) async -> Bool {
@@ -154,10 +190,20 @@ enum PersistentLibraryCache {
 
     static func saveCoverData(_ data: Data, for key: String) async {
         guard !data.isEmpty else { return }
-        await Task.detached(priority: .utility) {
-            try? data.write(to: coverFileURL(for: key), options: .atomic)
-        }.value
-        if trimState.recordSave() {
+        // 与 clear 共用串行队列并复查代次：在途封面保存不把
+        // 已清掉的封面目录写回。
+        let generation = saveGeneration.current()
+        let written = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            saveQueue.async {
+                guard saveGeneration.current() == generation else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let ok = (try? data.write(to: coverFileURL(for: key), options: .atomic)) != nil
+                continuation.resume(returning: ok)
+            }
+        }
+        if written, trimState.recordSave() {
             trimCoverCacheIfNeeded(bypassInterval: true)
         }
     }

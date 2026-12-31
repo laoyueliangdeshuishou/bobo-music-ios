@@ -216,7 +216,13 @@ actor AudioFileCache {
 
     func setActivePlayback(songID: Int, quality: Int) {
         let key = Self.makeKey(songID: songID, quality: quality)
-        guard activePlaybackKey != key else { return }
+        if activePlaybackKey == key {
+            // 清缓存后同 key 恢复播放：受保护文件继续保留，复位
+            // clearRequested，后续歌曲可重新入缓存，不再卡死到
+            // 切歌/停止才恢复（旧实现在此提前返回、永不复位）。
+            clearRequested = false
+            return
+        }
         activePlaybackKey = key
         // 切到新曲：只保留当前曲一个待缓存任务。删掉非当前曲的
         // pending 并取消其在途下载（取消走 download 的 catch 清理
@@ -412,7 +418,9 @@ actor AudioFileCache {
         pending.removeAll()
         // 在途下载一并取消，避免清理后又把文件下回来入索引。
         for task in inFlight.values { task.cancel() }
-        clearRequested = true
+        // 无正在播放文件需保护时不置 clearRequested：否则 enqueue
+        // 被无谓挡住，要等下次切歌/停止才复位。
+        clearRequested = activePlaybackKey != nil
         removeAllExceptActivePlayback()
         saveIndex()
     }
