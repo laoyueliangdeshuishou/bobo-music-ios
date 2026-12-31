@@ -443,7 +443,8 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
                     downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse,
-           http.statusCode != 200 {
+           http.statusCode != 200
+            || !(http.url.map(ThemeManager.isAllowedThemeURL) ?? false) {
             finish(.failure(ThemePackError.downloadFailed))
             return
         }
@@ -455,6 +456,15 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
         } catch {
             finish(.failure(ThemePackError.downloadFailed))
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // 重定向终点必须仍在主题白名单内，否则不跟随。
+        completionHandler(request.url.map(
+            ThemeManager.isAllowedThemeURL) == true ? request : nil)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -596,10 +606,27 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    /// 主题请求固定域名白名单（字面量钉死，不从候选配置派生）：
+    /// index 与 zip 同源时 sha256 只防损坏，白名单+重定向拦截
+    /// 至少保证包只能来自自有三条线路。真正的防篡改需后端离线
+    /// 私钥签名（oo 配套），App 侧不假装已解决。
+    nonisolated static let allowedThemeHosts: Set<String> = [
+        "ihor.cc.cd",
+        "vyjemfb8-express-my-first-app.apps-5.websson.cloud",
+        "8787-agrjzewqxkuglos75h7emni7o4.instabox.tech",
+    ]
+
+    nonisolated static func isAllowedThemeURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https"
+            && allowedThemeHosts.contains(url.host?.lowercased() ?? "")
+            && url.path.hasPrefix("/api/v1/themes/")
+    }
+
     /// 下载 -> 校验 sha256 -> 解压校验 -> 原子替换 -> 应用。
     /// 任一失败保持当前主题,只在设置页提示。
     func downloadAndApply(id: String) async {
-        guard downloadingID == nil else { return }
+        guard downloadingID == nil,
+              ThemePackValidator.isValidThemeID(id) else { return }
         downloadingID = id
         downloadProgress = 0
         statusMessage = nil
@@ -629,6 +656,11 @@ final class ThemeManager: ObservableObject {
                 let entries = try await fetchIndex(from: base)
                 guard let entry = entries.first(where: { $0.id == id })
                 else { throw ThemePackError.notInIndex }
+                // 防降级：不许用旧版本包覆盖已装新版。
+                if let installed = installedVersions[id],
+                   (entry.version ?? 1) < installed {
+                    throw ThemePackError.checksumMismatch
+                }
                 let zipURL = Self.cacheBustedURL(
                     base.appendingPathComponent(
                         "api/v1/themes/\(id).zip"))
@@ -715,7 +747,9 @@ final class ThemeManager: ObservableObject {
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         let (data, response) = try await URLSession.shared.data(
             for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let finalURL = response.url,
+              Self.isAllowedThemeURL(finalURL) else {
             throw ThemePackError.indexUnavailable
         }
         if let entries = try? JSONDecoder().decode(
