@@ -132,7 +132,7 @@ struct LoginView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(16)
-        .background { GlassBarBackground(radius: 22, transparent: true) }
+        .background { SettingsCardGlassBackground() }
     }
 
     private var functionsCard: some View {
@@ -178,7 +178,7 @@ struct LoginView: View {
         .foregroundColor(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background { GlassBarBackground(radius: 22, transparent: true) }
+        .background { SettingsCardGlassBackground() }
     }
 
     private var qrView: some View {
@@ -257,6 +257,19 @@ struct LoginView: View {
             }
         }
         model.start(onSuccess: success)
+    }
+}
+
+
+/// 设置卡片背景：iOS 26 用系统 clear 玻璃，旧系统回退原透明玻璃。
+private struct SettingsCardGlassBackground: View {
+    var body: some View {
+        if #available(iOS 26, *) {
+            Color.clear
+                .glassEffect(.clear, in: .rect(cornerRadius: 22))
+        } else {
+            GlassBarBackground(radius: 22, transparent: true)
+        }
     }
 }
 
