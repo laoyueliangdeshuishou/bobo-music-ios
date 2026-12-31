@@ -902,8 +902,8 @@ struct ThemeBackgroundView: View {
 }
 
 /// 雪花覆盖层(佬定:从封面和播放栏表面飘过):盖在轮播与
-/// 播放栏之上,不拦截触摸,不参与布局。歌词状态静止一帧,
-/// 省电且不抢歌词可读性。
+/// 播放栏之上,不拦截触摸,不参与布局。歌词时继续飘(佬定);
+/// sheet 遮挡时由调用方 paused 停帧省电。
 struct ThemeSnowOverlayView: View {
     var paused: Bool = false
     @ObservedObject private var manager = ThemeManager.shared
@@ -934,12 +934,15 @@ struct SnowfallView: View {
     @AppStorage("bobo_snow_density") private var density: Double = 80
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    /// 低电量模式降到 15fps(样子不变,只是帧率减半省电);
+    /// 监听系统通知,开关低电量即时生效。
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     var body: some View {
         let count = min(200, max(20, Int(density.rounded())))
         let speed = min(2.5, max(0.3, speedMul))
         TimelineView(.animation(
-            minimumInterval: 1.0 / 30.0,
+            minimumInterval: lowPower ? 1.0 / 15.0 : 1.0 / 30.0,
             paused: paused || reduceMotion || scenePhase != .active
         )) { timeline in
             Canvas { context, size in
@@ -951,18 +954,43 @@ struct SnowfallView: View {
             }
         }
         .allowsHitTesting(false)
+        .onReceive(NotificationCenter.default.publisher(
+            for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
     }
+
+    /// 每片雪的确定性参数只算一次(200 片上限预计算),
+    /// 每帧不再重算种子/深度/半径/分叉数。
+    private struct FlakeParams {
+        let seedX, seedY, depth, seedA, seedB, seedC: Double
+        let radius: Double
+        let branches: Int
+    }
+    private static let flakeParams: [FlakeParams] = (0..<200).map { i in
+        let seedC = frac(Double(i + 1) * 0.7320508076)
+        let depth = frac(Double(i + 1) * 0.3819660113)
+        return FlakeParams(
+            seedX: frac(Double(i + 1) * 0.7548776662),
+            seedY: frac(Double(i + 1) * 0.5698402909),
+            depth: depth,
+            seedA: frac(Double(i + 1) * 0.6180339887),
+            seedB: frac(Double(i + 1) * 0.4142135624),
+            seedC: seedC,
+            radius: (2.5 + 7.5 * depth) * (0.75 + 0.5 * seedC),
+            branches: seedC < 0.5 ? 2 : 3)
+    }
+    /// 单位半径雪花路径只建两份(分叉 2/3),每帧缩放复用,
+    /// 不再为每片每帧重建六臂分叉 Path。
+    private static let unitPath2 = flakePath(radius: 1, branches: 2)
+    private static let unitPath3 = flakePath(radius: 1, branches: 3)
 
     private func drawFlake(_ i: Int, t: Double, speed: Double,
                            size: CGSize,
                            in context: inout GraphicsContext) {
-        // 确定性伪随机:同一片雪参数恒定,帧间连续。
-        let seedX = Self.frac(Double(i + 1) * 0.7548776662)
-        let seedY = Self.frac(Double(i + 1) * 0.5698402909)
-        let depth = Self.frac(Double(i + 1) * 0.3819660113)
-        let seedA = Self.frac(Double(i + 1) * 0.6180339887)
-        let seedB = Self.frac(Double(i + 1) * 0.4142135624)
-        let seedC = Self.frac(Double(i + 1) * 0.7320508076)
+        let f = Self.flakeParams[i]
+        let seedX = f.seedX, seedY = f.seedY, depth = f.depth
+        let seedA = f.seedA, seedB = f.seedB, seedC = f.seedC
 
         // 下落:基础速度随深度分层,叠加周期变化忽快忽慢。
         let fallSpeed = (0.035 + 0.04 * depth) * speed
@@ -986,20 +1014,21 @@ struct SnowfallView: View {
         if x < -24 { x += size.width + 48 }
 
         // 规则六角晶体:大小/透明度随深度,慢慢打转。
-        let radius = (2.5 + 7.5 * depth) * (0.75 + 0.5 * seedC)
+        let radius = f.radius
         let rotation = seedA * 3.1416
             + t * (seedB - 0.5) * 0.9 * speed
             + 0.3 * sin(t * 0.6 + wobblePhase)
-        let branches = seedC < 0.5 ? 2 : 3
 
         var ctx = context
         ctx.translateBy(x: x, y: y)
         ctx.rotate(by: .radians(rotation))
+        ctx.scaleBy(x: radius, y: radius)
         ctx.stroke(
-            Self.flakePath(radius: radius, branches: branches),
+            f.branches == 2 ? Self.unitPath2 : Self.unitPath3,
             with: .color(.white.opacity(0.35 + 0.6 * depth)),
-            style: StrokeStyle(lineWidth: max(0.8, radius * 0.11),
-                               lineCap: .round))
+            style: StrokeStyle(
+                lineWidth: max(0.8, radius * 0.11) / radius,
+                lineCap: .round))
     }
 
     /// ❄️ 规则雪花路径:6 条等长主臂,每臂对称分叉。
