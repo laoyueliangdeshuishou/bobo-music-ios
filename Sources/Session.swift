@@ -63,7 +63,10 @@ extension NeteaseAPI {
         UserDefaults.standard.set(true, forKey: Self.installedMarkerKey)
         guard dict["MUSIC_U"] != nil else { return false }
         // 写 Keychain 失败不回退明文 UserDefaults(既有安全取舍)。
-        guard Self.writeKeychain(dict) else { return false }
+        guard Self.writeKeychain(dict) else {
+            AppLog.session.error("keychain write failed, session not persisted")
+            return false
+        }
         UserDefaults.standard.removeObject(forKey: Self.legacyStoreKey)
         // 服务端下发的持久凭证 cookie 降级为会话版：真凭证只留
         // Keychain（ThisDeviceOnly），cookie jar 不再长期落盘。

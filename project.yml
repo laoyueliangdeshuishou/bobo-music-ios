@@ -26,6 +26,7 @@ targets:
     sources:
       - path: Assets.xcassets
       - path: Sources
+      - path: PrivacyInfo.xcprivacy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.bobo.music
@@ -38,6 +39,20 @@ targets:
         INFOPLIST_FILE: Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+  BOBO_MUSICTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/BOBOMUSICTests
+    dependencies:
+      - target: BOBO_MUSIC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bobo.music.tests
+        SWIFT_VERSION: "5.0"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGN_IDENTITY: ""

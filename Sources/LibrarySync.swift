@@ -25,12 +25,12 @@ final class LibrarySyncService: ObservableObject {
 
     /// 统一域名网关：library 路径由网关分流到备用机（InstaBox）。
     /// 网关不可达时直连旧备用；歌词/封面库只放备用机，绝不走旧主力。
-    nonisolated static let baseURL = URL(string: "https://ihor.cc.cd")!
-    /// 旧备用直连（library fallback，只认备用机；与
-    /// BackendService.legacyBackupBaseURL 同机，此处独立字面量
-    /// 避免 nonisolated 上下文跨类型引用隔离问题）。
-    nonisolated static let backupBaseURL = URL(
-        string: "https://8787-agrjzewqxkuglos75h7emni7o4.instabox.tech")!
+    /// 域名单一定义在 BackendService（体检38），此处只引用。
+    nonisolated static var baseURL: URL { BackendService.gatewayBaseURL }
+    /// 旧备用直连（library fallback，只认备用机）。
+    nonisolated static var backupBaseURL: URL {
+        BackendService.legacyBackupBaseURL
+    }
     /// library 候选顺序：网关 → 旧备用。
     nonisolated static var candidateBaseURLs: [URL] {
         [baseURL, backupBaseURL]
@@ -451,6 +451,7 @@ final class LibrarySyncService: ObservableObject {
 
         // 2) diff：本地 hash 清单换缺失/变更清单（容错解析多种形状）。
         let diffPayload: [String: Any] = [
+            "uid": Self.ownerUID,
             "lyrics": manifest.lyrics,
             "covers520": manifest.covers
         ]
@@ -558,7 +559,8 @@ final class LibrarySyncService: ObservableObject {
             index += batch.count
             guard let json = await postJSON(
                 path: "/api/v1/library/lyrics/bundle",
-                payload: ["ids": batch], maxBytes: 16 << 20) else {
+                payload: ["uid": Self.ownerUID, "ids": batch],
+                maxBytes: 16 << 20) else {
                 continue // 单批失败不拖垮整轮，下次同步再补
             }
             // 空文本不落盘、不记 manifest、不计进度：服务器后续

@@ -107,6 +107,7 @@ struct ContentView: View {
                         Image(systemName: "music.note.list")
                             .font(.system(size: 48, weight: .light))
                             .opacity(0.4)
+                            .accessibilityHidden(true)
                     }
                     // 空态文案服务器下发优先（emptyStateTitle），
                     // 未登录保留登录引导内置文案；副标题空则隐藏。
@@ -269,6 +270,7 @@ struct ContentView: View {
                 .shadow(color: .black.opacity(0.28), radius: 10, y: 3)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(store.isLoggedIn ? "账号与设置" : "登录")
             .padding(.leading, 20)
             .padding(.top, 12)
             .zIndex(10)
@@ -303,6 +305,7 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "megaphone.fill")
                         .font(.caption)
+                        .accessibilityHidden(true)
                         .foregroundColor(store.remoteConfig.accentColor)
                     Text(store.bannerText)
                         .font(.subheadline)
@@ -685,6 +688,7 @@ struct ContentView: View {
                     .contentShape(Capsule())
             }
             .accessibilityLabel("全局搜索")
+            .accessibilityAddTraits(isGlobalSearch ? .isSelected : [])
             .animation(.easeInOut(duration: 0.2), value: isGlobalSearch)
         }
         .padding(.leading, 18)
@@ -1057,7 +1061,7 @@ enum PlaybackOrientation {
             guard !alreadyInRequestedOrientation else { continue }
 
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
-                print("BOBO MUSIC orientation update failed: \(error.localizedDescription)")
+                AppLog.playback.error("orientation update failed")
             }
         }
     }

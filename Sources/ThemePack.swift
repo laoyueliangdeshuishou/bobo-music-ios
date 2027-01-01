@@ -721,6 +721,8 @@ final class ThemeManager: ObservableObject {
                 statusMessage = error.errorDescription
                 return
             } catch {
+                AppLog.theme.error(
+                    "theme download/install failed: \(String(describing: type(of: error)), privacy: .public)")
                 record(error)
                 continue
             }

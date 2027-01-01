@@ -1442,6 +1442,10 @@ struct AlbumCarouselView: View {
         .offset(y: isImmersive ? vertical * 0.72 : vertical)
         .contentShape(Rectangle().size(CGSize(width: cardSize, height: cardSize)))
         .onTapGesture { handleTap(i: i) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(albums[i].name)，\(albums[i].artist)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { handleTap(i: i) }
         .allowsHitTesting(!showLyrics)
         .position(x: xPos, y: yPos)
         // 整卡不透明度只管显隐;歌词侧卡压暗走亮度罩层(A 方案),不透背景。
