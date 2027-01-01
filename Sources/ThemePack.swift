@@ -1105,62 +1105,6 @@ private struct DownloadProgressBar: View {
     }
 }
 
-/// 自绘小滑杆:长 130pt、轨道 2pt、椭圆 18x11。
-/// 触摸区整块 130x44,点按/拖动任意位置都生效。
-private struct CompactSnowSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-
-    private let width: CGFloat = 130
-    private let thumbWidth: CGFloat = 18
-    private let thumbHeight: CGFloat = 11
-
-    private var fraction: CGFloat {
-        let span = range.upperBound - range.lowerBound
-        guard span > 0 else { return 0 }
-        let clamped = min(max(value, range.lowerBound), range.upperBound)
-        return CGFloat((clamped - range.lowerBound) / span)
-    }
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            Capsule()
-                .fill(Color.white.opacity(0.28))
-                .frame(width: width, height: 2)
-            Capsule()
-                .fill(Color.white)
-                .frame(width: thumbWidth, height: thumbHeight)
-                .offset(x: fraction * (width - thumbWidth))
-        }
-        .frame(width: width, height: 44)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { gesture in
-                    let usable = width - thumbWidth
-                    let x = min(max(gesture.location.x - thumbWidth / 2, 0),
-                                usable)
-                    let ratio = Double(x / usable)
-                    value = range.lowerBound
-                        + ratio * (range.upperBound - range.lowerBound)
-                }
-        )
-        .accessibilityElement()
-        .accessibilityValue(Text("\(Int(fraction * 100))%"))
-        .accessibilityAdjustableAction { direction in
-            let step = (range.upperBound - range.lowerBound) * 0.05
-            switch direction {
-            case .increment:
-                value = min(value + step, range.upperBound)
-            case .decrement:
-                value = max(value - step, range.lowerBound)
-            @unknown default:
-                break
-            }
-        }
-    }
-}
-
 struct ThemeSettingsSection: View {
     @ObservedObject private var manager = ThemeManager.shared
     @AppStorage("bobo_snow_speed") private var snowSpeed: Double = 1.0
@@ -1235,9 +1179,8 @@ struct ThemeSettingsSection: View {
     }
 
     // 不设 step:连续滑动,拖动不跳格(设步进会一顿一顿)。
-    // 不显示数值。佬定版:滑杆短(130pt 不拉满)、椭圆小
-    // (18x11)、轨道细(2pt)。系统 Slider 改不了这三样,
-    // 自绘 CompactSnowSlider,数值范围与原一致。
+    // 不显示数值。系统 Slider 液态玻璃椭圆,小尺寸加纵向
+    // 缩放压小一圈(佬定版回上一版)。
     private func snowSliderRow(title: String,
                                value: Binding<Double>,
                                range: ClosedRange<Double>) -> some View {
@@ -1246,8 +1189,9 @@ struct ThemeSettingsSection: View {
                 .font(.system(size: 14))
                 .foregroundColor(.white)
                 .frame(width: 64, alignment: .leading)
-            CompactSnowSlider(value: value, range: range)
-            Spacer(minLength: 0)
+            Slider(value: value, in: range)
+                .controlSize(.small)
+                .scaleEffect(x: 1, y: 0.8)
         }
         .frame(minHeight: 44)
     }
