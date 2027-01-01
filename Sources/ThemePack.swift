@@ -360,8 +360,13 @@ enum ThemePackValidator {
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
+    /// 主题颜色按包里写的透明度原样生效:minAlpha 0,不套
+    /// normalizedHex 默认下限 0x80(那是给远程配置强调色防消失的,
+    /// 其调用方都显式传下限,不受此改动影响)。此前 12% 白
+    /// #FFFFFF1F 被抬到 50% 白,雪夜播放栏变灰白不透明胶囊。
     nonisolated static func color(_ hex: String?) -> Color? {
-        guard let normalized = RemoteConfig.normalizedHex(hex) else {
+        guard let normalized = RemoteConfig.normalizedHex(
+            hex, minAlpha: 0) else {
             return nil
         }
         return Color(hex: normalized)
@@ -851,6 +856,10 @@ final class ThemeManager: ObservableObject {
             foreground: v.color(manifest.foregroundColor) ?? .white,
             accent: accent,
             lyricHighlight: v.color(manifest.lyricHighlightColor) ?? accent,
+            // 播放栏皮肤槽位按包里字段正常应用(佬拍板不要锁死,
+            // 以后主题仍可改播放栏);雪夜包已由 oo 在服务器删掉
+            // 这些字段恢复原样。颜色透明度解析 bug 已在
+            // ThemePackValidator.color 修(minAlpha 0 原样生效)。
             barBackground: v.color(manifest.barBackgroundColor),
             barBorder: v.color(manifest.barBorderColor),
             barGlow: v.color(manifest.barGlowColor),

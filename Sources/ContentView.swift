@@ -1460,7 +1460,11 @@ struct NowPlayingBar: View {
     @ObservedObject var player = AudioPlayer.shared
     @ObservedObject private var themeManager = ThemeManager.shared
     /// 黑胶唱片旋转角度累积：暂停时冻结当前角度，恢复时接着转，不跳变。
-    @StateObject private var melt = LiquidMeltCoordinator()
+    /// 融合桥协调器只存引用、不订阅其发布：拖动时 activeOffset 每帧
+    /// 变化只重绘 LiquidMeltBridge（它 @ObservedObject 观察），不牵动
+    /// 整条播放栏 body 重算。本栏不读 melt 的任何 @Published 值，
+    /// 只在手势里查排除区、登记封面排除区并传给按钮/桥。
+    @State private var melt = LiquidMeltCoordinator()
     /// 长按切模式的黑白小提示:只在切换瞬间弹,平时不留模式角标。
     @State private var modeToast: PlaybackMode?
     @State private var modeToastTask: Task<Void, Never>?
