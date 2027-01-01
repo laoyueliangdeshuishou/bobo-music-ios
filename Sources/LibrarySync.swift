@@ -106,10 +106,43 @@ final class LibrarySyncService: ObservableObject {
     private var pendingSync: (songs: [NeteaseSong], currentSongID: Int?)?
     /// 同步代次：退出登录递增作废在途同步，不再以旧账号发请求。
     private var syncGeneration = 0
+    /// 在途同步/本地补齐任务句柄：退出/清缓存时真正取消，
+    /// 不只靠代次在轮次之间拦截（在途一轮会继续下载写回）。
+    private var syncTask: Task<Void, Never>?
+    private var fillTask: Task<Void, Never>?
+
+    /// 写盘代次镜像（nonisolated，detached 写盘可查）：与
+    /// syncGeneration 同步递增。清缓存前发起的清单/歌词写盘
+    /// 在真正落盘前复查代次，旧代次放弃，不把已清数据写回；
+    /// 在途同步清后才发起的写盘带旧代次，同样被拒。
+    private final class WriteGenerationState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func current() -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return value
+        }
+        func bump() {
+            lock.lock(); defer { lock.unlock() }
+            value += 1
+        }
+    }
+    private nonisolated static let writeGeneration = WriteGenerationState()
+
+    private func bumpSyncGeneration() {
+        syncGeneration += 1
+        Self.writeGeneration.bump()
+    }
 
     func cancelSyncForLogout() {
-        syncGeneration += 1
+        bumpSyncGeneration()
         pendingSync = nil
+        syncTask?.cancel()
+        syncTask = nil
+        fillTask?.cancel()
+        fillTask = nil
+        isSyncing = false
+        isFillingLocalCovers = false
         mode = .localOnly
     }
     private var lastAttemptDate: Date?
@@ -163,10 +196,14 @@ final class LibrarySyncService: ObservableObject {
         }
     }
 
-    private func saveManifest() {
+    private func saveManifest(generation: Int? = nil) {
         let snapshot = manifest
+        let expected = generation ?? syncGeneration
         Task.detached(priority: .utility) {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            // 落盘前复查代次：清缓存/退出后旧清单不写回
+            // （syncDirectory 访问会重建目录，须在复查之后）。
+            guard Self.writeGeneration.current() == expected,
+                  let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(
                 to: Self.syncDirectory.appendingPathComponent("manifest.json"),
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -212,27 +249,45 @@ final class LibrarySyncService: ObservableObject {
             songID: songID)
     }
 
-    private func saveLyricEntry(_ entry: LyricEntry, songID: Int) {
+    private func saveLyricEntry(_ entry: LyricEntry, songID: Int,
+                                generation: Int? = nil) {
         // 空文本不落盘（调用方亦不记清单），防空歌词占位后
         // hash 与服务器一致、永远不再重下。
         guard !Self.isEmptyLyricText(entry.text) else { return }
-        let url = Self.lyricsDirectory
-            .appendingPathComponent("\(songID).json")
+        let expected = generation ?? syncGeneration
         Task.detached(priority: .utility) {
-            guard let data = try? JSONEncoder().encode(entry) else { return }
+            // 落盘前复查代次：清缓存/退出后旧歌词不写回
+            // （lyricsDirectory 访问会重建目录，须在复查之后）。
+            guard Self.writeGeneration.current() == expected,
+                  let data = try? JSONEncoder().encode(entry) else { return }
+            let url = Self.lyricsDirectory
+                .appendingPathComponent("\(songID).json")
             try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
     /// 退出并清除缓存后重置状态（文件已由 PersistentLibraryCache.clear 删除）。
+    /// 先取消在途同步/补齐并递增代次：在途一轮的下载、清单与
+    /// 计数写回全部作废，清完不被后台下回来。
     func resetAfterClear() {
+        bumpSyncGeneration()
+        pendingSync = nil
+        syncTask?.cancel()
+        syncTask = nil
+        fillTask?.cancel()
+        fillTask = nil
+        isSyncing = false
+        isFillingLocalCovers = false
         manifest = Manifest()
         manifestLoaded = true
         syncedLyricsCount = 0
         syncedCoversCount = 0
         lastSyncDate = nil
+        lastFingerprint = nil
+        lastAttemptDate = nil
         lastSuccessFingerprint = nil
         lastSuccessDate = nil
+        lastSyncListFingerprint = nil
         persistStatus()
     }
 
@@ -336,7 +391,7 @@ final class LibrarySyncService: ObservableObject {
         lastAttemptDate = now
         isSyncing = true
         let generation = syncGeneration
-        Task { @MainActor in
+        syncTask = Task { @MainActor in
             // 只全量同步一次，之后靠 hash diff 只补新增/变更/缺失。
             // 首次后端抓 5000 首需一段时间：本次打开期间约每 60 秒
             // 重跑 diff 续补新抓好的项直到补齐；关掉下次打开继续。
@@ -346,7 +401,7 @@ final class LibrarySyncService: ObservableObject {
                 round += 1
                 let outcome = await runSync(
                     songs: songs, currentSongID: currentSongID,
-                    fingerprint: fingerprint)
+                    fingerprint: fingerprint, generation: generation)
                 if outcome.complete || round >= 120 { break }
                 // 无进展且服务器无 pending（永久缺失/失败）时停，
                 // 不每分钟空转；下次打开再试。
@@ -354,7 +409,12 @@ final class LibrarySyncService: ObservableObject {
                 try? await Task.sleep(nanoseconds: 60_000_000_000)
                 if pendingSync != nil { break } // 有新清单，交给补跑
             }
-            isSyncing = false
+            // 只清自己这一代的状态：被取消后若已有新同步在跑，
+            // 旧任务收尾不许把新任务的 isSyncing/句柄清掉。
+            if generation == syncGeneration {
+                isSyncing = false
+                syncTask = nil
+            }
             if generation == syncGeneration,
                let pending = pendingSync {
                 pendingSync = nil
@@ -371,17 +431,22 @@ final class LibrarySyncService: ObservableObject {
     private func fillLocalCovers(songs: [NeteaseSong], currentSongID: Int?) {
         guard !songs.isEmpty, !isFillingLocalCovers else { return }
         isFillingLocalCovers = true
-        Task { @MainActor in
+        let generation = syncGeneration
+        fillTask = Task { @MainActor in
             loadManifestIfNeeded()
             let ordered = Self.prioritized(songs, currentSongID: currentSongID)
             _ = await downloadCovers(
-                orderedSongs: ordered, specifiedKeys: [], serverHashes: [:])
+                orderedSongs: ordered, specifiedKeys: [], serverHashes: [:],
+                generation: generation)
+            // 清缓存/退出后收尾不写回计数与清单。
+            guard generation == syncGeneration else { return }
             let coverKeys = Set(songs.map { Self.coverKey(for: $0.albumCoverUrl) })
             syncedCoversCount = manifest.covers.keys
                 .filter { coverKeys.contains($0) }.count
             persistStatus()
-            saveManifest()
+            saveManifest(generation: generation)
             isFillingLocalCovers = false
+            fillTask = nil
         }
     }
 
@@ -418,10 +483,15 @@ final class LibrarySyncService: ObservableObject {
     }
 
     private func runSync(
-        songs: [NeteaseSong], currentSongID: Int?, fingerprint: String
+        songs: [NeteaseSong], currentSongID: Int?, fingerprint: String,
+        generation: Int
     ) async -> SyncOutcome {
+        // 代次已变（退出/清缓存）即整轮作废，不再发请求/写回。
+        let aborted = SyncOutcome(complete: false, progress: 0, pending: 0)
+        guard generation == syncGeneration else { return aborted }
         loadManifestIfNeeded()
-        await purgeEmptyLyricsIfNeeded()
+        await purgeEmptyLyricsIfNeeded(generation: generation)
+        guard generation == syncGeneration else { return aborted }
         let ordered = Self.prioritized(songs, currentSongID: currentSongID)
 
         // 1) sync-list：只发元数据，绝不带网易云 cookie/凭据
@@ -446,6 +516,7 @@ final class LibrarySyncService: ObservableObject {
                 // 备服务器不可达/撞限流：静默退避，下轮/下次打开重试。
                 return SyncOutcome(complete: false, progress: 0, pending: 1)
             }
+            guard generation == syncGeneration else { return aborted }
             lastSyncListFingerprint = fingerprint
         }
 
@@ -459,6 +530,7 @@ final class LibrarySyncService: ObservableObject {
             path: "/api/v1/library/diff", payload: diffPayload) else {
             return SyncOutcome(complete: false, progress: 0, pending: 1)
         }
+        guard generation == syncGeneration else { return aborted }
         let diff = Self.parseDiff(diffJSON,
                                   localLyrics: manifest.lyrics,
                                   localCovers: manifest.covers)
@@ -474,7 +546,9 @@ final class LibrarySyncService: ObservableObject {
                 .filter { manifest.lyrics[String($0)] == nil }
         }
         let lyricsProgress = await downloadLyrics(
-            ids: neededLyricIDs, serverHashes: diff.serverLyricHashes)
+            ids: neededLyricIDs, serverHashes: diff.serverLyricHashes,
+            generation: generation)
+        guard generation == syncGeneration else { return aborted }
 
         // 4) 520 封面全量：diff 指定 ∪ 本地文件缺失（被 LRU 淘汰的
         //    即使 hash 在清单里也要补回），同 coverUrl 去重，
@@ -482,7 +556,10 @@ final class LibrarySyncService: ObservableObject {
         let (coversWanted, coversProgress) = await downloadCovers(
             orderedSongs: ordered,
             specifiedKeys: diff.coverKeys,
-            serverHashes: diff.serverCoverHashes)
+            serverHashes: diff.serverCoverHashes,
+            generation: generation)
+        // 清缓存/退出后不写回计数、成功指纹与清单。
+        guard generation == syncGeneration else { return aborted }
 
         // 5) 状态落盘：计数只算当前歌单内的已同步项。
         let songIDs = Set(songs.map { String($0.id) })
@@ -495,7 +572,7 @@ final class LibrarySyncService: ObservableObject {
         lastSuccessFingerprint = fingerprint
         lastSuccessDate = lastSyncDate
         persistStatus()
-        saveManifest()
+        saveManifest(generation: generation)
         PersistentLibraryCache.trimCoverCacheIfNeeded()
         // 补齐判定：diff 无待下歌词/封面、服务器无 pending，
         // 且本地文件缺失的封面也已补回（coversWanted 为本轮应下数，
@@ -515,7 +592,7 @@ final class LibrarySyncService: ObservableObject {
     /// 一次性清理存量空歌词：删空文本文件并摘清单记录，让这些
     /// 歌在后续同步中重新进入待下清单；清单有记录但文件已缺失
     /// 的一并摘除重下。新版本不再记录空歌词，故只扫一次。
-    private func purgeEmptyLyricsIfNeeded() async {
+    private func purgeEmptyLyricsIfNeeded(generation: Int) async {
         let flagKey = "bobo_library_sync_empty_lyrics_purged_v1"
         guard !UserDefaults.standard.bool(forKey: flagKey) else { return }
         let directory = Self.lyricsDirectory
@@ -536,6 +613,7 @@ final class LibrarySyncService: ObservableObject {
             }
             return ids
         }.value
+        guard generation == syncGeneration else { return }
         var changed = false
         for key in Array(manifest.lyrics.keys) {
             if let id = Int(key), !existingIDs.contains(id) {
@@ -543,18 +621,19 @@ final class LibrarySyncService: ObservableObject {
                 changed = true
             }
         }
-        if changed { saveManifest() }
+        if changed { saveManifest(generation: generation) }
         UserDefaults.standard.set(true, forKey: flagKey)
     }
 
     /// 返回本轮实际落盘歌词数（变更重下也计进度）。
     private func downloadLyrics(
-        ids: [Int], serverHashes: [String: String]
+        ids: [Int], serverHashes: [String: String], generation: Int
     ) async -> Int {
         guard !ids.isEmpty else { return 0 }
         var downloaded = 0
         var index = 0
         while index < ids.count {
+            guard generation == syncGeneration else { return downloaded }
             let batch = Array(ids[index..<min(index + 500, ids.count)])
             index += batch.count
             guard let json = await postJSON(
@@ -563,6 +642,7 @@ final class LibrarySyncService: ObservableObject {
                 maxBytes: 16 << 20) else {
                 continue // 单批失败不拖垮整轮，下次同步再补
             }
+            guard generation == syncGeneration else { return downloaded }
             // 空文本不落盘、不记 manifest、不计进度：服务器后续
             // 补上歌词后下次同步仍能下到，不被空 hash 挡住。
             for entry in Self.parseLyricBundle(json)
@@ -574,10 +654,10 @@ final class LibrarySyncService: ObservableObject {
                 saveLyricEntry(
                     LyricEntry(hash: hash, text: entry.text,
                                override: entry.override),
-                    songID: entry.id)
+                    songID: entry.id, generation: generation)
                 manifest.lyrics[String(entry.id)] = hash
             }
-            saveManifest()
+            saveManifest(generation: generation)
         }
         return downloaded
     }
@@ -586,7 +666,8 @@ final class LibrarySyncService: ObservableObject {
     private func downloadCovers(
         orderedSongs: [NeteaseSong],
         specifiedKeys: Set<String>?,
-        serverHashes: [String: String]
+        serverHashes: [String: String],
+        generation: Int
     ) async -> (Int, Int) {
         // 同 coverUrl 去重，保留最高优先级（最靠前）的一份。
         var seen = Set<String>()
@@ -618,6 +699,7 @@ final class LibrarySyncService: ObservableObject {
             }
             for await chunk in group { missingKeys.formUnion(chunk) }
         }
+        guard generation == syncGeneration else { return (0, 0) }
 
         let wanted: Set<String>
         if let specifiedKeys {
@@ -635,6 +717,9 @@ final class LibrarySyncService: ObservableObject {
         var downloaded = 0
         var index = 0
         while index < queue.count {
+            guard generation == syncGeneration else {
+                return (queue.count, downloaded)
+            }
             let batch = Array(queue[index..<min(index + 6, queue.count)])
             index += batch.count
             let results: [(String, String)] = await withTaskGroup(
@@ -651,11 +736,15 @@ final class LibrarySyncService: ObservableObject {
                 }
                 return collected
             }
+            // 清缓存/退出后本批结果不记清单、不写回。
+            guard generation == syncGeneration else {
+                return (queue.count, downloaded)
+            }
             downloaded += results.count
             for (coverKey, hash) in results {
                 manifest.covers[coverKey] = hash
             }
-            if !results.isEmpty { saveManifest() }
+            if !results.isEmpty { saveManifest(generation: generation) }
         }
         return (queue.count, downloaded)
     }
@@ -688,6 +777,9 @@ final class LibrarySyncService: ObservableObject {
         }
         }
         guard let data else { return nil }
+        // 退出/清缓存取消后不落盘：saveCoverData 在调用时才捕获
+        // Persistent 代次，清后调用会以新代次把封面写回来。
+        guard !Task.isCancelled else { return nil }
         let sizedKey = CoverCache.shared.sizedCoverURL(
             for: item.coverUrl, pixelSize: 520)
         await PersistentLibraryCache.saveCoverData(data, for: sizedKey)
