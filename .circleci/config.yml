@@ -6,7 +6,7 @@
 #   CircleCI 额度也耗尽后，GitHub PR 构建超 10 分钟 -> Codemagic 接力。
 # 本线不随 push/PR 自动跑：workflow 仅在 pipeline parameter
 # manual_trigger=true 时运行，由监控 hook 经 CircleCI API 手动触发。
-# 版本号 1.0.(3000+CIRCLE_BUILD_NUM) 与其他线区分。
+# 版本号四线统一：1.0.(UTC epoch 分钟)，跨线单调递增不降级。
 version: 2.1
 
 parameters:
@@ -17,20 +17,28 @@ parameters:
 jobs:
   build-ipa:
     macos:
-      xcode: "26.6"
+      xcode: "26.6"  # m4pro 镜像锁定版本；GitHub/Codemagic 锁 26.3，升版三线同批（见 build-ipa.yml）
     resource_class: m4pro.medium
     steps:
       - checkout
+      - restore_cache:
+          keys:
+            - spm-{{ checksum "project.yml" }}-{{ checksum "Package.resolved" }}
+            - spm-
       - run:
           name: Build unsigned IPA
           command: |
             set -ex
             APP_NAME=BOBO_MUSIC
-            BUILD_NUMBER=$((3000 + ${CIRCLE_BUILD_NUM:-1}))
+            BUILD_NUMBER=$(( $(date -u +%s) / 60 ))
             APP_VERSION="1.0.$BUILD_NUMBER"
             echo "Version: $APP_VERSION ($BUILD_NUMBER)"
             xcodebuild -version
-            brew install xcodegen
+            curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+            echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xcodegen.zip" | shasum -a 256 -c -
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+            export PATH="/tmp/xcodegen-dist/xcodegen/bin:$PATH"
+            xcodegen --version
             ICON_SOURCE="bobo_icon_gray8.png"
             ICON_TARGET="Assets.xcassets/AppIcon.appiconset/AppIcon.png"
             test -s "$ICON_SOURCE"
@@ -39,23 +47,9 @@ jobs:
             WIDTH=$(sips -g pixelWidth "$ICON_TARGET" | awk '/pixelWidth/ {print $2}')
             HEIGHT=$(sips -g pixelHeight "$ICON_TARGET" | awk '/pixelHeight/ {print $2}')
             test "$WIDTH" = "1024" && test "$HEIGHT" = "1024"
-            cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
-            {
-              "images": [
-                {
-                  "filename": "AppIcon.png",
-                  "idiom": "universal",
-                  "platform": "ios",
-                  "size": "1024x1024"
-                }
-              ],
-              "info": {
-                "author": "xcode",
-                "version": 1
-              }
-            }
-            JSON
             xcodegen generate
+            mkdir -p BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+            cp Package.resolved BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
             # Xcode 26 起 Metal 工具链是单独组件，镜像未预装时 CompileMetalFile 会失败；
             # 已装时此命令直接成功返回。
             xcodebuild -downloadComponent MetalToolchain || true
@@ -66,9 +60,12 @@ jobs:
               -configuration Release \
               -sdk iphoneos \
               -derivedDataPath build \
+            -onlyUsePackageVersionsFromResolvedFile \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
+              MARKETING_VERSION="$APP_VERSION" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
               2>&1 | tee build.log || {
                 echo "===== 构建错误摘要 ====="
                 grep -E "error:|ld: |Undefined symbol|clang: error|BUILD FAILED|The following build commands failed" build.log | tail -50
@@ -76,24 +73,31 @@ jobs:
               }
             APP="build/Build/Products/Release-iphoneos/${APP_NAME}.app"
             test -d "$APP"
-            if [ ! -f "$APP/Info.plist" ]; then
-              cp Info.plist "$APP/Info.plist"
-            fi
+            test -f "$APP/Info.plist"
             test -s "$APP/Assets.car"
             /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon" "$APP/Info.plist" >/dev/null
-            plutil -replace CFBundleExecutable -string "$APP_NAME" "$APP/Info.plist"
-            plutil -replace CFBundleIdentifier -string "com.bobo.music" "$APP/Info.plist"
-            plutil -replace CFBundleName -string "$APP_NAME" "$APP/Info.plist"
-            plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$APP/Info.plist"
-            plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Info.plist"
+            # Info.plist 只校验不改写：值应由工程设置展开，漂移直接失败
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")" = "$APP_NAME"
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")" = "com.bobo.music"
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$APP/Info.plist")" = "$APP_NAME"
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")" = "$APP_VERSION"
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")" = "$BUILD_NUMBER"
             rm -rf Payload BOBO_MUSIC.ipa
             mkdir -p Payload
             cp -R "$APP" Payload/
             ditto -c -k --norsrc --noextattr --keepParent Payload BOBO_MUSIC.ipa
+            shasum -a 256 BOBO_MUSIC.ipa > BOBO_MUSIC.ipa.sha256
+            cat BOBO_MUSIC.ipa.sha256
             unzip -l BOBO_MUSIC.ipa | head -25
             mkdir -p artifacts
             cp BOBO_MUSIC.ipa artifacts/
+            cp BOBO_MUSIC.ipa.sha256 artifacts/
             cp build.log artifacts/ || true
+      - save_cache:
+          key: spm-{{ checksum "project.yml" }}-{{ checksum "Package.resolved" }}
+          paths:
+            - ~/Library/Caches/org.swift.swiftpm
+            - build/SourcePackages
       - store_artifacts:
           path: artifacts
 

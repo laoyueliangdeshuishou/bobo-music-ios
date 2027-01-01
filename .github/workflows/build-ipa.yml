@@ -11,10 +11,12 @@ on:
 # 避免一批修改逐条提交时每个中间版本都占一台 Mac 排队。
 concurrency:
   group: build-ipa-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # PR 新提交取消旧构建省排队；main 发布不取消进行中的构建/发布。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# 顶层只读；只有 main 发布 job 单独给 contents: write（见 publish job）。
 permissions:
-  contents: write
+  contents: read
 
 env:
   APP_NAME: BOBO_MUSIC
@@ -23,30 +25,40 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      app_version_label: ${{ steps.package.outputs.app_version_label }}
+      tag: ${{ steps.package.outputs.tag }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Calculate app version
         run: |
-          SEQUENCE=$GITHUB_RUN_NUMBER
-          MAJOR=1
-          MINOR=0
-          PATCH=$SEQUENCE
-          APP_VERSION="$MAJOR.$MINOR.$PATCH"
-          BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          # 四线统一版本号：UTC epoch 分钟，跨线单调递增，装新包不降级。
+          BUILD_NUMBER=$(( $(date -u +%s) / 60 ))
+          APP_VERSION="1.0.$BUILD_NUMBER"
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
           echo "Version: $APP_VERSION ($BUILD_NUMBER)"
 
-      - name: Select Xcode
+      # Xcode 三线锁定说明：GitHub macos-15 镜像最高 26.3，Codemagic 同锁 26.3；
+      # CircleCI m4pro 镜像锁 26.6（该资源类可用版本），Bitrise 配置不在仓库由 oo 同步。
+      # 升 Xcode 时三线同批改，不再各线自动漂移。
+      - name: Select Xcode (pinned 26.3)
         run: |
-          XCODE=$(ls /Applications | grep "^Xcode" | sort -V | tail -1)
-          sudo xcode-select -s /Applications/$XCODE
+          test -d /Applications/Xcode_26.3.app || { echo "::error::镜像无 Xcode 26.3，现装："; ls /Applications | grep "^Xcode"; exit 1; }
+          sudo xcode-select -s /Applications/Xcode_26.3.app
           xcodebuild -version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (pinned 2.49.1)
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  /tmp/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          echo "/tmp/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
+          /tmp/xcodegen-dist/xcodegen/bin/xcodegen --version
 
       - name: Install confirmed App Icon asset
         run: |
@@ -62,26 +74,22 @@ jobs:
             echo "::error::AppIcon 必须为 1024x1024，实际为 ${WIDTH}x${HEIGHT}"
             exit 1
           }
-          cat > Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON'
-          {
-            "images": [
-              {
-                "filename": "AppIcon.png",
-                "idiom": "universal",
-                "platform": "ios",
-                "size": "1024x1024"
-              }
-            ],
-            "info": {
-              "author": "xcode",
-              "version": 1
-            }
-          }
-          JSON
           test -s Assets.xcassets/AppIcon.appiconset/AppIcon.png
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          xcodegen generate
+          mkdir -p BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+          cp Package.resolved BOBO_MUSIC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+      - name: Cache SwiftPM packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            build/SourcePackages
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ hashFiles('project.yml', 'Package.resolved') }}
+          restore-keys: spm-
 
       - name: Build
         run: |
@@ -92,9 +100,12 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            -onlyUsePackageVersionsFromResolvedFile \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             2>&1 | tee build.log
 
       - name: Show build errors
@@ -130,30 +141,31 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Package IPA
+        id: package
         run: |
           APP="build/Build/Products/Release-iphoneos/${APP_NAME}.app"
           test -d "$APP" || { echo "::error::找不到构建产物 $APP"; exit 1; }
 
-          if [ ! -f "$APP/Info.plist" ]; then
-            echo "warning: 产物里没有 Info.plist，用模板补齐"
-            cp Info.plist "$APP/Info.plist"
-          fi
+          test -f "$APP/Info.plist" || { echo "::error::产物缺 Info.plist，不再用模板静默补齐"; exit 1; }
 
           test -s "$APP/Assets.car" || { echo "::error::Assets.car 缺失"; exit 1; }
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon" "$APP/Info.plist" >/dev/null || {
             echo "::error::AppIcon 未写入应用 Info.plist"
             exit 1
           }
-          plutil -replace CFBundleExecutable -string "$APP_NAME" "$APP/Info.plist"
-          plutil -replace CFBundleIdentifier -string "com.bobo.music" "$APP/Info.plist"
-          plutil -replace CFBundleName -string "$APP_NAME" "$APP/Info.plist"
-          plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$APP/Info.plist"
-          plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$APP/Info.plist"
+          # Info.plist 只校验不改写：值应由工程设置展开，漂移直接失败
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")" = "$APP_NAME"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")" = "com.bobo.music"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$APP/Info.plist")" = "$APP_NAME"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")" = "$APP_VERSION"
+          test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")" = "$BUILD_NUMBER"
 
           rm -rf Payload BOBO_MUSIC.ipa
           mkdir -p Payload
           cp -R "$APP" Payload/
           ditto -c -k --norsrc --noextattr --keepParent Payload BOBO_MUSIC.ipa
+          shasum -a 256 BOBO_MUSIC.ipa > BOBO_MUSIC.ipa.sha256
+          cat BOBO_MUSIC.ipa.sha256
 
           echo "---- ipa 内容前 25 行 ----"
           unzip -l BOBO_MUSIC.ipa | head -25
@@ -166,20 +178,43 @@ jobs:
           BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
           echo "APP_VERSION_LABEL=$VERSION ($BUILD)" >> "$GITHUB_ENV"
           echo "TAG=build-${{ github.run_number }}-$BUILD" >> "$GITHUB_ENV"
+          echo "app_version_label=$VERSION ($BUILD)" >> "$GITHUB_OUTPUT"
+          echo "tag=build-${{ github.run_number }}-$BUILD" >> "$GITHUB_OUTPUT"
 
       - name: Upload IPA
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: BOBO_MUSIC-ipa
-          path: BOBO_MUSIC.ipa
+          path: |
+            BOBO_MUSIC.ipa
+            BOBO_MUSIC.ipa.sha256
           retention-days: 7
 
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download IPA artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: BOBO_MUSIC-ipa
+
       - name: Publish IPA as release asset
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+          APP_VERSION_LABEL: ${{ needs.build.outputs.app_version_label }}
         run: |
-          gh release create "$TAG" BOBO_MUSIC.ipa \
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" BOBO_MUSIC.ipa BOBO_MUSIC.ipa.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+          else
+          gh release create "$TAG" BOBO_MUSIC.ipa BOBO_MUSIC.ipa.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
             --title "BOBO MUSIC $APP_VERSION_LABEL" \
-            --notes "自动构建 #${{ github.run_number }}，版本 $APP_VERSION_LABEL。直接下载 BOBO_MUSIC.ipa 用签名工具安装。" \
+            --notes "自动构建 #${{ github.run_number }}，版本 $APP_VERSION_LABEL。直接下载 BOBO_MUSIC.ipa 用签名工具安装。校验：shasum -a 256 -c BOBO_MUSIC.ipa.sha256。" \
             --latest
+          fi
