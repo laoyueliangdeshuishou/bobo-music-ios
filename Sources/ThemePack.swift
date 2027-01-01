@@ -1109,55 +1109,82 @@ struct ThemeSettingsSection: View {
     @ObservedObject private var manager = ThemeManager.shared
     @AppStorage("bobo_snow_speed") private var snowSpeed: Double = 1.0
     @AppStorage("bobo_snow_density") private var snowDensity: Double = 80
+    /// 主题区默认收缩,只显示「主题」一行,点开才显示列表。
+    @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("主题")
-                .font(.system(size: 15, weight: .medium))
-                .padding(.top, 10)
-                .padding(.bottom, 2)
-
-            themeRow(id: "default", name: "默认纯黑",
-                     swatch: [.black, .white.opacity(0.35)],
-                     status: manager.current.isDefault ? "当前使用" : "内置",
-                     isCurrent: manager.current.isDefault,
-                     isInstalled: true)
-
-            ForEach(ThemeCatalog.entries) { entry in
-                Divider().overlay(Color.white.opacity(0.13))
-                themeRow(id: entry.id, name: entry.name,
-                         swatch: entry.swatch,
-                         status: statusText(for: entry.id),
-                         isCurrent: manager.current.id == entry.id,
-                         isInstalled: manager.isInstalled(entry.id))
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("主题")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.55))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(expanded ? "收起主题" : "展开主题")
 
-            // 雪花速度/密度:系统 Slider,调完即时生效并保存。
-            Divider().overlay(Color.white.opacity(0.13))
-            snowSliderRow(title: "飘落速度",
-                          value: $snowSpeed, range: 0.3...2.5,
-                          valueText: String(format: "%.1f×", snowSpeed))
-            snowSliderRow(title: "雪花密度",
-                          value: $snowDensity, range: 20...200,
-                          valueText: "\(Int(snowDensity.rounded())) 片")
+            if expanded {
+                themeRow(id: "default", name: "默认纯黑",
+                         swatch: [.black, .white.opacity(0.35)],
+                         status: manager.current.isDefault ? "当前使用" : "内置",
+                         isCurrent: manager.current.isDefault,
+                         isInstalled: true)
 
-            if let message = manager.statusMessage {
-                Text(message)
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(red: 1.0, green: 0.62,
-                                           blue: 0.62))
-                    .padding(.vertical, 6)
+                ForEach(ThemeCatalog.entries) { entry in
+                    Divider().overlay(Color.white.opacity(0.13))
+                    themeRow(id: entry.id, name: entry.name,
+                             swatch: entry.swatch,
+                             status: statusText(for: entry.id),
+                             isCurrent: manager.current.id == entry.id,
+                             isInstalled: manager.isInstalled(entry.id))
+
+                    // 飘落速度/雪花密度是冬日雪夜的设置:收到雪夜行
+                    // 底下缩进显示,仅当前主题为冬日雪夜时出现。
+                    if entry.id == "snow-night",
+                       manager.current.id == "snow-night" {
+                        VStack(spacing: 0) {
+                            snowSliderRow(title: "飘落速度",
+                                          value: $snowSpeed,
+                                          range: 0.3...2.5)
+                            snowSliderRow(title: "雪花密度",
+                                          value: $snowDensity,
+                                          range: 20...200)
+                        }
+                        .padding(.leading, 48)
+                    }
+                }
+
+                if let message = manager.statusMessage {
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundColor(Color(red: 1.0, green: 0.62,
+                                               blue: 0.62))
+                        .padding(.vertical, 6)
+                }
             }
         }
         .task { await manager.refreshRemoteVersions() }
     }
 
-    // 不设 step:连续滑动,拖动不跳格(设步进会一顿一顿);
-    // 显示与实际片数取整即可。
+    // 不设 step:连续滑动,拖动不跳格(设步进会一顿一顿)。
+    // 不显示数值。系统 Slider 的椭圆 thumb 无公开 API 改大小,
+    // 用 controlSize(.small) + 纵向缩放 0.8 把椭圆压小一圈,
+    // 轨道随之略细;横向不缩,滑动行程不变。
     private func snowSliderRow(title: String,
                                value: Binding<Double>,
-                               range: ClosedRange<Double>,
-                               valueText: String) -> some View {
+                               range: ClosedRange<Double>) -> some View {
         HStack(spacing: 12) {
             Text(title)
                 .font(.system(size: 14))
@@ -1165,11 +1192,8 @@ struct ThemeSettingsSection: View {
                 .frame(width: 64, alignment: .leading)
             Slider(value: value, in: range)
                 .tint(.white)
-            Text(valueText)
-                .font(.system(size: 13))
-                .foregroundColor(.white.opacity(0.6))
-                .frame(width: 52, alignment: .trailing)
-                .monospacedDigit()
+                .controlSize(.small)
+                .scaleEffect(CGSize(width: 1, height: 0.8))
         }
         .frame(minHeight: 44)
     }
