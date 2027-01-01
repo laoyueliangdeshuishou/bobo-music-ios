@@ -851,12 +851,21 @@ final class ThemeManager: ObservableObject {
             foreground: v.color(manifest.foregroundColor) ?? .white,
             accent: accent,
             lyricHighlight: v.color(manifest.lyricHighlightColor) ?? accent,
-            barBackground: v.color(manifest.barBackgroundColor),
-            barBorder: v.color(manifest.barBorderColor),
-            barGlow: v.color(manifest.barGlowColor),
-            playBackground: v.color(manifest.playButtonBackgroundColor),
-            playIcon: v.color(manifest.playButtonIconColor) ?? .white,
-            progress: v.color(manifest.progressColor) ?? accent,
+            // 佬真机反馈(2027-01-01):雪夜下播放栏变成灰白不透明
+            // 胶囊,不是原来的清透玻璃。根源:包里 barBackground
+            // #FFFFFF1F(12% 白)经 normalizedHex 默认透明度下限
+            // 0x80 被抬到 50% 白填充,barGlow 同理成白色光晕。
+            // 佬定版:雪夜只飘雪花+纯黑背景,播放栏与默认主题
+            // 一模一样。故播放栏皮肤槽位(底色/描边/发光/播放键
+            // 圆底与图标色/进度色)一律不应用,包里写了也不吃,
+            // 与下方圆角/字体/图标粗细的审计撤回同例;三样式
+            // 共用此解析,雪花 overlay 不受影响照常飘过栏面。
+            barBackground: nil,
+            barBorder: nil,
+            barGlow: nil,
+            playBackground: nil,
+            playIcon: .white,
+            progress: nil,
             // 审计撤回(佬:不准改变布局/样式):主题只换背景/
             // 颜色/材质,封面与播放栏圆角、字体设计、图标粗细
             // 一律恢复原值,包里写了也不应用。
