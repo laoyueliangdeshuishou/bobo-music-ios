@@ -7,7 +7,7 @@ enum AudioCachePriority: Int, Sendable {
     case playing = 10
 }
 
-private struct AudioCacheEntry: Codable {
+private struct AudioCacheEntry: Codable, Sendable {
     let key: String
     let songID: Int
     let audioURL: String
@@ -63,6 +63,21 @@ actor AudioFileCache {
         directory.appendingPathComponent("audio-cache-orphans-preserved.flag")
     }
 
+    /// P6:首次对账结果(后台算好后一次性装入 actor)。
+    private struct ReconcileResult: Sendable {
+        let records: [String: AudioCacheEntry]
+        let totalCachedBytes: Int64
+        let preservedOrphanBytes: Int64
+    }
+
+    /// P6:对账在后台 detached 任务里跑,不再在首次访问
+    /// shared 的线程(通常主线程启动/滑动期)同步扫全目录。
+    /// 所有公开入口先 await ensureReconciled() 等结果装入,
+    /// 对账完成前不读 records、不下载、不清理,语义与原
+    /// init 内同步对账一致,只是不阻塞调用线程。
+    private var reconcileTask: Task<ReconcileResult, Never>?
+    private var reconciled = false
+
     private init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         directory = support.appendingPathComponent("BOBOMusic/Audio", isDirectory: true)
@@ -72,12 +87,33 @@ actor AudioFileCache {
         // 逐文件补齐标记，最后才写索引（见 saveIndex）。
         PersistentLibraryCache.excludeFromBackup(directory)
         Self.applyProtection(to: directory)
-        reconcileFiles()
+        let dir = directory
+        let idx = indexURL
+        reconcileTask = Task.detached(priority: .userInitiated) {
+            Self.reconcileFiles(directory: dir, indexURL: idx)
+        }
+    }
+
+    /// 等首次对账完成并装入结果;并发等待者只装入一次
+    /// (await 后复查 reconciled,actor 重入安全)。
+    private func ensureReconciled() async {
+        guard !reconciled else { return }
+        guard let task = reconcileTask else {
+            reconciled = true
+            return
+        }
+        let result = await task.value
+        guard !reconciled else { return }
+        records = result.records
+        totalCachedBytes = result.totalCachedBytes
+        preservedOrphanBytes = result.preservedOrphanBytes
+        reconciled = true
+        reconcileTask = nil
     }
 
     // 缓存键只用 songID+quality：网易云地址是约 20 分钟过期的动态签名 URL，
     // 把它哈希进键会导致签名一变就命不中、同一首歌重复下载。audioURL 仅作索引记录字段。
-    private static func makeKey(songID: Int, quality: Int) -> String {
+    private nonisolated static func makeKey(songID: Int, quality: Int) -> String {
         let identity = "\(songID)|\(quality)"
         return SHA256.hash(data: Data(identity.utf8))
             .map { String(format: "%02x", $0) }
@@ -87,7 +123,7 @@ actor AudioFileCache {
     /// 播放文件保护标记统一入口：文件保护等级 + 排除备份，
     /// 顺序固定（先保护等级、后排除备份），落盘/命中/对账
     /// 都走这里，不再各处零散设置、顺序不一。
-    private static func applyProtection(to url: URL) {
+    private nonisolated static func applyProtection(to url: URL) {
         try? FileManager.default.setAttributes(
             [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
             ofItemAtPath: url.path)
@@ -95,29 +131,43 @@ actor AudioFileCache {
     }
 
     private func fileURL(for entry: AudioCacheEntry) -> URL {
+        Self.fileURL(directory: directory, for: entry)
+    }
+
+    private nonisolated static func fileURL(
+        directory: URL, for entry: AudioCacheEntry
+    ) -> URL {
         directory.appendingPathComponent(entry.fileName)
     }
 
     private func actualSize(at url: URL) -> Int64 {
+        Self.actualSize(at: url)
+    }
+
+    private nonisolated static func actualSize(at url: URL) -> Int64 {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey])
         return Int64(values?.fileSize ?? 0)
     }
 
     /// 索引损坏时备份原始索引并置孤儿保留标记：文件保留不删，
     /// 原始索引留作人工恢复，标记使保留跨启动持续到清缓存。
-    private func backupCorruptIndex(_ data: Data) {
+    private nonisolated static func backupCorruptIndex(
+        _ data: Data, directory: URL
+    ) {
         let stamp = Int(Date().timeIntervalSince1970)
         let backup = directory.appendingPathComponent(
             "audio-cache-index.corrupt-\(stamp).json")
         try? data.write(to: backup, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         Self.applyProtection(to: backup)
-        try? Data().write(to: preservedOrphansFlagURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        Self.applyProtection(to: preservedOrphansFlagURL)
+        let flagURL = directory.appendingPathComponent(
+            "audio-cache-orphans-preserved.flag")
+        try? Data().write(to: flagURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        Self.applyProtection(to: flagURL)
     }
 
     /// 索引整体解码失败时逐条抢救：能单独解码的条目保留，
     /// 坏条目对应的文件按孤儿保留，不整库陪葬。
-    private static func salvageEntries(from data: Data) -> [AudioCacheEntry] {
+    private nonisolated static func salvageEntries(from data: Data) -> [AudioCacheEntry] {
         guard let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
         else { return [] }
         return array.compactMap { item in
@@ -127,7 +177,14 @@ actor AudioFileCache {
         }
     }
 
-    private func reconcileFiles() {
+    /// 首次对账(后台 detached 执行):读索引、迁移旧键、核
+    /// 文件大小、清孤儿/tmp、补保护标记、写回索引,结果
+    /// 一次性返回装入 actor。纯文件 IO,不碰 actor 状态。
+    private nonisolated static func reconcileFiles(
+        directory: URL, indexURL: URL
+    ) -> ReconcileResult {
+        let fileManager = FileManager.default
+        var records: [String: AudioCacheEntry] = [:]
         var indexWasCorrupt = false
         var decodedEntries: [AudioCacheEntry] = []
         if let data = try? Data(contentsOf: indexURL) {
@@ -138,7 +195,7 @@ actor AudioFileCache {
                 // 且本轮不删任何 .audio 文件（旧实现 records 为空后
                 // 孤儿清理会把整库缓存文件删光）。
                 indexWasCorrupt = true
-                backupCorruptIndex(data)
+                backupCorruptIndex(data, directory: directory)
                 decodedEntries = Self.salvageEntries(from: data)
             }
         }
@@ -148,7 +205,7 @@ actor AudioFileCache {
             // 同一首歌的重复副本只留 cachedAt 最新一条并删其余文件；
             // 保留原 fileName 免重命名，文件已不存在的条目直接跳过（不误删尚存的副本）。
             for entry in entries {
-                guard fileManager.fileExists(atPath: fileURL(for: entry).path) else { continue }
+                guard fileManager.fileExists(atPath: fileURL(directory: directory, for: entry).path) else { continue }
                 let key = Self.makeKey(songID: entry.songID, quality: entry.quality)
                 let migrated = AudioCacheEntry(
                     key: key, songID: entry.songID, audioURL: entry.audioURL,
@@ -163,18 +220,18 @@ actor AudioFileCache {
                 }
                 if migrated.cachedAt > existing.cachedAt {
                     if existing.fileName != migrated.fileName {
-                        try? fileManager.removeItem(at: fileURL(for: existing))
+                        try? fileManager.removeItem(at: fileURL(directory: directory, for: existing))
                     }
                     records[key] = migrated
                 } else if migrated.fileName != existing.fileName {
-                    try? fileManager.removeItem(at: fileURL(for: migrated))
+                    try? fileManager.removeItem(at: fileURL(directory: directory, for: migrated))
                 }
             }
         }
 
         var total: Int64 = 0
         for entry in Array(records.values) {
-            let url = fileURL(for: entry)
+            let url = fileURL(directory: directory, for: entry)
             guard fileManager.fileExists(atPath: url.path) else {
                 records[entry.key] = nil
                 continue
@@ -191,7 +248,7 @@ actor AudioFileCache {
         }
         let referencedFiles = Set(records.values.map(\.fileName))
         let preserveOrphans = indexWasCorrupt
-            || fileManager.fileExists(atPath: preservedOrphansFlagURL.path)
+            || fileManager.fileExists(atPath: directory.appendingPathComponent("audio-cache-orphans-preserved.flag").path)
         var orphanBytes: Int64 = 0
         let files = (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         for url in files {
@@ -207,17 +264,27 @@ actor AudioFileCache {
                 }
             }
         }
-        preservedOrphanBytes = orphanBytes
-        totalCachedBytes = total + orphanBytes
+        let preservedOrphanBytes = orphanBytes
+        let totalCachedBytes = total + orphanBytes
         // 存量文件（旧版本落盘可能缺标记）对账时统一补齐，
         // 补齐后才写索引，索引指向的文件标记必然已就位。
         for entry in records.values {
-            Self.applyProtection(to: fileURL(for: entry))
+            Self.applyProtection(to: fileURL(directory: directory, for: entry))
         }
-        saveIndex()
+        writeIndex(records: records, indexURL: indexURL)
+        return ReconcileResult(
+            records: records,
+            totalCachedBytes: totalCachedBytes,
+            preservedOrphanBytes: preservedOrphanBytes)
     }
 
     private func saveIndex() {
+        Self.writeIndex(records: records, indexURL: indexURL)
+    }
+
+    private nonisolated static func writeIndex(
+        records: [String: AudioCacheEntry], indexURL: URL
+    ) {
         let entries = records.values.sorted { $0.cachedAt < $1.cachedAt }
         guard let data = try? JSONEncoder().encode(entries) else {
             AppLog.cache.error("audio index encode failed")
@@ -238,6 +305,7 @@ actor AudioFileCache {
     /// 返回 nil 改走远程取址，实现开通 VIP 后自愈；旧条目无实测时长
     /// 时首次命中加载校验并回填。未知预期时长一律放行，避免误删短歌。
     func cachedFileURL(songID: Int, expectedDuration: Double?) async -> (url: URL, quality: Int)? {
+        await ensureReconciled()
         let candidates = records.values
             .filter { $0.songID == songID }
             .sorted { $0.quality > $1.quality }
@@ -293,7 +361,7 @@ actor AudioFileCache {
 
     /// 明显短于预期才判试听/残缺：不足 90% 且差超过 10 秒，
     /// 容忍片头片尾与短歌的正常差异。
-    private static func isTooShort(actual: Double, expected: Double) -> Bool {
+    private nonisolated static func isTooShort(actual: Double, expected: Double) -> Bool {
         actual < expected * 0.9 && expected - actual > 10
     }
 
@@ -301,7 +369,8 @@ actor AudioFileCache {
     /// 删掉后 enqueue 不再被已有记录挡住，可重新下载。清理口径与
     /// cachedFileURL 文件缺失时一致；不动 activePlaybackKey，
     /// 重试播远程时 play() 会以同一键重新标记。
-    func invalidate(songID: Int, quality: Int) {
+    func invalidate(songID: Int, quality: Int) async {
+        await ensureReconciled()
         let key = Self.makeKey(songID: songID, quality: quality)
         guard let entry = records[key] else { return }
         totalCachedBytes = max(0, totalCachedBytes - entry.fileSize)
@@ -310,7 +379,8 @@ actor AudioFileCache {
         saveIndex()
     }
 
-    func setActivePlayback(songID: Int, quality: Int) {
+    func setActivePlayback(songID: Int, quality: Int) async {
+        await ensureReconciled()
         let key = Self.makeKey(songID: songID, quality: quality)
         if activePlaybackKey == key {
             // 清缓存后同 key 恢复播放：受保护文件继续保留，复位
@@ -334,7 +404,8 @@ actor AudioFileCache {
         }
     }
 
-    func clearActivePlayback() {
+    func clearActivePlayback() async {
+        await ensureReconciled()
         activePlaybackKey = nil
         if clearRequested {
             removeAllExceptActivePlayback()
@@ -343,7 +414,8 @@ actor AudioFileCache {
         }
     }
 
-    func enqueue(songID: Int, audioURL: URL, quality: Int, priority: AudioCachePriority, expectedDuration: Double? = nil) {
+    func enqueue(songID: Int, audioURL: URL, quality: Int, priority: AudioCachePriority, expectedDuration: Double? = nil) async {
+        await ensureReconciled()
         guard !clearRequested,
               let scheme = audioURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return }
@@ -390,7 +462,7 @@ actor AudioFileCache {
     /// 下载大小估算：码率×预期时长留 5% 余量；时长未知按
     /// 5 分钟估算且不低于 10MB，只用于下载前腾空间判定，
     /// 落盘前仍按实际大小把关容量上限。
-    private static func estimatedBytes(for job: AudioCacheJob) -> Int64 {
+    private nonisolated static func estimatedBytes(for job: AudioCacheJob) -> Int64 {
         let bytesPerSecond = Int64(max(job.quality, 0)) / 8
         if let duration = job.expectedDuration, duration > 0,
            bytesPerSecond > 0 {
@@ -585,7 +657,8 @@ actor AudioFileCache {
     }
 
     /// 清理时保留当前正在播放的文件；该曲切走/停止后再释放受保护文件。
-    func clear() {
+    func clear() async {
+        await ensureReconciled()
         pending.removeAll()
         // 在途下载一并取消，避免清理后又把文件下回来入索引。
         for task in inFlight.values { task.cancel() }

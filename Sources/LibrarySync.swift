@@ -679,26 +679,24 @@ final class LibrarySyncService: ObservableObject {
         }
 
         // 本地文件缺失判定（与现有 Covers 目录同一 key 映射）。
-        var missingKeys = Set<String>()
-        await withTaskGroup(of: [String].self) { group in
-            let chunkSize = 100
-            for start in stride(from: 0, to: candidates.count, by: chunkSize) {
-                let chunk = Array(
-                    candidates[start..<min(start + chunkSize, candidates.count)])
-                group.addTask {
-                    var missing: [String] = []
-                    for item in chunk {
-                        let sizedKey = CoverCache.shared.sizedCoverURL(
-                            for: item.coverUrl, pixelSize: 520)
-                        if !(await PersistentLibraryCache.hasCoverData(for: sizedKey)) {
-                            missing.append(item.coverKey)
-                        }
-                    }
-                    return missing
+        // P8:单个后台任务循环全部候选(sized key 计算+存在
+        // 检查),不再分片任务组里每张 hasCoverData 各起一个
+        // Task.detached(全量数千张即数千个任务)。
+        let candidateCoverUrls = candidates.map(\.coverUrl)
+        let candidateCoverKeys = candidates.map(\.coverKey)
+        let missingKeys: Set<String> = await Task.detached(
+            priority: .utility
+        ) {
+            var missing = Set<String>()
+            for index in candidateCoverUrls.indices {
+                let sizedKey = CoverCache.shared.sizedCoverURL(
+                    for: candidateCoverUrls[index], pixelSize: 520)
+                if !PersistentLibraryCache.coverDataExists(for: sizedKey) {
+                    missing.insert(candidateCoverKeys[index])
                 }
             }
-            for await chunk in group { missingKeys.formUnion(chunk) }
-        }
+            return missing
+        }.value
         guard generation == syncGeneration else { return (0, 0) }
 
         let wanted: Set<String>

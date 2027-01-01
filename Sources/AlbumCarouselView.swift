@@ -330,6 +330,18 @@ final class CoverCache {
     /// 调用,合并为约 80ms 一次的最新值下发,不逐卡建字典发任务。
     private var pendingPriorities: [String: Int]?
     private var prioritiesScheduled = false
+    /// P2:上次优先级签名(中心/预测中心/模式/窗口封面序列)。
+    /// 拖动每帧 onChanged 都调 updatePriorities,中心未变时
+    /// 整表重构纯属浪费(每张 coverURLStrings 读 UserDefaults
+    /// + 两次 SHA1);签名相同直接跳过,优先级语义不变。
+    private var lastPrioritySignature: (center: Int, predicted: Int,
+                                        mode: LibrarySyncService.CacheMode,
+                                        keys: [String])?
+    /// P2:备服封面直链缓存(coverUrl→网关/旧备用两条)。
+    /// 中心逐张移动时只有新进窗口的封面要算 SHA1,其余命中
+    /// 缓存;模式变化(登录/开关)时整表失效重算。
+    private var backupCoverKeysCache: [String: [String]] = [:]
+    private var backupCoverKeysMode: LibrarySyncService.CacheMode?
     /// 离线熔断:网络封面连续失败达阈值后冷却 20 秒,期间
     /// 不再发网络请求(磁盘/内存命中不受影响),15 张卡不再
     /// 各自重试打满弱网;任一成功即复位。
@@ -407,6 +419,34 @@ final class CoverCache {
 
     /// 让当前中心、屏幕可见和滑动方向即将进入视野的封面拥有不同下载优先级。
     func updatePriorities(center: Int, predictedCenter: Int, albums: [NeteaseAlbum]) {
+        // 模式只读一次(原实现每张封面 coverURLStrings 各读
+        // 一遍 UserDefaults,拖动一帧几十次)。
+        let mode = LibrarySyncService.currentMode
+        // 相关下标与 assign 顺序一致;签名只含窗口封面序列,
+        // 窗口外歌单变化不影响优先级表,不必重构。
+        var indices: [Int] = [center]
+        for distance in 1...15 {
+            indices.append(center - distance)
+            indices.append(center + distance)
+        }
+        for distance in 0...3 {
+            indices.append(predictedCenter - distance)
+            indices.append(predictedCenter + distance)
+        }
+        let signatureKeys = indices.map {
+            albums.indices.contains($0) ? albums[$0].coverUrl : ""
+        }
+        let isDuplicate: Bool = sizedURLLock.withLock {
+            if let last = lastPrioritySignature,
+               last.center == center, last.predicted == predictedCenter,
+               last.mode == mode, last.keys == signatureKeys {
+                return true
+            }
+            lastPrioritySignature = (center, predictedCenter, mode, signatureKeys)
+            return false
+        }
+        guard !isDuplicate else { return }
+
         var values: [String: Int] = [:]
         func assign(_ index: Int, _ priority: Int) {
             guard albums.indices.contains(index) else { return }
@@ -419,8 +459,7 @@ final class CoverCache {
             values[previewKey] = max(values[previewKey, default: 0], priority)
             // 中心 800 先走统一域名网关、旧备用兜底（library 只认
             // 备用机），两条直链都登记优先级防拖动误丢弃。
-            for backupKey in LibrarySyncService.coverURLStrings(
-                coverUrl: key, pixelSize: 800) {
+            for backupKey in backupCoverKeys(for: key, mode: mode) {
                 values[backupKey] = max(values[backupKey, default: 0], priority)
             }
         }
@@ -453,6 +492,32 @@ final class CoverCache {
                 await CoverDataPool.shared.setPriorities(latest)
             }
         }
+    }
+
+    /// 备服封面直链(带缓存):非 owner 模式恒空,不碰后端;
+    /// owner 时 coverUrl 不变则直链不变,缓存命中免 SHA1 与
+    /// UserDefaults 读取。模式变化整表失效。
+    private func backupCoverKeys(
+        for key: String, mode: LibrarySyncService.CacheMode
+    ) -> [String] {
+        guard mode == .ownerSync else { return [] }
+        if let cached = sizedURLLock.withLock({ () -> [String]? in
+            if backupCoverKeysMode != mode {
+                backupCoverKeysMode = mode
+                backupCoverKeysCache.removeAll()
+                return nil
+            }
+            return backupCoverKeysCache[key]
+        }) { return cached }
+        let computed = LibrarySyncService.coverURLStrings(
+            coverUrl: key, pixelSize: 800)
+        sizedURLLock.withLock {
+            if backupCoverKeysCache.count > 4096 {
+                backupCoverKeysCache.removeAll()
+            }
+            backupCoverKeysCache[key] = computed
+        }
+        return computed
     }
 
     /// 网易云 CDN 支持 param=宽y高，按目标像素尺寸限流下载，不再传原图；
@@ -600,25 +665,12 @@ final class CoverCache {
         let allKeys = albums.map { sizedCoverURL(for: $0.coverUrl, pixelSize: 520) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
 
-        // 并行检查磁盘缺失，一次 IO 过滤掉已缓存的 key
-        let missingKeys: [String] = await withTaskGroup(of: [String].self) { group in
-            let chunkSize = 50
-            for chunkStart in stride(from: 0, to: allKeys.count, by: chunkSize) {
-                let chunk = Array(allKeys[chunkStart..<min(chunkStart + chunkSize, allKeys.count)])
-                group.addTask {
-                    var missing: [String] = []
-                    for key in chunk {
-                        if !(await PersistentLibraryCache.hasCoverData(for: key)) {
-                            missing.append(key)
-                        }
-                    }
-                    return missing
-                }
-            }
-            var results: [String] = []
-            for await chunk in group { results.append(contentsOf: chunk) }
-            return results
-        }
+        // P8:批量检查磁盘缺失,一个后台任务循环全部 key,
+        // 不再每张 hasCoverData 各起一个 Task.detached;
+        // 缺失顺序保持窗口顺序(近到远)。
+        let existingKeys = await PersistentLibraryCache.existingCoverKeys(
+            for: allKeys)
+        let missingKeys = allKeys.filter { !existingKeys.contains($0) }
 
         guard !Task.isCancelled else { return }
         await onProgress(0, missingKeys.count)

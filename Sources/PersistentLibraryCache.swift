@@ -192,9 +192,26 @@ enum PersistentLibraryCache {
         }
     }
 
+    /// 同步存在检查(调用方须已在后台):供批量循环复用,
+    /// 不再每张封面各起一个 Task.detached(P8)。
+    static func coverDataExists(for key: String) -> Bool {
+        FileManager.default.fileExists(atPath: coverFileURL(for: key).path)
+    }
+
     static func hasCoverData(for key: String) async -> Bool {
+        await existingCoverKeys(for: [key]).contains(key)
+    }
+
+    /// P8:批量存在检查,一个 detached 任务循环全部 key,
+    /// 返回已存在的 key 集合。原实现每张一个 detached
+    /// (窗口预载上百、全量同步数千个任务)。
+    static func existingCoverKeys(for keys: [String]) async -> Set<String> {
         await Task.detached(priority: .utility) {
-            FileManager.default.fileExists(atPath: coverFileURL(for: key).path)
+            var existing = Set<String>()
+            for key in keys where coverDataExists(for: key) {
+                existing.insert(key)
+            }
+            return existing
         }.value
     }
 
