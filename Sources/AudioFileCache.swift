@@ -68,7 +68,10 @@ actor AudioFileCache {
         directory = support.appendingPathComponent("BOBOMusic/Audio", isDirectory: true)
         indexURL = directory.appendingPathComponent("audio-cache-index.json")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // 保护标记定序：目录先排除备份+文件保护，再 reconcile
+        // 逐文件补齐标记，最后才写索引（见 saveIndex）。
         PersistentLibraryCache.excludeFromBackup(directory)
+        Self.applyProtection(to: directory)
         reconcileFiles()
     }
 
@@ -79,6 +82,16 @@ actor AudioFileCache {
         return SHA256.hash(data: Data(identity.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
+    }
+
+    /// 播放文件保护标记统一入口：文件保护等级 + 排除备份，
+    /// 顺序固定（先保护等级、后排除备份），落盘/命中/对账
+    /// 都走这里，不再各处零散设置、顺序不一。
+    private static func applyProtection(to url: URL) {
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path)
+        PersistentLibraryCache.excludeFromBackup(url)
     }
 
     private func fileURL(for entry: AudioCacheEntry) -> URL {
@@ -97,7 +110,9 @@ actor AudioFileCache {
         let backup = directory.appendingPathComponent(
             "audio-cache-index.corrupt-\(stamp).json")
         try? data.write(to: backup, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        Self.applyProtection(to: backup)
         try? Data().write(to: preservedOrphansFlagURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        Self.applyProtection(to: preservedOrphansFlagURL)
     }
 
     /// 索引整体解码失败时逐条抢救：能单独解码的条目保留，
@@ -194,6 +209,11 @@ actor AudioFileCache {
         }
         preservedOrphanBytes = orphanBytes
         totalCachedBytes = total + orphanBytes
+        // 存量文件（旧版本落盘可能缺标记）对账时统一补齐，
+        // 补齐后才写索引，索引指向的文件标记必然已就位。
+        for entry in records.values {
+            Self.applyProtection(to: fileURL(for: entry))
+        }
         saveIndex()
     }
 
@@ -201,6 +221,8 @@ actor AudioFileCache {
         let entries = records.values.sorted { $0.cachedAt < $1.cachedAt }
         guard let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        // 原子写会换新文件，排除备份标记每次写后重新落上。
+        Self.applyProtection(to: indexURL)
     }
 
     /// 按歌曲查最高码率缓存记录。expectedDuration 已知时做时长校验：
@@ -253,6 +275,8 @@ actor AudioFileCache {
             // 不再按落盘时间误删常听的老缓存。
             current.lastPlayedAt = Date()
             records[entry.key] = current
+            // 交给播放器前确保保护标记就位（存量文件补齐）。
+            Self.applyProtection(to: url)
             saveIndex()
             return (url, current.quality)
         }
@@ -392,6 +416,10 @@ actor AudioFileCache {
             let staging = directory.appendingPathComponent(".\(job.key)-\(UUID().uuidString).tmp")
             try fileManager.moveItem(at: downloadURL, to: staging)
             stagingURL = staging
+            // 保护标记在校验等待之前就落到 staging 上：校验
+            // 期间文件已在缓存目录内，不能裸奔；move 到正式名
+            // 时标记随文件走，正式文件一出生就带标记。
+            Self.applyProtection(to: staging)
             defer {
                 if let stagingURL { try? fileManager.removeItem(at: stagingURL) }
             }
@@ -441,8 +469,12 @@ actor AudioFileCache {
                 }
                 try fileManager.removeItem(at: destination)
             }
+            // 定序：staging 标记复核 → move → destination 标记
+            // 复核 → 才入索引（下方 records/saveIndex）。索引
+            // 永远最后写，不会出现索引已指向无标记文件。
+            Self.applyProtection(to: staging)
             try fileManager.moveItem(at: staging, to: destination)
-            try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+            Self.applyProtection(to: destination)
             stagingURL = nil
 
             let finalSize = actualSize(at: destination)

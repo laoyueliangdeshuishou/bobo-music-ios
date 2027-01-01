@@ -46,6 +46,15 @@ final class AudioPlayer: ObservableObject {
     private var urls: [Int: SongPlaybackSource] = [:]
     private var stamps: [Int: Date] = [:]
     private var inflight: [Int: Task<SongPlaybackSource?, Never>] = [:]
+    /// 地址代次：淘汰/清缓存/LRU 淘汰时递增，在途请求完成时
+    /// 代次已变则结果不写回缓存（取消只是协作式，请求仍可能
+    /// 成功返回）。inflightGenerations 记每个在途任务的代次，
+    /// 完成清理时只删自己的登记，不误删淘汰后新起的任务。
+    private var addressGenerations: [Int: Int] = [:]
+    private var inflightGenerations: [Int: Int] = [:]
+    /// 预热 asset 纪元：任一 asset 被淘汰/全清时递增，在途预热
+    /// 完成时纪元已变则不把已淘汰的 asset 写回。
+    private var assetEpoch = 0
     private var assets: [URL: AVURLAsset] = [:]
     private var assetOrder: [URL] = []
     private var assetStamps: [URL: Date] = [:]
@@ -62,6 +71,11 @@ final class AudioPlayer: ObservableObject {
     // 只有本地源硬失败才删缓存重试，每曲至多一次，防死循环。
     private var currentSourceIsLocalFile = false
     private var didRetryAfterLocalCacheFailure = false
+    /// 媒体服务重置恢复代次与占位 item：恢复期间占位 item（旧
+    /// 签名地址）失败不跳歌，等重新取址后原位换新 item 续播；
+    /// 切歌/停止递增代次作废在途恢复。
+    private var mediaResetRecoveryGeneration = 0
+    private var mediaResetRecoveryItemID: ObjectIdentifier?
 
     // 中断结束但系统要求不自动恢复时，记录待恢复标志
     // App 切回前台后会检查并自动续播
@@ -157,6 +171,14 @@ final class AudioPlayer: ObservableObject {
         try? session.setActive(true, options: .notifyOthersOnDeactivation)
     }
 
+    /// 仅停止路径释放音频会话：通知其他 App 可恢复播放，并让系统
+    /// 撤下本 App 的 Now Playing 条目。暂停不释放（锁屏条目与
+    /// 续播意图都要保留），故 pause()/中断路径绝不调用这里。
+    private func deactivateSession() {
+        try? AVAudioSession.sharedInstance().setActive(
+            false, options: .notifyOthersOnDeactivation)
+    }
+
     /// 定时发布播放进度,供播放栏进度条使用
     private func setupTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
@@ -244,6 +266,10 @@ final class AudioPlayer: ObservableObject {
     /// 看门狗卡顿不算硬失败，不会因此删掉好缓存（但若 item 本身已
     /// .failed，即使看门狗先到也按硬失败处理，免得幂等标记挡住 KVO）。
     private func advanceAfterPlaybackFailure(_ item: AVPlayerItem, hardFailure: Bool = false) {
+        // 媒体重置恢复中：占位 item 用的是可能已过期的旧签名
+        // 地址，它失败不跳下一首，等重新取址原位续播；取址也
+        // 失败时由恢复任务清标记后再走这里。
+        if mediaResetRecoveryItemID == ObjectIdentifier(item) { return }
         guard player.currentItem === item, isPlaying else { return }
         let identifier = ObjectIdentifier(item)
         guard handlingFailureItem != identifier else { return }
@@ -504,8 +530,9 @@ final class AudioPlayer: ObservableObject {
         Task {
             guard let img = await CoverCache.shared.load(coverUrl) else { return }
             // 歌已经切走就不再写入，避免旧封面覆盖新歌
-            guard self.nowPlayingKey == key else { return }
-            var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            guard self.nowPlayingKey == key, !self.isStopped,
+                  var cur = MPNowPlayingInfoCenter.default().nowPlayingInfo
+            else { return }
             cur[MPMediaItemPropertyArtwork] = Self.artwork(img)
             MPNowPlayingInfoCenter.default().nowPlayingInfo = cur
         }
@@ -516,9 +543,11 @@ final class AudioPlayer: ObservableObject {
     /// 直接用它回滚会让锁屏进度跳回开头、暂停中的旧歌也显示为播放中，
     /// 故补回总时长并按实际进度/播放状态刷新一次。
     func restoreNowPlaying(title: String, artist: String, album: String, coverUrl: String) {
+        // 已停止时不复活锁屏条目（回滚只发生在旧歌仍在播/暂停时）。
+        guard !isStopped else { return }
         setNowPlaying(title: title, artist: artist, album: album, coverUrl: coverUrl)
-        if duration.isFinite, duration > 0 {
-            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        if duration.isFinite, duration > 0,
+           var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             info[MPMediaItemPropertyPlaybackDuration] = duration
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
@@ -530,15 +559,26 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func refreshNowPlayingState() {
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        // stop 已清条目后绝不以空字典重建：只有进度/速率的空白
+        // 条目会在锁屏复活。无条目或已停止时直接返回。
+        guard !isStopped,
+              var info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+        else { return }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentSeconds
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
     }
 
-    /// 读取总时长并写入锁屏与播放栏
+    /// 读取总时长并写入锁屏与播放栏。加载失败/时长无效/超时
+    /// 有限次重试（共 3 次，退避 1s/2s，每次换新 asset 避开
+    /// 已取消/已坏的加载状态）；切歌/停止后旧重试按 item 守卫
+    /// 放弃，不覆盖新歌时长。
     private func publishDuration(asset: AVAsset, item: AVPlayerItem) {
+        publishDuration(asset: asset, item: item, attempt: 0)
+    }
+
+    private func publishDuration(asset: AVAsset, item: AVPlayerItem, attempt: Int) {
         durationTask?.cancel()
         durationTimeoutTask?.cancel()
         durationTask = Task { [weak self, weak item] in
@@ -548,29 +588,59 @@ final class AudioPlayer: ObservableObject {
                       let self, let item,
                       self.player.currentItem === item else { return }
                 let seconds = loadedDuration.seconds
-                guard seconds.isFinite, seconds > 0 else { return }
-                self.duration = seconds
-                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                info[MPMediaItemPropertyPlaybackDuration] = seconds
-                info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-                self.durationTimeoutTask?.cancel()
-                self.durationTimeoutTask = nil
+                if seconds.isFinite, seconds > 0 {
+                    self.duration = seconds
+                    self.durationTimeoutTask?.cancel()
+                    self.durationTimeoutTask = nil
+                    // 时长迟到时条目可能已被 stop 清掉，不以空字典复活。
+                    guard !self.isStopped,
+                          var info = MPNowPlayingInfoCenter.default().nowPlayingInfo
+                    else { return }
+                    info[MPMediaItemPropertyPlaybackDuration] = seconds
+                    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.currentSeconds
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                    return
+                }
+                // 时长无效（indefinite/NaN，远程流头部未就绪）：
+                // 落到下方重试，不再一次判死留 0 时长。
             } catch {
-                // 只清理仍属于当前播放项的超时任务，避免旧任务影响新歌曲。
                 guard !Task.isCancelled,
                       let self, let item,
                       self.player.currentItem === item else { return }
-                self.durationTimeoutTask?.cancel()
-                self.durationTimeoutTask = nil
             }
+            guard let self, let item,
+                  self.player.currentItem === item, !self.isStopped,
+                  attempt + 1 < 3 else {
+                self?.durationTimeoutTask?.cancel()
+                self?.durationTimeoutTask = nil
+                return
+            }
+            self.durationTimeoutTask?.cancel()
+            self.durationTimeoutTask = nil
+            try? await Task.sleep(
+                nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+            guard !Task.isCancelled,
+                  self.player.currentItem === item, !self.isStopped
+            else { return }
+            let retryAsset = (asset as? AVURLAsset)
+                .map { AVURLAsset(url: $0.url) } ?? asset
+            self.publishDuration(asset: retryAsset, item: item,
+                                 attempt: attempt + 1)
         }
-        durationTimeoutTask = Task { [weak self] in
+        durationTimeoutTask = Task { [weak self, weak item] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, let item,
+                  self.player.currentItem === item, !self.isStopped
+            else { return }
+            // 超时不判死：取消挂死的加载，有限次内换新 asset 重试。
             self.durationTask?.cancel()
             self.durationTask = nil
             self.durationTimeoutTask = nil
+            guard attempt + 1 < 3 else { return }
+            let retryAsset = (asset as? AVURLAsset)
+                .map { AVURLAsset(url: $0.url) } ?? asset
+            self.publishDuration(asset: retryAsset, item: item,
+                                 attempt: attempt + 1)
         }
     }
 
@@ -675,8 +745,16 @@ final class AudioPlayer: ObservableObject {
 
     /// 媒体服务重置后原位重建播放器：快照位置与播放意图，换新 AVPlayer
     /// 与 item，seek 回快照位置后按原状态续播或保持暂停。
-    /// 不清 URL 地址缓存、不结算播放统计，当前歌曲视为从未中断。
+    /// 远程源另重新取址：旧签名地址可能已过期，占位 item 失败
+    /// 不跳下一首，等新地址原位换 item 续播当前位置（见
+    /// recoverAfterMediaReset）。不结算播放统计，当前歌曲视为
+    /// 从未中断。
     private func handleMediaServicesReset() {
+        mediaResetRecoveryGeneration += 1
+        let recoveryGeneration = mediaResetRecoveryGeneration
+        mediaResetRecoveryItemID = nil
+        let resetTrackID = trackingTrackID
+        let resetIsLocalFile = currentSourceIsLocalFile
         let wasPlaying = isPlaying && !isStopped
         // 拖动中以目标位置为准，否则用最近一次发布的进度（最多差约 0.5 秒）
         let position = max(0, isSeeking ? seekTarget : currentTime)
@@ -706,6 +784,7 @@ final class AudioPlayer: ObservableObject {
         resetPlaybackWatchdog()
 
         // 预热的 asset 同样已失效，全部丢弃，下次切歌重新预热
+        assetEpoch += 1
         assets.removeAll()
         assetOrder.removeAll()
         assetStamps.removeAll()
@@ -760,6 +839,103 @@ final class AudioPlayer: ObservableObject {
                 self.refreshNowPlayingState()
             }
         }
+        // 远程源重新取址续播（本地缓存文件无过期问题，不取址）。
+        if !resetIsLocalFile, let resetTrackID {
+            mediaResetRecoveryItemID = ObjectIdentifier(item)
+            recoverAfterMediaReset(
+                trackID: resetTrackID, placeholder: item,
+                snapshotPosition: position,
+                generation: recoveryGeneration)
+        }
+    }
+
+    /// 媒体重置后重新取址：占位 item 先用旧地址顶着（健康就
+    /// 不打扰，只更新缓存地址供后续入缓存），旧地址已过期
+    /// 导致占位失败/久等无进展时，换新地址 item 并 seek 回
+    /// 当前位置按原意图续播，而不是跳下一首。取址也失败且
+    /// 占位已失败时，才回落原失败跳歌路径。
+    private func recoverAfterMediaReset(
+        trackID: Int, placeholder: AVPlayerItem,
+        snapshotPosition: Double, generation: Int
+    ) {
+        Task { @MainActor [weak self, weak placeholder] in
+            guard let self, let placeholder else { return }
+            self.evictAddress(for: trackID)
+            let source = await self.address(for: trackID)
+            guard generation == self.mediaResetRecoveryGeneration
+            else { return }
+            self.mediaResetRecoveryItemID = nil
+            guard !self.isStopped,
+                  self.trackingTrackID == trackID,
+                  self.player.currentItem === placeholder
+            else { return }
+            let placeholderFailed = placeholder.status == .failed
+            guard let source else {
+                if placeholderFailed {
+                    self.advanceAfterPlaybackFailure(
+                        placeholder, hardFailure: true)
+                }
+                return
+            }
+            let progressed = self.currentSeconds > snapshotPosition + 1
+            let waiting = self.player.timeControlStatus
+                == .waitingToPlayAtSpecifiedRate
+                || placeholder.status == .unknown
+            // 占位健康在播就不换 item 制造卡顿；失败或久等无
+            // 进展才换新地址原位续播。
+            guard placeholderFailed || (waiting && !progressed),
+                  source.url != self.currentURL
+            else { return }
+            let position = placeholderFailed
+                ? max(snapshotPosition, self.currentTime)
+                : max(0, self.isSeeking ? self.seekTarget
+                        : self.currentSeconds)
+            let intentPlaying = self.isPlaying
+            self.currentURL = source.url
+            // 换新地址后入缓存口径同步（试听源只播不入缓存）。
+            self.cacheSourceURL = source.isTrial ? nil : source.url
+            self.cacheQuality = source.bitrate
+            self.currentSourceIsLocalFile = false
+            let asset = AVURLAsset(url: source.url)
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 20
+            self.clearPlaybackItemObservers()
+            self.player.replaceCurrentItem(with: item)
+            self.observePlaybackFailure(of: item)
+            self.attachEndObserver(to: item)
+            self.publishDuration(asset: asset, item: item)
+            self.seekGeneration += 1
+            let gen = self.seekGeneration
+            self.seekTarget = position
+            self.currentTime = position
+            self.isSeeking = true
+            self.resetPlaybackWatchdog()
+            if intentPlaying { self.startWatchdogTimer() }
+            self.refreshNowPlayingState()
+            self.player.seek(
+                to: CMTime(seconds: position, preferredTimescale: 600),
+                toleranceBefore: .zero, toleranceAfter: .zero
+            ) { [weak self, weak item] _ in
+                Task { @MainActor in
+                    guard let self, let item,
+                          self.seekGeneration == gen,
+                          self.player.currentItem === item else { return }
+                    self.isSeeking = false
+                    self.resetPlaybackWatchdog()
+                    self.lastObservedMediaTime = nil
+                    self.currentTime = position
+                    // 换址期间用户暂停了就不抢播；原在播才续播。
+                    if intentPlaying, self.isPlaying {
+                        self.activateSession()
+                        self.player.play()
+                        self.startWatchdogTimer()
+                        CoverPreloadCoordinator.shared
+                            .setPlaybackBusy(true)
+                    }
+                    self.refreshNowPlayingState()
+                }
+            }
+        }
     }
 
     /// 由 AppOrientationDelegate.applicationDidBecomeActive 调用，
@@ -778,19 +954,34 @@ final class AudioPlayer: ObservableObject {
     // 不会命中只剩几十秒有效期的临界地址。
     private let urlCacheTTL: TimeInterval = 12 * 60
 
+    private func addressGeneration(for id: Int) -> Int {
+        addressGenerations[id] ?? 0
+    }
+
     func address(for id: Int) async -> SongPlaybackSource? {
         if let hit = urls[id], Date().timeIntervalSince(stamps[id] ?? .distantPast) < urlCacheTTL {
             return hit
         }
         if let job = inflight[id] { return await job.value }
+        let generation = addressGeneration(for: id)
         let job = Task<SongPlaybackSource?, Never> {
             guard let source = try? await NeteaseAPI.shared.fetchSongURL(id: id) else { return nil }
-            self.remember(id: id, source: source)
+            // 淘汰后在途结果不写回：代次已变（淘汰/清缓存/LRU）
+            // 或任务已取消时只把结果交给原调用方，不进缓存。
+            if !Task.isCancelled,
+               generation == self.addressGeneration(for: id) {
+                self.remember(id: id, source: source)
+            }
             return source
         }
         inflight[id] = job
+        inflightGenerations[id] = generation
         let source = await job.value
-        inflight[id] = nil
+        // 只清自己的登记：淘汰后新起的任务不能被旧任务误删。
+        if inflightGenerations[id] == generation {
+            inflight[id] = nil
+            inflightGenerations[id] = nil
+        }
         return source
     }
 
@@ -798,22 +989,33 @@ final class AudioPlayer: ObservableObject {
     /// 在回到前台检测到 item 失败时调用，确保重播时拿到新鲜 URL。
     /// 退出登录清签名地址与预热 asset，防下一账号复用旧地址。
     func clearAddressCache() {
+        // 先递增全部已知 id 的代次再取消：在途请求即使成功
+        // 返回也不写回。代次表不清零，清零会让旧代次重新对上。
+        for id in Set(inflight.keys).union(urls.keys) {
+            addressGenerations[id] = addressGeneration(for: id) + 1
+        }
         for job in inflight.values { job.cancel() }
         inflight.removeAll()
+        inflightGenerations.removeAll()
         urls.removeAll()
         stamps.removeAll()
+        assetEpoch += 1
         assets.removeAll()
         assetOrder.removeAll()
         assetStamps.removeAll()
     }
 
     func evictAddress(for id: Int) {
+        // 先递增代次：在途请求完成时据此放弃写回，淘汰不被
+        // 迟到的成功结果撤销。
+        addressGenerations[id] = addressGeneration(for: id) + 1
         // 地址失效时对应预热 asset 一并淘汰，避免 play() 复用到过期签名地址。
         if let source = urls[id] { evictAsset(for: source.url) }
         urls.removeValue(forKey: id)
         stamps.removeValue(forKey: id)
         inflight[id]?.cancel()
         inflight.removeValue(forKey: id)
+        inflightGenerations.removeValue(forKey: id)
     }
 
     /// LRU 淘汰：超过 400 条时移除最老的 25%，保留最近预热的地址。
@@ -824,8 +1026,15 @@ final class AudioPlayer: ObservableObject {
         let evictCount = urls.count / 4
         let oldest = stamps.sorted { $0.value < $1.value }.prefix(evictCount).map(\.key)
         for key in oldest {
+            // LRU 淘汰同样递增代次并取消在途：被淘汰 id 的
+            // 在途结果写回会立刻撤销淘汰、缓存上限失守。
+            addressGenerations[key] = addressGeneration(for: key) + 1
+            if let evicted = urls[key] { evictAsset(for: evicted.url) }
             urls.removeValue(forKey: key)
             stamps.removeValue(forKey: key)
+            inflight[key]?.cancel()
+            inflight.removeValue(forKey: key)
+            inflightGenerations.removeValue(forKey: key)
         }
     }
 
@@ -845,11 +1054,19 @@ final class AudioPlayer: ObservableObject {
         let requestedAt = Date()
         let batch = Task { (try? await NeteaseAPI.shared.fetchSongURLs(ids: needed)) ?? [:] }
         for id in needed {
+            let generation = addressGeneration(for: id)
+            inflightGenerations[id] = generation
             inflight[id] = Task<SongPlaybackSource?, Never> {
                 let fetched = await batch.value
-                // evictAddress 取消后不再回填，避免把已清除的旧地址写回缓存。
-                guard !Task.isCancelled else { return nil }
-                self.inflight[id] = nil
+                // 淘汰后不再回填：取消与代次双校验，避免把已
+                // 清除的旧地址写回缓存；清理只删自己的登记。
+                guard !Task.isCancelled,
+                      generation == self.addressGeneration(for: id)
+                else { return nil }
+                if self.inflightGenerations[id] == generation {
+                    self.inflight[id] = nil
+                    self.inflightGenerations[id] = nil
+                }
                 // 批量请求期间若已有更新的地址写入，不用较旧的批量结果覆盖。
                 if let stamp = self.stamps[id], stamp > requestedAt, let current = self.urls[id] {
                     return current
@@ -869,6 +1086,7 @@ final class AudioPlayer: ObservableObject {
     private let warmedAssetTTL: TimeInterval = 10 * 60
 
     private func evictAsset(for url: URL) {
+        assetEpoch += 1
         assets.removeValue(forKey: url)
         assetStamps.removeValue(forKey: url)
         assetOrder.removeAll { $0 == url }
@@ -876,8 +1094,15 @@ final class AudioPlayer: ObservableObject {
 
     /// 解析地址后,为该歌曲预热 AVURLAsset,切歌时可更快起播
     func warmAsset(for id: Int) {
+        let generation = addressGeneration(for: id)
+        let epoch = assetEpoch
         Task {
             guard let url = await address(for: id)?.url else { return }
+            // 取址期间地址被淘汰/asset 被清：不把已淘汰的
+            // asset 写回，play() 时按新地址现建。
+            guard generation == addressGeneration(for: id),
+                  epoch == assetEpoch,
+                  urls[id]?.url == url else { return }
             if assets[url] != nil {
                 // 已有新鲜预热直接复用；过期则淘汰后重新预热。
                 if Date().timeIntervalSince(assetStamps[url] ?? .distantPast) < warmedAssetTTL { return }
@@ -890,10 +1115,13 @@ final class AudioPlayer: ObservableObject {
             if assetOrder.count > 6 {
                 evictAsset(for: assetOrder[0])
             }
+            let writtenEpoch = assetEpoch
             // 预热失败或不可播时淘汰，别把坏 asset 留给 play() 复用；
             // 仅当缓存里仍是本次 asset 时才删，避免误删期间新建的。
+            // 加载期间被淘汰（纪元已变）同样不留。
             let playable = (try? await asset.load(.isPlayable)) ?? false
-            if !playable, assets[url] === asset {
+            if (!playable || writtenEpoch != assetEpoch),
+               assets[url] === asset {
                 evictAsset(for: url)
             }
         }
@@ -904,6 +1132,8 @@ final class AudioPlayer: ObservableObject {
     func play(url: URL, trackID: Int? = nil, cacheSourceURL sourceURL: URL? = nil, quality: Int = 320000, expectedDuration: Double? = nil, startAt: Double = 0, isCacheFailureRetry: Bool = false) {
         // 切歌前先结算上一首已真实听到的时长；短歌只有自然完整播放才会通过门槛。
         finalizePlaybackTracking(reachedNaturalEnd: false)
+        mediaResetRecoveryGeneration += 1
+        mediaResetRecoveryItemID = nil
         activateSession()
         pendingResumeAfterInterruption = false
         wasPlayingBeforeInterruption = false
@@ -1074,6 +1304,8 @@ final class AudioPlayer: ObservableObject {
     }
 
     func stop() {
+        mediaResetRecoveryGeneration += 1
+        mediaResetRecoveryItemID = nil
         finalizePlaybackTracking(reachedNaturalEnd: false)
         stopWatchdogTimer()
         player.pause()
@@ -1111,6 +1343,9 @@ final class AudioPlayer: ObservableObject {
         onPauseOrStop?()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
+        // 停止才释放会话（暂停不释放）：否则其他 App 被压住不恢复，
+        // 系统也可能保留/复活本 App 的空白 Now Playing 条目。
+        deactivateSession()
         endTransition()
     }
 

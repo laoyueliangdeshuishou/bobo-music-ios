@@ -146,7 +146,11 @@ final class LyricsService {
     // MARK: LRC 解析
 
     /// 解析 [mm:ss.xx] 时间轴；一行可带多个时间标签，元数据行跳过。
+    /// [offset:±毫秒] 全局偏移生效：正值歌词提前（有效时间 =
+    /// 标签时间 - offset），负值延后；与高亮提前 0.35 秒是两回事，
+    /// 互不影响。点行 seek 用偏移后的时间，与显示一致。
     static func parseLRC(_ raw: String) -> [LyricLine] {
+        let offset = parseOffsetSeconds(raw)
         var lines: [LyricLine] = []
         for row in raw.split(separator: "\n") {
             let s = String(row)
@@ -161,9 +165,29 @@ final class LyricsService {
             }
             let text = rest.trimmingCharacters(in: .whitespaces)
             guard !times.isEmpty, !text.isEmpty else { continue }
-            for t in times { lines.append(LyricLine(time: t, text: text)) }
+            for t in times {
+                lines.append(LyricLine(time: max(0, t - offset), text: text))
+            }
         }
         return lines.sorted { $0.time < $1.time }
+    }
+
+    /// 提取 [offset:] 标签（毫秒，可带正负号，大小写不敏感），
+    /// 多个时以最后一个为准；缺失/不合法为 0。钳制 ±60 秒，
+    /// 防坏数据把全部歌词压到 0 秒或推到曲终之后。
+    private static func parseOffsetSeconds(_ raw: String) -> Double {
+        var offsetMs: Double = 0
+        for row in raw.split(separator: "\n") {
+            let line = row.trimmingCharacters(in: .whitespaces)
+            guard line.lowercased().hasPrefix("[offset:"),
+                  let close = line.firstIndex(of: "]") else { continue }
+            let value = line[line.index(line.startIndex, offsetBy: 8)..<close]
+                .trimmingCharacters(in: .whitespaces)
+            if let parsed = Double(value), parsed.isFinite {
+                offsetMs = min(60_000, max(-60_000, parsed))
+            }
+        }
+        return offsetMs / 1000
     }
 
     private static func parseTimeTag(_ tag: Substring) -> Double? {
