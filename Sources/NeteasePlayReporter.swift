@@ -60,7 +60,7 @@ final class NeteasePlayReporter {
     }
 
     /// 本地听歌账本条目（按 uid 分文件追加，与服务端是否入账无关）。
-    private struct LedgerEntry: Codable {
+    private struct LedgerEntry: Codable, Sendable {
         let songID: Int
         let songName: String
         let artist: String
@@ -591,23 +591,34 @@ final class NeteasePlayReporter {
         supportDirectory.appendingPathComponent("play-ledger-\(uid).json")
     }
 
+    /// P5:账本读写串行后台队列。原实现在 MainActor 上同步
+    /// 读-改-写整份最多 5000 条 JSON,切歌结算时卡主线程;
+    /// 移到串行队列后追加顺序与调用顺序一致、不丢条目,
+    /// clearLedger 也排同一队列,清后不被在途追加写回。
+    private nonisolated static let ledgerQueue = DispatchQueue(
+        label: "bobo.play-ledger", qos: .utility)
+
     private func appendLedger(context: PlayReportContext, playedSeconds: Int) {
         let url = ledgerURL(uid: context.uid)
-        var entries: [LedgerEntry] = []
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode([LedgerEntry].self, from: data) {
-            entries = decoded
-        }
-        entries.append(LedgerEntry(
+        let entry = LedgerEntry(
             songID: context.songID, songName: context.songName, artist: context.artist,
             startedAt: context.startedAt, playedSeconds: playedSeconds,
             totalSeconds: max(context.totalSeconds, playedSeconds), sourceID: context.sourceID
-        ))
-        if entries.count > maxLedgerEntries {
-            entries = Array(entries.suffix(maxLedgerEntries))
+        )
+        let limit = maxLedgerEntries
+        Self.ledgerQueue.async {
+            var entries: [LedgerEntry] = []
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? JSONDecoder().decode([LedgerEntry].self, from: data) {
+                entries = decoded
+            }
+            entries.append(entry)
+            if entries.count > limit {
+                entries = Array(entries.suffix(limit))
+            }
+            guard let data = try? JSONEncoder().encode(entries) else { return }
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     /// 旧 weblog 待上报队列直接丢弃不补发（异常数据补发只会再被清理）。
@@ -621,7 +632,12 @@ final class NeteasePlayReporter {
     }
 
     func clearLedger(uid: Int) {
-        try? FileManager.default.removeItem(at: ledgerURL(uid: uid))
+        // 与追加同一串行队列:排在删除前的追加先落盘后被删,
+        // 删除后不再有旧追加把账本写回。
+        let url = ledgerURL(uid: uid)
+        Self.ledgerQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private func discardLegacyWeblogQueue() {
