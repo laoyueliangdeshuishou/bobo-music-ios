@@ -330,17 +330,59 @@ final class CoverCache {
     /// 调用,合并为约 80ms 一次的最新值下发,不逐卡建字典发任务。
     private var pendingPriorities: [String: Int]?
     private var prioritiesScheduled = false
+    /// 离线熔断:网络封面连续失败达阈值后冷却 20 秒,期间
+    /// 不再发网络请求(磁盘/内存命中不受影响),15 张卡不再
+    /// 各自重试打满弱网;任一成功即复位。
+    private let breakerLock = NSLock()
+    private var consecutiveCoverFailures = 0
+    private var coverCooldownUntil: Date?
+
+    private var coverNetworkCoolingDown: Bool {
+        breakerLock.withLock {
+            if let until = coverCooldownUntil, until > Date() {
+                return true
+            }
+            coverCooldownUntil = nil
+            return false
+        }
+    }
+    private func noteCoverNetworkResult(success: Bool) {
+        breakerLock.withLock {
+            if success {
+                consecutiveCoverFailures = 0
+                coverCooldownUntil = nil
+            } else {
+                consecutiveCoverFailures += 1
+                if consecutiveCoverFailures >= 12 {
+                    coverCooldownUntil = Date().addingTimeInterval(20)
+                    consecutiveCoverFailures = 0
+                }
+            }
+        }
+    }
+    /// 卡片重试等待:原退避与熔断冷却取大,冷却期不空转烧次数。
+    func coverRetryDelayNanoseconds(attempt: Int) -> UInt64 {
+        let backoff = Double(min(8, attempt * attempt)) * 0.5
+        let cooldown = breakerLock.withLock {
+            coverCooldownUntil.map { max(0, $0.timeIntervalSinceNow) } ?? 0
+        }
+        return UInt64(max(backoff, min(cooldown, 20)) * 1_000_000_000)
+    }
 
     private init() {
-        displayStore.totalCostLimit = 128 * 1024 * 1024
-        // 96MB：密集版一次可见 15 张，48MB 滑过几十首就淘汰、滑回要
-        // 重新解码淡入；加大后邻卡预载的缩略图能常驻内存。
-        thumbnailStore.totalCostLimit = 96 * 1024 * 1024
-        URLCache.shared.memoryCapacity = 64 * 1024 * 1024
+        // 内存封面缓存总上限 288MB 收紧到 192MB:800px 展示图
+        // 解码约 2.5MB/张,96MB 约常驻 38 张;520px 缩略图约
+        // 1MB/张,64MB 约 64 张,覆盖可见 15 张+邻卡预载窗口;
+        // URLCache 内存 32MB 只作展示图二级缓存。磁盘缓存不变,
+        // 淘汰后滑回从磁盘解码,不重新下载。
+        displayStore.totalCostLimit = 96 * 1024 * 1024
+        thumbnailStore.totalCostLimit = 64 * 1024 * 1024
+        URLCache.shared.memoryCapacity = 32 * 1024 * 1024
         // URLCache 现在只服务 800px 展示图（520px 缩略图改走无磁盘缓存
-        // session + 自有 Covers 目录），上限 300MB 只保留最近使用
-        // （URLCache 自带 LRU）；网易云 API 用自有 session，不受影响。
-        URLCache.shared.diskCapacity = 300 * 1024 * 1024
+        // session + 自有 Covers 目录），磁盘上限 300MB 收紧到 128MB
+        // 只保留最近使用（URLCache 自带 LRU）；网易云 API 用自有
+        // session，不受影响。全量同步规格不变(见下总预算)。
+        URLCache.shared.diskCapacity = 128 * 1024 * 1024
         // 一次性清理存量双份数据：旧版本把 520px 图同时存进了 URLCache，
         // 升级首启清掉，800px 图随后按需重下（中心卡短暂先显 520px 图）。
         let purgeKey = "bobo.coverCache.urlCachePurged.v1"
@@ -484,7 +526,13 @@ final class CoverCache {
         }
 
         // 3. 磁盘未命中：走网络下载（经过 CoverDataPool 并发门）
-        guard let downloaded = await CoverDataPool.shared.data(for: previewKey, useURLCache: false) else { return nil }
+        // 熔断冷却中直接返回,等卡片退避后重试,不打网络。
+        if coverNetworkCoolingDown { return nil }
+        guard let downloaded = await CoverDataPool.shared.data(for: previewKey, useURLCache: false) else {
+            noteCoverNetworkResult(success: false)
+            return nil
+        }
+        noteCoverNetworkResult(success: true)
 
         // 4. 先解码、成功才存入磁盘（异步，不阻塞返回）：
         // 坏数据不落盘，下次仍可重下（落盘侧另有图片校验兜底）。
@@ -656,6 +704,13 @@ final class CoverCache {
 /// 纯展示的封面图（占位底 + 图片），不持有加载任务，供主封面与倒影共用同一 UIImage。
 private struct CoverImage: View {
     let image: UIImage?
+    /// 占位渐变只建一次,15 卡每帧不再重建。
+    private static let placeholderGradient = LinearGradient(
+        colors: [
+            Color.white.opacity(0.055),
+            Color.white.opacity(0.018),
+            Color.white.opacity(0.04)
+        ], startPoint: .topLeading, endPoint: .bottomTrailing)
 
     var body: some View {
         ZStack {
@@ -668,13 +723,7 @@ private struct CoverImage: View {
                     .scaledToFill()
             } else {
                 Rectangle()
-                    .fill(
-                        LinearGradient(colors: [
-                            Color.white.opacity(0.055),
-                            Color.white.opacity(0.018),
-                            Color.white.opacity(0.04)
-                        ], startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
+                    .fill(Self.placeholderGradient)
             }
         }
         .clipped()
@@ -734,7 +783,7 @@ private struct CardCover<Content: View>: View {
                     }
                     attempt += 1
                     if attempt > 8 { break }
-                    try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
+                    try? await Task.sleep(nanoseconds: cache.coverRetryDelayNanoseconds(attempt: attempt))
                 }
                 // 侧卡到此为止，只用缩略图；已加载的展示图保留不降级。
                 guard isCenter, image == nil, !Task.isCancelled else { return }
@@ -796,7 +845,7 @@ struct Cover: View {
                 }
                 attempt += 1
                 if attempt > 8 { break }
-                try? await Task.sleep(nanoseconds: UInt64(min(8, attempt * attempt)) * 500_000_000)
+                try? await Task.sleep(nanoseconds: cache.coverRetryDelayNanoseconds(attempt: attempt))
             }
         }
     }
@@ -1114,16 +1163,41 @@ struct AlbumCarouselView: View {
     /// 密集版左右各可见 5-6 张,渲染范围扩大到 ±7,
     /// 按距中心由近到远创建视图;侧卡只用缩略图,阴影随距离淡出省性能。
     private var visibleIndices: [Int] {
-        let lo = max(0, center - 7)
-        let hi = min(albums.count - 1, center + 7)
-        guard lo <= hi else { return [] }
-        return Array(lo...hi).sorted {
-            let leftDistance = abs($0 - center)
-            let rightDistance = abs($1 - center)
-            if leftDistance != rightDistance { return leftDistance < rightDistance }
-            return $0 < $1
+        // 近到远的固定偏移序(同距左先),与原排序结果一致,
+        // 每帧不再分配数组排序。可见范围 ±7 不变。
+        var result: [Int] = []
+        result.reserveCapacity(15)
+        for distance in 0...7 {
+            if distance == 0 {
+                if albums.indices.contains(center) { result.append(center) }
+            } else {
+                if albums.indices.contains(center - distance) {
+                    result.append(center - distance)
+                }
+                if albums.indices.contains(center + distance) {
+                    result.append(center + distance)
+                }
+            }
         }
+        return result
     }
+
+    /// 倒影渐隐蒙版只建两份(浅/深),15 卡每帧复用不重建。
+    private static let reflectionMaskLight = LinearGradient(
+        stops: [
+            .init(color: .black.opacity(0.85), location: 0.0),
+            .init(color: .black.opacity(0.45), location: 0.30),
+            .init(color: .black.opacity(0.15), location: 0.62),
+            .init(color: .clear, location: 0.92)
+        ], startPoint: .top, endPoint: .bottom)
+    private static let reflectionMaskDark = LinearGradient(
+        stops: [
+            .init(color: .black, location: 0.0),
+            .init(color: .black.opacity(0.92), location: 0.18),
+            .init(color: .black.opacity(0.55), location: 0.45),
+            .init(color: .black.opacity(0.22), location: 0.72),
+            .init(color: .clear, location: 1.0)
+        ], startPoint: .top, endPoint: .bottom)
 
     // MARK: 单张卡片
 
@@ -1219,7 +1293,9 @@ struct AlbumCarouselView: View {
         let lyricsSideDim: CGFloat = (showLyrics && !isCenterCard) ? 0.55 : 0
         // 浅色背景下黑色压暗罩会让两侧封面发灰:非歌词状态压暗
         // 减半、饱和保留更多;歌词状态中心纯黑,侧卡压暗保持原样。
-        let isLightTheme = themeManager.current.isLightBackground
+        let theme = themeManager.current
+        let isLightTheme = theme.isLightBackground
+        let cornerRadius = theme.coverCornerRadius
         let dimScale: CGFloat = (isLightTheme && !showLyrics) ? 0.45 : 1
         let effectiveDim: CGFloat = max(dim * dimScale, lyricsSideDim)
         let effectiveSaturation: CGFloat = isLightTheme && !showLyrics
@@ -1230,16 +1306,16 @@ struct AlbumCarouselView: View {
             // 主封面
             CoverImage(image: coverImage)
                 .frame(width: cardSize, height: cardSize)
-                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 .saturation(effectiveSaturation)
                 .brightness(-Double(effectiveDim) * 0.10)
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
+                    RoundedRectangle(cornerRadius: cornerRadius)
                         .fill(Color.black.opacity(effectiveDim))
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius)
+                    RoundedRectangle(cornerRadius: cornerRadius)
                         .fill(
                             LinearGradient(
                                 colors: [
@@ -1254,7 +1330,7 @@ struct AlbumCarouselView: View {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
                                 colors: [.white.opacity(0.045 + 0.105 * near), .white.opacity(0.008)],
@@ -1307,7 +1383,7 @@ struct AlbumCarouselView: View {
                                    startPoint: .top, endPoint: .bottom)
                 }
                 .frame(width: cardSize, height: cardSize, alignment: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: themeManager.current.coverCornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 // 滑动浏览时标题强制可见(界面已自动隐藏也一样),停稳后沉浸态再淡出。
                 .opacity(near * captionVisibility
                          * ((isImmersive && !isBrowsing) ? 0 : 1) * (showLyrics ? 0 : 1))
@@ -1326,8 +1402,8 @@ struct AlbumCarouselView: View {
                 .clipped()
                 // 地板倒影:紧贴封面底边(gap=0)连成反光地板,
                 // 上沿方角与封面底无缝衔接,只有下角圆角;整体压暗。
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: themeManager.current.coverCornerRadius,
-                                                  bottomTrailingRadius: themeManager.current.coverCornerRadius, topTrailingRadius: 0))
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: cornerRadius,
+                                                  bottomTrailingRadius: cornerRadius, topTrailingRadius: 0))
                 .saturation(isLightTheme && !showLyrics
                             ? max(0.85, effectiveSaturation * 0.95)
                             : max(0.72, saturation * 0.90))
@@ -1349,22 +1425,9 @@ struct AlbumCarouselView: View {
                          * (reflectionVisible ? 1 : 0)
                          * (showLyrics ? (isCenterCard ? 0 : 0.75) : 1))
                 .mask {
-                    LinearGradient(
-                        stops: isLightTheme && !showLyrics ? [
-                            .init(color: .black.opacity(0.85), location: 0.0),
-                            .init(color: .black.opacity(0.45), location: 0.30),
-                            .init(color: .black.opacity(0.15), location: 0.62),
-                            .init(color: .clear, location: 0.92)
-                        ] : [
-                            .init(color: .black, location: 0.0),
-                            .init(color: .black.opacity(0.92), location: 0.18),
-                            .init(color: .black.opacity(0.55), location: 0.45),
-                            .init(color: .black.opacity(0.22), location: 0.72),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint:   .bottom
-                    )
+                    isLightTheme && !showLyrics
+                        ? Self.reflectionMaskLight
+                        : Self.reflectionMaskDark
                 }
                 .padding(.top, cardSize + reflectGap)
                 .allowsHitTesting(false)

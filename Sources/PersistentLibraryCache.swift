@@ -21,6 +21,9 @@ enum PersistentLibraryCache {
     /// 避免每次写入都全量扫描。命中时 touch（节流到天级）更新修改时间。
     /// 520 封面全量同步（约 5000 首）后上限 1.2GB，
     /// 超限 LRU 淘汰到约 1.05GB 留滞回。
+    /// 磁盘缓存总预算(上限一致性口径):音频 2GB(AudioFileCache)
+    /// + 520 封面 1.2GB(本目录,全量同步佬定不改)
+    /// + 800 展示图 URLCache 128MB ≈ 3.33GB 封顶。
     private static let coverCacheLimitBytes = 1_200_000_000
     private static let coverCacheTrimTargetBytes = 1_050_000_000
     private static let trimState = CoverTrimState()

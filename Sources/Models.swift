@@ -207,6 +207,22 @@ final class AppStore: ObservableObject {
     /// 首次搜索不用在主线程同步算数千首的 CFStringTransform;
     /// 代次防止旧歌单的索引覆盖新歌单。
     private var searchIndexTask: Task<[SearchIndexEntry], Never>?
+    /// detached 扫描任务的取消桥:父任务取消时转发取消。
+    private final class SearchScanBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<[NeteaseSong], Never>?
+        private var cancelled = false
+        func set(_ task: Task<[NeteaseSong], Never>) {
+            lock.lock(); self.task = task
+            let already = cancelled; lock.unlock()
+            if already { task.cancel() }
+        }
+        func cancel() {
+            lock.lock(); cancelled = true
+            let task = self.task; lock.unlock()
+            task?.cancel()
+        }
+    }
     private var searchIndexGeneration = 0
 
     private func rebuildSearchIndexInBackground() {
@@ -360,9 +376,19 @@ final class AppStore: ObservableObject {
             } else {
                 return []
             }
-            let results = await Task.detached(priority: .userInitiated) {
-                Self.rankSearchResults(index: index, tokens: tokens)
-            }.value
+            // 取消传播:打字连按时旧扫描(detached 不继承取消)
+            // 必须真停,不能每键都把全歌单扫完。
+            let scanBox = SearchScanBox()
+            let results = await withTaskCancellationHandler {
+                let scan = Task.detached(priority: .userInitiated) {
+                    Self.rankSearchResults(index: index, tokens: tokens)
+                }
+                scanBox.set(scan)
+                return await scan.value
+            } onCancel: {
+                scanBox.cancel()
+            }
+            if Task.isCancelled { return [] }
             if searchIndexGeneration == generation { return results }
         }
     }
@@ -382,7 +408,10 @@ final class AppStore: ObservableObject {
             formsCache[normalized] = made
             return made
         }
-        return songs.map { song in
+        var entries: [SearchIndexEntry] = []
+        entries.reserveCapacity(songs.count)
+        for (offset, song) in songs.enumerated() {
+            if offset & 127 == 0, Task.isCancelled { return [] }
             let name = Self.normalizedForSearch(song.name)
             let artist = Self.normalizedForSearch(song.artist)
             let album = Self.normalizedForSearch(song.albumName)
@@ -403,7 +432,7 @@ final class AppStore: ObservableObject {
                 words.formUnion(form.syllables.filter { $0.count >= 3 })
                 if form.full.count >= 3 { words.insert(form.full) }
             }
-            return SearchIndexEntry(
+            entries.append(SearchIndexEntry(
                 song: song,
                 name: name, artist: artist, album: album,
                 namePinyin: nameForms.full,
@@ -412,8 +441,9 @@ final class AppStore: ObservableObject {
                 nameInitials: nameForms.initials,
                 artistInitials: artistForms.initials,
                 albumInitials: albumForms.initials,
-                latinWords: Array(words))
+                latinWords: Array(words)))
         }
+        return entries
     }
 
     /// 后台扫描排序:精确等级 0-3 永远在模糊 4-7 前面,多词以最差
@@ -425,6 +455,7 @@ final class AppStore: ObservableObject {
     var seen = Set<Int>()
     var ranked: [(Int, Int, NeteaseSong)] = []
     for (position, entry) in index.enumerated() {
+        if position & 255 == 0, Task.isCancelled { return [] }
         guard seen.insert(entry.song.id).inserted else { continue }
         var allInName = true
         var allInNameOrArtist = true

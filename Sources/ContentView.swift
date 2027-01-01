@@ -176,9 +176,9 @@ struct ContentView: View {
             // position/rotation3D 一并隐式动画,滑动收键盘时封面散开拉伸。
             .animation(.easeInOut(duration: 0.25), value: showSearchField)
 
-            // 雪花从封面和播放栏表面飘过(不拦截触摸);
-            // 歌词状态静止,省电不抢可读性。
-            ThemeSnowOverlayView(paused: false)
+            // 雪花从封面和播放栏表面飘过(不拦截触摸),歌词时
+            // 继续飘;登录/设置 sheet 遮挡时停帧省电。
+            ThemeSnowOverlayView(paused: showLogin)
         }
         // 服务器下发首页标题 + 板块条：标题下发非空或有可见板块时
         // 才出现；空板块数组保持内置布局（无板块条）。沉浸/暂停隐藏/
