@@ -665,25 +665,12 @@ final class CoverCache {
         let allKeys = albums.map { sizedCoverURL(for: $0.coverUrl, pixelSize: 520) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
 
-        // 并行检查磁盘缺失，一次 IO 过滤掉已缓存的 key
-        let missingKeys: [String] = await withTaskGroup(of: [String].self) { group in
-            let chunkSize = 50
-            for chunkStart in stride(from: 0, to: allKeys.count, by: chunkSize) {
-                let chunk = Array(allKeys[chunkStart..<min(chunkStart + chunkSize, allKeys.count)])
-                group.addTask {
-                    var missing: [String] = []
-                    for key in chunk {
-                        if !(await PersistentLibraryCache.hasCoverData(for: key)) {
-                            missing.append(key)
-                        }
-                    }
-                    return missing
-                }
-            }
-            var results: [String] = []
-            for await chunk in group { results.append(contentsOf: chunk) }
-            return results
-        }
+        // P8:批量检查磁盘缺失,一个后台任务循环全部 key,
+        // 不再每张 hasCoverData 各起一个 Task.detached;
+        // 缺失顺序保持窗口顺序(近到远)。
+        let existingKeys = await PersistentLibraryCache.existingCoverKeys(
+            for: allKeys)
+        let missingKeys = allKeys.filter { !existingKeys.contains($0) }
 
         guard !Task.isCancelled else { return }
         await onProgress(0, missingKeys.count)
