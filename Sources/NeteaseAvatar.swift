@@ -10,8 +10,11 @@ extension NeteaseAPI {
         guard let res = try? await post(path: "/nuser/account/get", body: [:]),
               let profile = res["profile"] as? [String: Any],
               let url = profile["avatarUrl"] as? String, !url.isEmpty
-        else { return savedAvatar }
-        let https = url.replacingOccurrences(of: "http://", with: "https://")
+        else {
+            let saved = savedAvatar
+            return saved.hasPrefix("http://") ? "https://" + saved.dropFirst(7) : saved
+        }
+        let https = url.hasPrefix("http://") ? "https://" + url.dropFirst(7) : url
         UserDefaults.standard.set(https, forKey: "netease_avatar")
         return https
     }

@@ -104,6 +104,14 @@ final class LibrarySyncService: ObservableObject {
     private var manifest = Manifest()
     private var manifestLoaded = false
     private var pendingSync: (songs: [NeteaseSong], currentSongID: Int?)?
+    /// 同步代次：退出登录递增作废在途同步，不再以旧账号发请求。
+    private var syncGeneration = 0
+
+    func cancelSyncForLogout() {
+        syncGeneration += 1
+        pendingSync = nil
+        mode = .localOnly
+    }
     private var lastAttemptDate: Date?
     private var lastFingerprint: String?
     private var lastSuccessFingerprint: String?
@@ -134,6 +142,7 @@ final class LibrarySyncService: ObservableObject {
             .appendingPathComponent("LibrarySync", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: url, withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(url)
         return url
     }
 
@@ -160,7 +169,7 @@ final class LibrarySyncService: ObservableObject {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(
                 to: Self.syncDirectory.appendingPathComponent("manifest.json"),
-                options: .atomic)
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
@@ -211,7 +220,7 @@ final class LibrarySyncService: ObservableObject {
             .appendingPathComponent("\(songID).json")
         Task.detached(priority: .utility) {
             guard let data = try? JSONEncoder().encode(entry) else { return }
-            try? data.write(to: url, options: .atomic)
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
@@ -326,13 +335,14 @@ final class LibrarySyncService: ObservableObject {
         lastFingerprint = fingerprint
         lastAttemptDate = now
         isSyncing = true
+        let generation = syncGeneration
         Task { @MainActor in
             // 只全量同步一次，之后靠 hash diff 只补新增/变更/缺失。
             // 首次后端抓 5000 首需一段时间：本次打开期间约每 60 秒
             // 重跑 diff 续补新抓好的项直到补齐；关掉下次打开继续。
             // 续跑轮次列表未变跳过 sync-list，撞限流静默退避。
             var round = 0
-            while true {
+            while generation == syncGeneration {
                 round += 1
                 let outcome = await runSync(
                     songs: songs, currentSongID: currentSongID,
@@ -345,7 +355,8 @@ final class LibrarySyncService: ObservableObject {
                 if pendingSync != nil { break } // 有新清单，交给补跑
             }
             isSyncing = false
-            if let pending = pendingSync {
+            if generation == syncGeneration,
+               let pending = pendingSync {
                 pendingSync = nil
                 sync(songs: pending.songs,
                      currentSongID: pending.currentSongID, uid: uid)
@@ -547,7 +558,7 @@ final class LibrarySyncService: ObservableObject {
             index += batch.count
             guard let json = await postJSON(
                 path: "/api/v1/library/lyrics/bundle",
-                payload: ["ids": batch]) else {
+                payload: ["ids": batch], maxBytes: 16 << 20) else {
                 continue // 单批失败不拖垮整轮，下次同步再补
             }
             // 空文本不落盘、不记 manifest、不计进度：服务器后续
@@ -693,7 +704,7 @@ final class LibrarySyncService: ObservableObject {
 
     /// 流量全量：显式允许昂贵（蜂窝）与受限（低数据模式）网络，
     /// 不自行加节流。首请求给足 60 秒等备服务器唤醒。
-    private nonisolated static func makeSession() -> URLSession {
+    private nonisolated static func makeSession() -> GuardedSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -704,7 +715,12 @@ final class LibrarySyncService: ObservableObject {
         configuration.allowsExpensiveNetworkAccess = true
         configuration.allowsConstrainedNetworkAccess = true
         configuration.waitsForConnectivity = false
-        return URLSession(configuration: configuration)
+        // 重定向只许 library 候选域名互跳或网易云 CDN 封面。
+        return GuardedSession(configuration: configuration) { _, to in
+            candidateBaseURLs.compactMap(\.host)
+                .contains(to.host?.lowercased() ?? "")
+                || URLPolicy.host(to, isUnder: "music.126.net")
+        }
     }
 
     private nonisolated static let session = makeSession()
@@ -712,7 +728,8 @@ final class LibrarySyncService: ObservableObject {
     /// POST JSON：网关优先、旧备用兜底（library 只认备用，不走旧主力）。
     /// 非 2xx/传输失败/非 JSON 换下一个候选，全失败 nil（静默容错）。
     /// 网关短超时（15 秒）不拖同步，备用给足 60 秒等唤醒。
-    private func postJSON(path: String, payload: [String: Any]) async -> Any? {
+    private func postJSON(path: String, payload: [String: Any],
+                          maxBytes: Int = 4 << 20) async -> Any? {
         guard let body = try? JSONSerialization.data(withJSONObject: payload)
         else { return nil }
         for (index, base) in Self.candidateBaseURLs.enumerated() {
@@ -728,7 +745,7 @@ final class LibrarySyncService: ObservableObject {
             // library 域名/路径才带，没存不带）。
             PairingCodeStore.applyToken(to: &request)
             guard let (data, response) = try? await Self.session.data(
-                    for: request),
+                    for: request, maxBytes: maxBytes),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
                   !data.isEmpty,
@@ -742,11 +759,12 @@ final class LibrarySyncService: ObservableObject {
     private nonisolated static func getData(
         url: URL, timeout: TimeInterval = 60
     ) async -> Data? {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url.httpsUpgradedForNeteaseCDN, timeoutInterval: timeout)
         // 同一入口也下网易云 CDN 直连封面：applyToken 门禁只认
         // library 域名/路径，CDN 请求不会带配对码头。
         PairingCodeStore.applyToken(to: &request)
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await session.data(
+                    for: request, maxBytes: 4 << 20),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               !data.isEmpty else { return nil }

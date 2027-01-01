@@ -226,13 +226,18 @@ struct LoginView: View {
         store.currentSong = nil
         let oldUID = store.uid
         let storage = HTTPCookieStorage.shared
-        for c in storage.cookies ?? [] where c.domain.contains("163.com") {
+        for c in storage.cookies ?? [] where NeteaseAPI.isNeteaseDomain(c.domain) {
             storage.deleteCookie(c)
         }
         let d = UserDefaults.standard
         d.removeObject(forKey: "netease_uid")
         d.removeObject(forKey: "netease_name")
         d.removeObject(forKey: "netease_avatar")
+        // 本地兜底 deviceId 随退出清除，防换账号共用同一设备
+        // 标识被关联；cookie 派生 deviceId 不动（与会话绑定）。
+        // 不做定期轮换：轮换只会让设备列表增殖、记录碎片化。
+        d.removeObject(forKey: "netease_play_report_device_id")
+        d.removeObject(forKey: "netease_play_report_named_device")
         // 凭证在 Keychain：同步删除 Keychain 与旧明文条目。
         NeteaseAPI.clearSession()
         store.isLoggedIn = false
@@ -242,10 +247,16 @@ struct LoginView: View {
         store.avatarUrl = ""
         store.albums = []
         store.songs = []
+        store.clearAccountState(oldUID: oldUID)
+        AudioPlayer.shared.clearAddressCache()
+        NeteasePlayReporter.shared.clearPending(uid: oldUID)
+        LibrarySyncService.shared.cancelSyncForLogout()
         if clearCache {
             // stop() 后再清:AudioFileCache.clear() 会保留正在播放的文件,
             // 而 stop 异步释放当前文件时 clearRequested 机制会兜底删掉它。
             CoverCache.shared.clearMemoryCache()
+            URLCache.shared.removeAllCachedResponses()
+            NeteasePlayReporter.shared.clearLedger(uid: oldUID)
             Task {
                 await AudioFileCache.shared.clear()
                 await PersistentLibraryCache.clear(uid: oldUID)
@@ -342,7 +353,11 @@ final class QRLoginModel: ObservableObject {
                 }
             }
             guard let key else { throw lastError }
-            qr = Self.makeQR("https://music.163.com/login?codekey=\(key)")
+            var loginComps = URLComponents(
+                string: "https://music.163.com/login")!
+            loginComps.queryItems = [
+                URLQueryItem(name: "codekey", value: key)]
+            qr = Self.makeQR(loginComps.url?.absoluteString ?? "")
             status = "请用网易云音乐 App 扫码登录"
 
             // 轮询:瞬时网络错误不判失败,保持二维码与当前状态继续轮询,

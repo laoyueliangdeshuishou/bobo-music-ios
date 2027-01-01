@@ -109,7 +109,78 @@ struct RemoteConfig: Codable, Equatable {
         }
         maintenance = try? container.decodeIfPresent(
             Maintenance.self, forKey: .maintenance) ?? nil
+        // 解析层统一清洗（本地缓存重解码一并覆盖）。
+        minAppVersion = Self.cleanVersion(minAppVersion)
+        announcement = Self.cleanText(
+            announcement, limit: 200, multiline: true)
+        if var t = texts {
+            t.homeTitle = Self.cleanText(t.homeTitle, limit: 30)
+            t.recommendTitle = Self.cleanText(
+                t.recommendTitle, limit: 20)
+            t.emptyStateTitle = Self.cleanText(
+                t.emptyStateTitle, limit: 60)
+            t.emptyStateSubtitle = Self.cleanText(
+                t.emptyStateSubtitle, limit: 120)
+            texts = t
+        }
+        homeSections = homeSections?.map { section in
+            var s = section
+            s.id = Self.cleanText(s.id, limit: 64)
+            s.title = Self.cleanText(s.title, limit: 20)
+            s.subtitle = Self.cleanText(s.subtitle, limit: 40)
+            return s
+        }
+        if var m = maintenance {
+            m.title = Self.cleanText(m.title, limit: 30)
+            m.message = Self.cleanText(
+                m.message, limit: 300, multiline: true)
+            maintenance = m
+        }
     }
+
+    /// 远程文案清洗（解析层）：去控制/零宽/双向覆盖字符，
+    /// 单行字段压空白，超长截断。只限爆炸半径，不改界面样子；
+    /// 短文案冒充系统提示的根治需可见来源标识（界面变化，另议）。
+    private static func cleanText(_ raw: String?, limit: Int,
+                                  multiline: Bool = false) -> String? {
+        guard let raw else { return nil }
+        let scalars = raw.unicodeScalars.compactMap {
+            s -> UnicodeScalar? in
+            if s == "\t" || s == "\r" { return " " }
+            if s == "\n" { return multiline ? s : " " }
+            if CharacterSet.controlCharacters.contains(s) { return nil }
+            if (0x200B...0x200F).contains(s.value)
+                || (0x202A...0x202E).contains(s.value)
+                || (0x2066...0x2069).contains(s.value)
+                || s.value == 0xFEFF { return nil }
+            return s
+        }
+        var text = String(String.UnicodeScalarView(scalars))
+        if multiline {
+            while text.contains("\n\n\n") {
+                text = text.replacingOccurrences(
+                    of: "\n\n\n", with: "\n\n")
+            }
+            text = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        } else {
+            text = text.components(
+                separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        guard !text.isEmpty else { return nil }
+        return text.count > limit
+            ? String(text.prefix(limit)) + "…" : text
+    }
+
+    private static func cleanVersion(_ raw: String?) -> String? {
+        guard let v = cleanText(raw, limit: 16),
+              v.range(of: #"^[0-9]+(\.[0-9]+){0,3}$"#,
+                      options: .regularExpression) != nil
+        else { return nil }
+        return v
+    }
+
 
     private struct DiscardedValue: Decodable {
         init(from decoder: Decoder) throws {
@@ -135,7 +206,8 @@ struct RemoteConfig: Codable, Equatable {
 
     /// 校验并规范化 hex 颜色：支持 #RGB / #RRGGBB / #RRGGBBAA（# 可省）。
     /// 不合法返回 nil，调用方回内置默认。
-    static func normalizedHex(_ raw: String?) -> String? {
+    static func normalizedHex(_ raw: String?,
+                              minAlpha: UInt8 = 0x80) -> String? {
         guard var value = raw?.trimmingCharacters(
             in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
         if value.hasPrefix("#") { value.removeFirst() }
@@ -143,15 +215,24 @@ struct RemoteConfig: Codable, Equatable {
         guard [3, 6, 8].contains(value.count),
               value.unicodeScalars.allSatisfy({ hexDigits.contains($0) })
         else { return nil }
+        // 透明度下限：全透明主题色会让选中态/进度/文字消失。
+        if value.count == 8 {
+            let alpha = UInt8(value.suffix(2), radix: 16) ?? 0
+            if alpha < minAlpha {
+                value = String(value.dropLast(2))
+                    + String(format: "%02X", minAlpha)
+            }
+        }
         return "#" + value.uppercased()
     }
 
     var accentHex: String {
-        Self.normalizedHex(theme?.accentColor) ?? Self.defaultAccentHex
+        Self.normalizedHex(theme?.accentColor, minAlpha: 0x80)
+            ?? Self.defaultAccentHex
     }
 
     var accentTextHex: String {
-        Self.normalizedHex(theme?.accentTextColor)
+        Self.normalizedHex(theme?.accentTextColor, minAlpha: 0xE6)
             ?? Self.defaultAccentTextHex
     }
 
@@ -201,8 +282,10 @@ struct RemoteConfig: Codable, Equatable {
     // MARK: - 首页板块（≤10，按序，跳过 enabled:false，空数组内置布局）
 
     var visibleHomeSections: [HomeSection] {
-        Array((homeSections ?? []).prefix(10))
+        var seen = Set<String>()
+        return Array((homeSections ?? []).prefix(10))
             .filter { $0.enabled != false }
+            .filter { seen.insert($0.stableID).inserted }
     }
 
     /// 板块显示标题：服务器 title 优先，空则按 type 内置
@@ -306,6 +389,14 @@ enum BackendService {
         [gatewayBaseURL, legacyBackupBaseURL]
     }
 
+    /// 配置请求重定向只许三候选域名互跳。
+    static let guardedSession = GuardedSession(
+        configuration: .default
+    ) { _, to in
+        candidateBaseURLs.compactMap(\.host)
+            .contains(to.host?.lowercased() ?? "")
+    }
+
     private static let cacheKey = "bobo_remote_config"
 
     /// 上次成功拉到的配置；启动先应用缓存再等网络，防主题/文案闪烁。
@@ -327,8 +418,8 @@ enum BackendService {
                 url: base.appendingPathComponent("api/v1/config"))
             request.timeoutInterval = 3
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            guard let (data, response) = try? await URLSession.shared.data(
-                    for: request),
+            guard let (data, response) = try? await Self.guardedSession.data(
+                    for: request, maxBytes: 512 << 10),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let config = try? JSONDecoder().decode(
                     RemoteConfig.self, from: data) else {

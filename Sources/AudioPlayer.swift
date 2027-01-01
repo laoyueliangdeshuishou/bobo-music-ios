@@ -796,6 +796,17 @@ final class AudioPlayer: ObservableObject {
 
     /// 主动清除某首歌的 URL 缓存，下次 address(for:) 会强制重拉地址。
     /// 在回到前台检测到 item 失败时调用，确保重播时拿到新鲜 URL。
+    /// 退出登录清签名地址与预热 asset，防下一账号复用旧地址。
+    func clearAddressCache() {
+        for job in inflight.values { job.cancel() }
+        inflight.removeAll()
+        urls.removeAll()
+        stamps.removeAll()
+        assets.removeAll()
+        assetOrder.removeAll()
+        assetStamps.removeAll()
+    }
+
     func evictAddress(for id: Int) {
         // 地址失效时对应预热 asset 一并淘汰，避免 play() 复用到过期签名地址。
         if let source = urls[id] { evictAsset(for: source.url) }

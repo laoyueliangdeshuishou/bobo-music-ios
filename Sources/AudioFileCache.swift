@@ -68,6 +68,7 @@ actor AudioFileCache {
         directory = support.appendingPathComponent("BOBOMusic/Audio", isDirectory: true)
         indexURL = directory.appendingPathComponent("audio-cache-index.json")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(directory)
         reconcileFiles()
     }
 
@@ -95,8 +96,8 @@ actor AudioFileCache {
         let stamp = Int(Date().timeIntervalSince1970)
         let backup = directory.appendingPathComponent(
             "audio-cache-index.corrupt-\(stamp).json")
-        try? data.write(to: backup, options: .atomic)
-        try? Data().write(to: preservedOrphansFlagURL, options: .atomic)
+        try? data.write(to: backup, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try? Data().write(to: preservedOrphansFlagURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     /// 索引整体解码失败时逐条抢救：能单独解码的条目保留，
@@ -199,7 +200,7 @@ actor AudioFileCache {
     private func saveIndex() {
         let entries = records.values.sorted { $0.cachedAt < $1.cachedAt }
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: indexURL, options: .atomic)
+        try? data.write(to: indexURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     /// 按歌曲查最高码率缓存记录。expectedDuration 已知时做时长校验：
@@ -375,7 +376,11 @@ actor AudioFileCache {
             excluding: job.key)
         var stagingURL: URL?
         do {
-            let (downloadURL, response) = try await URLSession.shared.download(from: job.audioURL)
+            let cap = min(Int64(256 << 20),
+                          max(Int64(64 << 20),
+                              Self.estimatedBytes(for: job) * 2))
+            let (downloadURL, response) = try await CappedDownloader(
+                maxBytes: cap).download(from: job.audioURL)
             guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
                   !Task.isCancelled,
@@ -437,12 +442,13 @@ actor AudioFileCache {
                 try fileManager.removeItem(at: destination)
             }
             try fileManager.moveItem(at: staging, to: destination)
+            try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
             stagingURL = nil
 
             let finalSize = actualSize(at: destination)
             records[job.key] = AudioCacheEntry(
                 key: job.key, songID: job.songID,
-                audioURL: job.audioURL.absoluteString,
+                audioURL: "", // 签名直链不落盘（从不读回）
                 quality: job.quality, fileName: fileName,
                 fileSize: finalSize, cachedAt: Date(),
                 durationSeconds: duration.seconds,

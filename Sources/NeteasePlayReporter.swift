@@ -33,6 +33,13 @@ struct PlayReportContext: Codable, Equatable {
 final class NeteasePlayReporter {
     static let shared = NeteasePlayReporter()
 
+    /// 上报带手动 Cookie 头：重定向只许同 host，跨域不跟随。
+    private static let guardedSession = GuardedSession(
+        configuration: .default
+    ) { from, to in
+        to.host?.lowercased() == from.host?.lowercased()
+    }
+
     // 伪装桌面客户端的固定版本对，不透传 iOS 登录态的 appver/osver。
     private let desktopVersion = "3.1.37"
     private let desktopVersionCode = "205354"
@@ -77,6 +84,7 @@ final class NeteasePlayReporter {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = support.appendingPathComponent("BOBOMusic", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(dir)
         return dir
     }()
 
@@ -226,7 +234,7 @@ final class NeteasePlayReporter {
         // 网络异常时同一 payload 最多重试 3 次（短间隔）；拿到响应后按业务结果判定，不再重试。
         for attempt in 1...3 {
             do {
-                let (data, _) = try await URLSession.shared.data(for: request)
+                let (data, _) = try await Self.guardedSession.data(for: request, maxBytes: 256 << 10)
                 guard isCurrentAccount(context.uid) else { return false }
                 guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       (object["code"] as? Int) == 200,
@@ -366,11 +374,8 @@ final class NeteasePlayReporter {
     }
 
     private func sessionContext() -> SessionContext? {
-        var cookies: [String: String] = [:]
-        for cookie in HTTPCookieStorage.shared.cookies ?? []
-        where cookie.domain.contains("163.com") && !cookie.value.isEmpty {
-            cookies[cookie.name] = cookie.value
-        }
+        let cookies = NeteaseAPI.bestNeteaseCookies()
+            .mapValues(\.value)
         guard let musicU = cookies["MUSIC_U"], !musicU.isEmpty else { return nil }
         let cid = cookies["WNMCID"] ?? "\(randomHex(3)).\(Int(Date().timeIntervalSince1970 * 1000)).01.0"
         let resolvedDeviceID = cookies["deviceId"] ?? cookies["sDeviceId"] ?? deviceID()
@@ -434,7 +439,7 @@ final class NeteasePlayReporter {
             })).trimmingCharacters(in: .whitespaces)
             if !clipped.isEmpty { return clipped }
         }
-        return "BOBO-MUSIC"
+        return "Windows PC" // 中性兜底，与桌面端伪装口径一致，不自报第三方客户端
     }
 
     /// 与 encodeURIComponent 一致的编码；普通 ASCII 值原样返回。
@@ -511,7 +516,7 @@ final class NeteasePlayReporter {
             forHTTPHeaderField: "Cookie"
         )
         request.httpBody = Data("params=\(params)".utf8)
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
+        guard let (data, _) = try? await Self.guardedSession.data(for: request, maxBytes: 256 << 10),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
         return (object["code"] as? Int) == 200
@@ -579,7 +584,7 @@ final class NeteasePlayReporter {
 
     private func savePending(_ events: [PendingUpload]) {
         guard let data = try? JSONEncoder().encode(events) else { return }
-        try? data.write(to: pendingURL, options: .atomic)
+        try? data.write(to: pendingURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     private func ledgerURL(uid: Int) -> URL {
@@ -602,10 +607,23 @@ final class NeteasePlayReporter {
             entries = Array(entries.suffix(maxLedgerEntries))
         }
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     /// 旧 weblog 待上报队列直接丢弃不补发（异常数据补发只会再被清理）。
+    /// 退出登录清该账号待重试上报（账本普通退出保留，
+    /// 清缓存时由 clearLedger 删）。
+    func clearPending(uid: Int) {
+        savePending(loadPending().filter { $0.context.uid != uid })
+        deviceNamingRetryAt = deviceNamingRetryAt.filter {
+            !$0.key.hasPrefix("\(uid)|")
+        }
+    }
+
+    func clearLedger(uid: Int) {
+        try? FileManager.default.removeItem(at: ledgerURL(uid: uid))
+    }
+
     private func discardLegacyWeblogQueue() {
         let legacyURL = supportDirectory.appendingPathComponent("pending-play-events.json")
         try? FileManager.default.removeItem(at: legacyURL)

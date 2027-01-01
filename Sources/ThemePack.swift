@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import CryptoKit
 import ZIPFoundation
+import ImageIO
 
 // MARK: - 可下载主题皮肤包
 //
@@ -434,6 +435,14 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
                     didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        // 下载中截断：超包上限立刻取消，不等下完填磁盘/内存。
+        if totalBytesWritten > ThemePackValidator.maxZipBytes
+            || totalBytesExpectedToWrite
+                > ThemePackValidator.maxZipBytes {
+            downloadTask.cancel()
+            finish(.failure(ThemePackError.sizeMismatch))
+            return
+        }
         guard totalBytesExpectedToWrite > 0 else { return }
         onProgress(Double(totalBytesWritten)
                    / Double(totalBytesExpectedToWrite))
@@ -443,7 +452,8 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
                     downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse,
-           http.statusCode != 200 {
+           http.statusCode != 200
+            || !(http.url.map(ThemeManager.isAllowedThemeURL) ?? false) {
             finish(.failure(ThemePackError.downloadFailed))
             return
         }
@@ -455,6 +465,15 @@ final class ThemeDownloadHelper: NSObject, URLSessionDownloadDelegate,
         } catch {
             finish(.failure(ThemePackError.downloadFailed))
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // 重定向终点必须仍在主题白名单内，否则不跟随。
+        completionHandler(request.url.map(
+            ThemeManager.isAllowedThemeURL) == true ? request : nil)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -596,10 +615,31 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    /// 主题请求固定域名白名单（字面量钉死，不从候选配置派生）：
+    /// index 与 zip 同源时 sha256 只防损坏，白名单+重定向拦截
+    /// 至少保证包只能来自自有三条线路。真正的防篡改需后端离线
+    /// 私钥签名（oo 配套），App 侧不假装已解决。
+    nonisolated static let allowedThemeHosts: Set<String> = [
+        "ihor.cc.cd",
+        "vyjemfb8-express-my-first-app.apps-5.websson.cloud",
+        "8787-agrjzewqxkuglos75h7emni7o4.instabox.tech",
+    ]
+
+    nonisolated static let guardedSession = GuardedSession(
+        configuration: .default
+    ) { _, to in isAllowedThemeURL(to) }
+
+    nonisolated static func isAllowedThemeURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https"
+            && allowedThemeHosts.contains(url.host?.lowercased() ?? "")
+            && url.path.hasPrefix("/api/v1/themes/")
+    }
+
     /// 下载 -> 校验 sha256 -> 解压校验 -> 原子替换 -> 应用。
     /// 任一失败保持当前主题,只在设置页提示。
     func downloadAndApply(id: String) async {
-        guard downloadingID == nil else { return }
+        guard downloadingID == nil,
+              ThemePackValidator.isValidThemeID(id) else { return }
         downloadingID = id
         downloadProgress = 0
         statusMessage = nil
@@ -629,6 +669,11 @@ final class ThemeManager: ObservableObject {
                 let entries = try await fetchIndex(from: base)
                 guard let entry = entries.first(where: { $0.id == id })
                 else { throw ThemePackError.notInIndex }
+                // 防降级：不许用旧版本包覆盖已装新版。
+                if let installed = installedVersions[id],
+                   (entry.version ?? 1) < installed {
+                    throw ThemePackError.checksumMismatch
+                }
                 let zipURL = Self.cacheBustedURL(
                     base.appendingPathComponent(
                         "api/v1/themes/\(id).zip"))
@@ -675,6 +720,7 @@ final class ThemeManager: ObservableObject {
         let fm = FileManager.default
         try fm.createDirectory(at: themesRoot,
                                withIntermediateDirectories: true)
+        PersistentLibraryCache.excludeFromBackup(themesRoot)
         let dest = themeDir(id)
         if fm.fileExists(atPath: dest.path) {
             _ = try fm.replaceItemAt(dest, withItemAt: staging)
@@ -713,9 +759,11 @@ final class ThemeManager: ObservableObject {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
-        let (data, response) = try await URLSession.shared.data(
-            for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        let (data, response) = try await Self.guardedSession.data(
+            for: request, maxBytes: 256 << 10)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let finalURL = response.url,
+              Self.isAllowedThemeURL(finalURL) else {
             throw ThemePackError.indexUnavailable
         }
         if let entries = try? JSONDecoder().decode(
@@ -733,11 +781,28 @@ final class ThemeManager: ObservableObject {
     private func resolve(manifest: ThemeManifest, dir: URL)
         -> ResolvedTheme {
         let v = ThemePackValidator.self
+        var imageCache: [String: UIImage] = [:]
         func loadImage(_ declared: String?) -> UIImage? {
             guard let declared, !declared.isEmpty else { return nil }
             let name = (declared as NSString).lastPathComponent
-            return UIImage(contentsOfFile:
-                dir.appendingPathComponent(name).path)
+            if let hit = imageCache[name] { return hit }
+            // 降采样到 2048 长边：不限像素的背景图整张解码可达
+            // 数百 MB，三张常驻必爆内存；全屏展示 2048 足够。
+            let url = dir.appendingPathComponent(name)
+            guard let source = CGImageSourceCreateWithURL(
+                    url as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2048,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(
+                    source, 0, options as CFDictionary)
+            else { return nil }
+            let image = UIImage(cgImage: cg)
+            imageCache[name] = image
+            return image
         }
         let image = loadImage(manifest.background)
         let portraitImage = loadImage(manifest.backgroundPortrait)

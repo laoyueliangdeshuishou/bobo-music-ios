@@ -31,7 +31,7 @@ struct SongPlaybackSource {
 final class NeteaseAPI {
     static let shared = NeteaseAPI()
 
-    private let session: URLSession
+    private let session: GuardedSession
 
     // weapi 加密常量统一由 NeteaseAPIKeys 管理
     private let nonce     = NeteaseAPIKeys.nonce
@@ -47,7 +47,10 @@ final class NeteaseAPI {
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies    = true
         config.httpCookieStorage       = .shared
-        session = URLSession(configuration: config)
+        // 重定向只许同 host（weapi 不该跨域跳）。
+        session = GuardedSession(configuration: config) { from, to in
+            to.host?.lowercased() == from.host?.lowercased()
+        }
         setupDefaultCookies()
     }
 
@@ -109,9 +112,7 @@ final class NeteaseAPI {
     // MARK: - HTTP
 
     private func csrfToken() -> String {
-        HTTPCookieStorage.shared
-            .cookies(for: URL(string: "https://music.163.com")!)?
-            .first(where: { $0.name == "__csrf" })?.value ?? ""
+        Self.bestNeteaseCookies()["__csrf"]?.value ?? ""
     }
 
     /// - Parameter allowNon200Code: 为 true 时跳过 HTTP 状态与业务 code 校验，
@@ -119,8 +120,17 @@ final class NeteaseAPI {
     /// - Parameter timeout: 单请求超时（秒），默认 15；取播放地址传更短，
     ///   喜欢列表详情等大/慢请求传更长，避免误杀。
     func post(path: String, body: [String: Any], allowNon200Code: Bool = false,
-              timeout: TimeInterval = 15) async throws -> [String: Any] {
-        let url = URL(string: "https://music.163.com/weapi\(path)?csrf_token=\(csrfToken())")!
+              timeout: TimeInterval = 15,
+              maxBytes: Int = 8 << 20) async throws -> [String: Any] {
+        var comps = URLComponents()
+        comps.scheme = "https"
+        comps.host = "music.163.com"
+        comps.path = "/weapi" + path
+        comps.queryItems = [URLQueryItem(name: "csrf_token",
+                                         value: csrfToken())]
+        guard let url = comps.url else {
+            throw APIError.failed("接口地址不合法")
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.httpMethod = "POST"
@@ -138,7 +148,7 @@ final class NeteaseAPI {
         }.joined(separator: "&")
         req.httpBody = form.data(using: .utf8)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, maxBytes: maxBytes)
         // 手动收割 Set-Cookie 入共享存储:扫码 803 的 MUSIC_U 必须
         // 真正落进 HTTPCookieStorage,后续 isLoggedIn/persistSession
         // 才认得到。URLSession 本应自动存,但 cookie 的 domain/path/
@@ -221,10 +231,7 @@ final class NeteaseAPI {
         // 扫全部 cookie 而非 cookies(for:):后者按 domain/path/secure
         // 精确匹配请求 URL,MUSIC_U 若以 .163.com 等形态下发会被
         // 漏判,服务端已登录、本地却显示未登录。
-        (HTTPCookieStorage.shared.cookies ?? []).contains {
-            $0.name == "MUSIC_U" && !$0.value.isEmpty
-                && $0.domain.contains("163.com")
-        }
+        Self.bestNeteaseCookies()["MUSIC_U"] != nil
     }
 
     // MARK: - 喜欢的音乐
@@ -261,7 +268,8 @@ final class NeteaseAPI {
 
         // 详情一次拉 1000 首，响应大、弱网慢，给 30 秒避免误杀。
         let r2 = try await post(path: "/v3/playlist/detail",
-                                body: ["id": lid, "n": 1000, "s": 0], timeout: 30)
+                                body: ["id": lid, "n": 1000, "s": 0], timeout: 30,
+                                maxBytes: 16 << 20)
         guard let playlist = r2["playlist"] as? [String: Any] else {
             throw APIError.failed("喜欢歌单详情缺失")
         }
@@ -282,7 +290,8 @@ final class NeteaseAPI {
             let chunk = Array(missing[start..<min(start + 500, missing.count)])
             start += 500
             let c = "[" + chunk.map { "{\"id\":\($0)}" }.joined(separator: ",") + "]"
-            let r = try await post(path: "/v3/song/detail", body: ["c": c], timeout: 30)
+            let r = try await post(path: "/v3/song/detail", body: ["c": c],
+                                   timeout: 30, maxBytes: 16 << 20)
             for t in (r["songs"] as? [[String: Any]] ?? []) {
                 if let s = parseSong(t) { byId[s.id] = s }
             }
@@ -344,11 +353,12 @@ final class NeteaseAPI {
     /// 时回退请求值 320000。
     private static func parsePlaybackSource(_ item: [String: Any]) -> SongPlaybackSource? {
         guard let urlStr = item["url"] as? String, !urlStr.isEmpty,
-              let url = URL(string: urlStr) else { return nil }
+              let url = URLPolicy.normalizedExternal(
+                urlStr, allowHTTP: true) else { return nil }
         let br = (item["br"] as? Int) ?? (item["br"] as? NSNumber)?.intValue ?? 0
         let trial = item["freeTrialInfo"]
         let isTrial = trial != nil && !(trial is NSNull)
-        return SongPlaybackSource(url: url, bitrate: br > 0 ? br : 320000, isTrial: isTrial)
+        return SongPlaybackSource(url: url.httpsUpgradedForNeteaseCDN, bitrate: br > 0 ? br : 320000, isTrial: isTrial)
     }
 
     /// 批量拉播放地址：同一接口的 ids 数组一次请求多首。
@@ -370,5 +380,20 @@ final class NeteaseAPI {
             result[id] = source
         }
         return result
+    }
+}
+
+extension URL {
+    /// 网易云 CDN 的 http 直链升级 https（关 ATS 后必需）；其他
+    /// 域名原样，交给 ATS 拦截。只改请求时 URL，不改存储字符串
+    /// （coverUrl 是服务器 coverKey 契约输入）。
+    var httpsUpgradedForNeteaseCDN: URL {
+        guard scheme?.lowercased() == "http",
+              let host = host?.lowercased(),
+              host == "music.126.net" || host.hasSuffix(".music.126.net"),
+              var c = URLComponents(url: self, resolvingAgainstBaseURL: false)
+        else { return self }
+        c.scheme = "https"; c.port = nil
+        return c.url ?? self
     }
 }
