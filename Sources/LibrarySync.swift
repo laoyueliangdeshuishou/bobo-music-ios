@@ -164,19 +164,39 @@ final class LibrarySyncService: ObservableObject {
         }
     }
 
+    /// 空歌词判定：纯空白/换行视为无内容，不落盘、不记清单。
+    private nonisolated static func isEmptyLyricText(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// 读取本地同步歌词（无则 nil，调用方继续网易云/LRCLIB）。
     func localLyrics(songID: Int) async -> LyricEntry? {
         let url = Self.lyricsDirectory
             .appendingPathComponent("\(songID).json")
-        return await Task.detached(priority: .utility) {
+        let entry = await Task.detached(priority: .utility) { () -> LyricEntry? in
             guard let data = try? Data(contentsOf: url) else { return nil }
             return try? JSONDecoder().decode(LyricEntry.self, from: data)
         }.value
+        guard let entry else { return nil }
+        guard !Self.isEmptyLyricText(entry.text) else {
+            // 存量空歌词自愈：删文件并摘掉清单记录，下次同步可
+            // 重下；本次按无本地歌词继续走网易云/LRCLIB。
+            loadManifestIfNeeded()
+            if manifest.lyrics.removeValue(forKey: String(songID)) != nil {
+                saveManifest()
+            }
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return nil
+        }
+        return entry
     }
 
     /// 非 owner 开缓存时:网易云歌词只落本地,不进任何服务器。
     func saveLocalLyrics(songID: Int, text: String) {
-        guard Self.currentMode == .localOnly, !text.isEmpty else { return }
+        guard Self.currentMode == .localOnly,
+              !Self.isEmptyLyricText(text) else { return }
         saveLyricEntry(
             LyricEntry(hash: Self.sha1Hex(Data(text.utf8)),
                        text: text, override: false),
@@ -184,6 +204,9 @@ final class LibrarySyncService: ObservableObject {
     }
 
     private func saveLyricEntry(_ entry: LyricEntry, songID: Int) {
+        // 空文本不落盘（调用方亦不记清单），防空歌词占位后
+        // hash 与服务器一致、永远不再重下。
+        guard !Self.isEmptyLyricText(entry.text) else { return }
         let url = Self.lyricsDirectory
             .appendingPathComponent("\(songID).json")
         Task.detached(priority: .utility) {
@@ -387,6 +410,7 @@ final class LibrarySyncService: ObservableObject {
         songs: [NeteaseSong], currentSongID: Int?, fingerprint: String
     ) async -> SyncOutcome {
         loadManifestIfNeeded()
+        await purgeEmptyLyricsIfNeeded()
         let ordered = Self.prioritized(songs, currentSongID: currentSongID)
 
         // 1) sync-list：只发元数据，绝不带网易云 cookie/凭据
@@ -476,6 +500,41 @@ final class LibrarySyncService: ObservableObject {
                 + max(0, coversWanted - coversProgress))
     }
 
+    /// 一次性清理存量空歌词：删空文本文件并摘清单记录，让这些
+    /// 歌在后续同步中重新进入待下清单；清单有记录但文件已缺失
+    /// 的一并摘除重下。新版本不再记录空歌词，故只扫一次。
+    private func purgeEmptyLyricsIfNeeded() async {
+        let flagKey = "bobo_library_sync_empty_lyrics_purged_v1"
+        guard !UserDefaults.standard.bool(forKey: flagKey) else { return }
+        let directory = Self.lyricsDirectory
+        let existingIDs: Set<Int> = await Task.detached(priority: .utility) {
+            let urls = (try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil)) ?? []
+            var ids = Set<Int>()
+            for url in urls where url.pathExtension == "json" {
+                guard let id = Int(url.deletingPathExtension().lastPathComponent)
+                else { continue }
+                if let data = try? Data(contentsOf: url),
+                   let entry = try? JSONDecoder().decode(LyricEntry.self, from: data),
+                   Self.isEmptyLyricText(entry.text) {
+                    try? FileManager.default.removeItem(at: url)
+                    continue
+                }
+                ids.insert(id)
+            }
+            return ids
+        }.value
+        var changed = false
+        for key in Array(manifest.lyrics.keys) {
+            if let id = Int(key), !existingIDs.contains(id) {
+                manifest.lyrics[key] = nil
+                changed = true
+            }
+        }
+        if changed { saveManifest() }
+        UserDefaults.standard.set(true, forKey: flagKey)
+    }
+
     /// 返回本轮实际落盘歌词数（变更重下也计进度）。
     private func downloadLyrics(
         ids: [Int], serverHashes: [String: String]
@@ -491,7 +550,10 @@ final class LibrarySyncService: ObservableObject {
                 payload: ["ids": batch]) else {
                 continue // 单批失败不拖垮整轮，下次同步再补
             }
-            for entry in Self.parseLyricBundle(json) {
+            // 空文本不落盘、不记 manifest、不计进度：服务器后续
+            // 补上歌词后下次同步仍能下到，不被空 hash 挡住。
+            for entry in Self.parseLyricBundle(json)
+            where !Self.isEmptyLyricText(entry.text) {
                 downloaded += 1
                 let hash = entry.hash
                     ?? serverHashes[String(entry.id)]

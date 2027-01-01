@@ -460,21 +460,23 @@ final class CoverCache {
             if let image {
                 thumbnailStore.setObject(image, forKey: key as NSString,
                                          cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+                return image
             }
-            return image
+            // 磁盘封面已损坏（解码失败）：删坏文件后走网络重下自愈，
+            // 不再每次命中坏文件直接返回 nil、永久无图。
+            await PersistentLibraryCache.removeCoverData(for: previewKey)
         }
 
         // 3. 磁盘未命中：走网络下载（经过 CoverDataPool 并发门）
         guard let downloaded = await CoverDataPool.shared.data(for: previewKey, useURLCache: false) else { return nil }
 
-        // 4. 存入磁盘（异步，不阻塞返回）
-        Task {
-            await PersistentLibraryCache.saveCoverData(downloaded, for: previewKey)
-        }
-
-        // 5. 解码返回
+        // 4. 先解码、成功才存入磁盘（异步，不阻塞返回）：
+        // 坏数据不落盘，下次仍可重下（落盘侧另有图片校验兜底）。
         let image = await Self.decode(data: downloaded, maxPixelSize: 520)
         if let image {
+            Task {
+                await PersistentLibraryCache.saveCoverData(downloaded, for: previewKey)
+            }
             thumbnailStore.setObject(image, forKey: key as NSString,
                                      cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
         }
@@ -490,6 +492,7 @@ final class CoverCache {
         let displayKey = sizedCoverURL(for: key, pixelSize: 800)
         var data = await CoverDataPool.shared.data(
             for: displayKey, useURLCache: true)
+        var dataSourceKey: String? = data == nil ? nil : displayKey
         if data == nil {
         for backupKey in LibrarySyncService.coverURLStrings(
             coverUrl: key, pixelSize: 800) {
@@ -498,11 +501,13 @@ final class CoverCache {
                    for: URLRequest(url: backupURL)),
                !cached.data.isEmpty {
                 data = cached.data
+                dataSourceKey = backupKey
                 break
             }
             if let downloaded = await CoverDataPool.shared.data(
                 for: backupKey, useURLCache: false) {
                 data = downloaded
+                dataSourceKey = backupKey
                 break
             }
         }
@@ -512,6 +517,11 @@ final class CoverCache {
         if let image {
             displayStore.setObject(image, forKey: key as NSString,
                                    cost: image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0)
+        } else if let dataSourceKey, let sourceURL = URL(string: dataSourceKey) {
+            // 800px 数据解码失败：清掉 URLCache 里的坏响应，
+            // 下次重新走网络，不被坏缓存长期命中。
+            URLCache.shared.removeCachedResponse(
+                for: URLRequest(url: sourceURL))
         }
         return image
     }
