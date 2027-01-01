@@ -724,6 +724,9 @@ final class LibrarySyncService: ObservableObject {
             request.httpBody = body
             request.setValue(
                 "application/json", forHTTPHeaderField: "Content-Type")
+            // 配对码头：门禁在 PairingCodeStore 内（佬 uid +
+            // library 域名/路径才带，没存不带）。
+            PairingCodeStore.applyToken(to: &request)
             guard let (data, response) = try? await Self.session.data(
                     for: request),
                   let http = response as? HTTPURLResponse,
@@ -739,7 +742,10 @@ final class LibrarySyncService: ObservableObject {
     private nonisolated static func getData(
         url: URL, timeout: TimeInterval = 60
     ) async -> Data? {
-        let request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        // 同一入口也下网易云 CDN 直连封面：applyToken 门禁只认
+        // library 域名/路径，CDN 请求不会带配对码头。
+        PairingCodeStore.applyToken(to: &request)
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),

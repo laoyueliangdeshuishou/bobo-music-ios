@@ -146,6 +146,9 @@ private actor CoverDataPool {
         request.httpShouldHandleCookies = true
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        // 配对码头：只加在佬 uid 的 library 封面请求上，网易云
+        // CDN 请求门禁不通过、绝不带头（见 PairingCodeStore）。
+        PairingCodeStore.applyToken(to: &request)
         let session = useURLCache ? URLSession.shared : Self.noDiskCacheSession
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -597,6 +600,9 @@ final class CoverCache {
         request.httpShouldHandleCookies = true
         request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        // 配对码头：只加在佬 uid 的 library 封面请求上，网易云
+        // CDN 请求门禁不通过、绝不带头（见 PairingCodeStore）。
+        PairingCodeStore.applyToken(to: &request)
         guard !Task.isCancelled,
               let (data, response) = try? await CoverDataPool.noDiskCacheSession.data(for: request),
               !Task.isCancelled,
