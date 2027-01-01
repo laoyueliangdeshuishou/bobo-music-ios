@@ -165,8 +165,6 @@ struct LoginView: View {
             Toggle("缓存歌词与封面", isOn: $cacheLyricsCover)
                 .padding(.vertical, 6)
             Divider().overlay(Color.white.opacity(0.13))
-            PairingCodeSettingsRow()
-            Divider().overlay(Color.white.opacity(0.13))
             ThemeSettingsSection()
                 .padding(.bottom, 10)
         }
