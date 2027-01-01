@@ -360,8 +360,13 @@ enum ThemePackValidator {
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
+    /// 主题颜色按包里写的透明度原样生效:minAlpha 0,不套
+    /// normalizedHex 默认下限 0x80(那是给远程配置强调色防消失的,
+    /// 其调用方都显式传下限,不受此改动影响)。此前 12% 白
+    /// #FFFFFF1F 被抬到 50% 白,雪夜播放栏变灰白不透明胶囊。
     nonisolated static func color(_ hex: String?) -> Color? {
-        guard let normalized = RemoteConfig.normalizedHex(hex) else {
+        guard let normalized = RemoteConfig.normalizedHex(
+            hex, minAlpha: 0) else {
             return nil
         }
         return Color(hex: normalized)
@@ -851,21 +856,16 @@ final class ThemeManager: ObservableObject {
             foreground: v.color(manifest.foregroundColor) ?? .white,
             accent: accent,
             lyricHighlight: v.color(manifest.lyricHighlightColor) ?? accent,
-            // 佬真机反馈(2027-01-01):雪夜下播放栏变成灰白不透明
-            // 胶囊,不是原来的清透玻璃。根源:包里 barBackground
-            // #FFFFFF1F(12% 白)经 normalizedHex 默认透明度下限
-            // 0x80 被抬到 50% 白填充,barGlow 同理成白色光晕。
-            // 佬定版:雪夜只飘雪花+纯黑背景,播放栏与默认主题
-            // 一模一样。故播放栏皮肤槽位(底色/描边/发光/播放键
-            // 圆底与图标色/进度色)一律不应用,包里写了也不吃,
-            // 与下方圆角/字体/图标粗细的审计撤回同例;三样式
-            // 共用此解析,雪花 overlay 不受影响照常飘过栏面。
-            barBackground: nil,
-            barBorder: nil,
-            barGlow: nil,
-            playBackground: nil,
-            playIcon: .white,
-            progress: nil,
+            // 播放栏皮肤槽位按包里字段正常应用(佬拍板不要锁死,
+            // 以后主题仍可改播放栏);雪夜包已由 oo 在服务器删掉
+            // 这些字段恢复原样。颜色透明度解析 bug 已在
+            // ThemePackValidator.color 修(minAlpha 0 原样生效)。
+            barBackground: v.color(manifest.barBackgroundColor),
+            barBorder: v.color(manifest.barBorderColor),
+            barGlow: v.color(manifest.barGlowColor),
+            playBackground: v.color(manifest.playButtonBackgroundColor),
+            playIcon: v.color(manifest.playButtonIconColor) ?? .white,
+            progress: v.color(manifest.progressColor) ?? accent,
             // 审计撤回(佬:不准改变布局/样式):主题只换背景/
             // 颜色/材质,封面与播放栏圆角、字体设计、图标粗细
             // 一律恢复原值,包里写了也不应用。
