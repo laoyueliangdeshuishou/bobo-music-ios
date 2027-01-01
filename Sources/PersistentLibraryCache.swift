@@ -84,16 +84,17 @@ enum PersistentLibraryCache {
         }
     }
 
-    private static var rootDirectory: URL {
+    /// 根目录只初始化一次：原计算属性每次读写都 createDirectory
+    /// + setResourceValues，全量同步上万次系统调用。static let
+    /// 线程安全地懒初始化一次，纯路径常量无 actor 隔离问题
+    /// （本 enum 本就 nonisolated）。clear 不删根目录，无需重建。
+    private static let rootDirectory: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let url = base.appendingPathComponent(rootName, isDirectory: true)
+        let url = base.appendingPathComponent(Self.rootName, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        var mutableURL = url
-        try? mutableURL.setResourceValues(values)
+        Self.excludeFromBackup(url)
         return url
-    }
+    }()
 
     private static func libraryDirectory(uid: Int) -> URL {
         let url = rootDirectory
@@ -103,11 +104,14 @@ enum PersistentLibraryCache {
         return url
     }
 
-    private static var coverDirectory: URL {
-        let url = rootDirectory.appendingPathComponent(coverName, isDirectory: true)
+    /// 封面目录同样只初始化一次（建目录只在首次访问时做）。
+    /// clear 删除该目录后在同一串行队列里立即重建空目录，
+    /// 后续保存仍可直接写，不依赖每次访问时建目录。
+    private static let coverDirectory: URL = {
+        let url = Self.rootDirectory.appendingPathComponent(Self.coverName, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
+    }()
 
     private static func coverFileURL(for key: String) -> URL {
         let digest = SHA256.hash(data: Data(key.utf8))
@@ -170,6 +174,11 @@ enum PersistentLibraryCache {
                     .appendingPathComponent(String(uid), isDirectory: true)
                 try? FileManager.default.removeItem(at: library)
                 try? FileManager.default.removeItem(at: base.appendingPathComponent(coverName, isDirectory: true))
+                // coverDirectory 是 static let 只建一次：删后立即
+                // 重建空目录，后续封面保存不因目录缺失写失败。
+                try? FileManager.default.createDirectory(
+                    at: base.appendingPathComponent(coverName, isDirectory: true),
+                    withIntermediateDirectories: true)
                 // 同步歌词与 hash 清单随清除缓存一并删除。
                 try? FileManager.default.removeItem(
                     at: base.appendingPathComponent("LibrarySync", isDirectory: true))

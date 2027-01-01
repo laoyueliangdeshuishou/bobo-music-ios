@@ -1143,6 +1143,10 @@ struct AlbumCarouselView: View {
                 notifyNearEndIfNeeded()
             }
             .onChange(of: albums) { _ in
+                // 歌单变短(取消收藏/刷新缩水)时 center/pos 可能越界,
+                // 可见窗口与卡片位置都够不着新列表、封面区整片空白;
+                // 先钳回有效范围(空歌单归零)再报续拉。
+                clampCenterToAlbums()
                 // 续拉追加后若仍贴近尾部(如整页去重后条数没涨),再报一次;
                 // 上层有在拉/无更多/失败冷却守卫,不会重复请求。
                 notifyNearEndIfNeeded()
@@ -1151,6 +1155,25 @@ struct AlbumCarouselView: View {
                 // 退出搜索回歌单:恢复到当前歌曲或上次中心位置。
                 if !searching { syncPos() }
             }
+        }
+    }
+
+    /// 把 center/pos 钳回当前歌单有效范围:歌单变短后中心越界会让
+    /// 可见窗口为空、卡片位置整体偏移出屏。空歌单归零,不崩不空白
+    /// 残留;拖动中的橡皮筋余量(±0.5)不在钳制内,手感不变。
+    private func clampCenterToAlbums() {
+        guard !albums.isEmpty else {
+            center = 0
+            pos = 0
+            return
+        }
+        let maxIndex = albums.count - 1
+        if center > maxIndex || center < 0 {
+            center = min(max(center, 0), maxIndex)
+        }
+        let maxPos = CGFloat(maxIndex)
+        if pos > maxPos + 0.5 || pos < -0.5 {
+            pos = min(max(pos, 0), maxPos)
         }
     }
 
@@ -1167,15 +1190,19 @@ struct AlbumCarouselView: View {
         // 每帧不再分配数组排序。可见范围 ±7 不变。
         var result: [Int] = []
         result.reserveCapacity(15)
+        // 防御:歌单刚变短、onChange 钳制还没跑的那一帧也按钳后
+        // 中心取窗口,不整片空白。空歌单 body 已走 Color.clear。
+        guard !albums.isEmpty else { return result }
+        let clampedCenter = min(max(center, 0), albums.count - 1)
         for distance in 0...7 {
             if distance == 0 {
-                if albums.indices.contains(center) { result.append(center) }
+                result.append(clampedCenter)
             } else {
-                if albums.indices.contains(center - distance) {
-                    result.append(center - distance)
+                if albums.indices.contains(clampedCenter - distance) {
+                    result.append(clampedCenter - distance)
                 }
-                if albums.indices.contains(center + distance) {
-                    result.append(center + distance)
+                if albums.indices.contains(clampedCenter + distance) {
+                    result.append(clampedCenter + distance)
                 }
             }
         }
